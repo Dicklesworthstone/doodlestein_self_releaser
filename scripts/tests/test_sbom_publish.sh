@@ -107,11 +107,15 @@ publication_large_inventory_cases() {
     check 'large compatibility gate permits only selected additions' test "$status" -eq 0
     for mutation in '.[1].id += 9000' '.[1].size += 1' '.[1].digest = "sha256:changed"' \
         '.[1].state = "starter"' 'del(.[1])' \
+        '. + [.[1]]' \
         '. + [{id:9998,name:"unplanned.json",state:"uploaded",size:0,digest:null}] | sort_by(.name)'; do
         after=$(jq -c "$mutation" <<< "$before")
         capture _sbr_inventory_compatible "$before" "$after" "$names"
         check "large compatibility gate rejects changed custody: $mutation" test "$status" -eq 7
     done
+    after=$(jq -c '. + [{id:9998,name:"new.sbom.json"},{id:9999,name:"new.sbom.json"}]' <<< "$before")
+    capture _sbr_inventory_compatible "$before" "$after" "$names"
+    check 'indexing cannot hide two newly observed assets with the same planned name' test "$status" -eq 7
     for argument in before after names; do
         case "$argument" in
             before) capture _sbr_inventory_compatible "$before"$'\n{}' "$before" '[]' ;;

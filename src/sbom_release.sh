@@ -456,9 +456,15 @@ _sbr_inventory_compatible() {
     jq -es --slurpfile before /dev/fd/3 --slurpfile after /dev/fd/4 '
         length == 1 and ($before | length) == 1 and ($after | length) == 1 and
         (.[0] as $names | $before[0] as $before | $after[0] as $after |
-            all($before[]; . as $item | [$after[] | select(.name == $item.name)] == [$item]) and
-            ([$before[] | select(.name as $n | ($names | index($n)) == null)] ==
-             [$after[] | select(.name as $n | ($names | index($n)) == null)]))
+            ($names | type == "array" and all(.[]; type == "string")) and
+            ($before | type == "array") and ($after | type == "array") and
+            ((reduce $after[] as $item ({}; .[$item.name] = $item)) as $by_name |
+             (reduce $names[] as $name ({}; .[$name] = true)) as $planned |
+             # An index must never hide a second row with the same name.
+             ($by_name | length) == ($after | length) and
+             all($before[]; . as $item | $by_name[$item.name] == $item) and
+             ([$before[] | select(.name as $n | $planned | has($n) | not)] ==
+              [$after[] | select(.name as $n | $planned | has($n) | not)])))
     ' 3<<< "$1" 4<<< "$2" <<< "$3" >/dev/null 2>&1 || {
         _sbom_log error 'Release inventory changed outside the planned SBOM additions'; return 7;
     }
