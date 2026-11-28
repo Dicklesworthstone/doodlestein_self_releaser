@@ -4516,7 +4516,8 @@ _shared_workflow_fixture() {
     run _routing_dsr --json check worker
     assert_equal 1 "$status"
     jq -e '(.details.throttled | map([.tool,.run_id])) == [["worker",12345]]' <<< "$output"
-    ! grep -q 'actions/workflows/release.yml/' "$TEST_TMPDIR/gh.calls"
+    run grep -q 'actions/workflows/release.yml/' "$TEST_TMPDIR/gh.calls"
+    assert_equal 1 "$status"
 
     : > "$TEST_TMPDIR/gh.calls"
     run _routing_dsr --json check Dicklesworthstone/ntm worker
@@ -4598,6 +4599,74 @@ _shared_workflow_fixture() {
         (.["12345"] | .tool == "worker" and .watch_admission.workflow_event.event == "release")' \
         "$DSR_STATE_DIR/triggered.json"
     assert_equal 1 "$(wc -l < "$TEST_TMPDIR/fallback.starts" | tr -d ' ')"
+}
+
+@test "shared workflow opt-out preserves distinct event owners without reviving aliases" {
+    _shared_workflow_fixture
+    yq -i '.enabled = false' "$DSR_CONFIG_DIR/repos.d/ntm.yaml"
+    yq -i '.workflow = ".github/workflows/release.yml" | .workflow_event = "release"' \
+        "$DSR_CONFIG_DIR/repos.d/worker.yaml"
+    printf 'tool_name: push-alias\nrepo: Dicklesworthstone/ntm\nworkflow: .github/workflows/release.yml\n' \
+        > "$DSR_CONFIG_DIR/repos.d/push-alias.yaml"
+    local history
+    history=$(_queued_release_run | jq '.workflow_runs[0].event = "release" |
+        .workflow_runs += [(.workflow_runs[0] + {id:67890,event:"push"}),
+                           (.workflow_runs[0] + {id:67891,event:"workflow_dispatch"})]')
+    _mock_gh_runs "$history" true
+
+    run _routing_dsr --json repos list
+    assert_equal 0 "$status"
+    jq -e '(.details.repos | map({key:.name,value:.enabled}) | from_entries) |
+        .worker == true and .ntm == false and .["push-alias"] == false and .["alias-worker"] == false' <<< "$output"
+    DSR_WATCH_FIXTURE_REAL_CHECK=1 run _routing_watch '{}' --auto-fallback --dry-run
+    assert_equal 0 "$status"
+    assert_contains "$output" "Would trigger fallback for worker"
+    [[ ! -e "$TEST_TMPDIR/fallback.starts" ]]
+
+    DSR_WATCH_FIXTURE_REAL_CHECK=1 run _routing_watch '{}' --auto-fallback
+    assert_equal 0 "$status"
+    _watch_completed 12345
+    jq -e '.attempts | keys == ["12345"] and
+        (.["12345"] | .tool == "worker" and .watch_admission.workflow_event.event == "release")' \
+        "$DSR_STATE_DIR/triggered.json"
+    assert_equal 1 "$(wc -l < "$TEST_TMPDIR/fallback.starts" | tr -d ' ')"
+}
+
+@test "shared workflow opt-out retains conservative admission for invalid event selectors" {
+    _shared_workflow_fixture
+    yq -i '.enabled = false' "$DSR_CONFIG_DIR/repos.d/ntm.yaml"
+    yq -i '.workflow = ".github/workflows/release.yml" | .workflow_event = "release"' \
+        "$DSR_CONFIG_DIR/repos.d/worker.yaml"
+    local invalid
+    for invalid in null false 42 '[]' '{}' '"schedule"'; do
+        yq -i ".workflow_event = $invalid" "$DSR_CONFIG_DIR/repos.d/ntm.yaml"
+        run _routing_dsr --json repos list
+        assert_equal 0 "$status"
+        jq -e '(.details.repos | map({key:.name,value:.enabled}) | from_entries) |
+            .worker == false and .ntm == false and .["alias-worker"] == false' <<< "$output"
+        run _routing_watch "$(jq '.details.throttled[0] += {tool:"worker",event:"release"}' \
+            <<< "$(_watch_run_json)")" --auto-fallback
+        assert_equal 0 "$status"
+        [[ ! -e "$TEST_TMPDIR/fallback.starts" && ! -e "$DSR_STATE_DIR/triggered.json" ]]
+    done
+}
+
+@test "shared workflow opt-out is rechecked after a different event becomes disabled" {
+    _shared_workflow_fixture
+    yq -i '.enabled = false' "$DSR_CONFIG_DIR/repos.d/ntm.yaml"
+    yq -i '.workflow = ".github/workflows/release.yml" | .workflow_event = "release"' \
+        "$DSR_CONFIG_DIR/repos.d/worker.yaml"
+    local check_json
+    check_json=$(jq '.details.throttled[0] += {tool:"worker",event:"release"}' <<< "$(_watch_run_json)")
+    run _routing_watch "$check_json" --auto-fallback --dry-run
+    assert_equal 0 "$status"
+    assert_contains "$output" "Would trigger fallback for worker"
+
+    yq '.workflow_event = "release"' "$DSR_CONFIG_DIR/repos.d/ntm.yaml" > "$TEST_TMPDIR/disabled-after-check.yaml"
+    DSR_WATCH_FIXTURE_CONFIG_AFTER_CHECK="$TEST_TMPDIR/disabled-after-check.yaml" \
+        run _routing_watch "$check_json" --auto-fallback
+    assert_equal 0 "$status"
+    [[ ! -e "$TEST_TMPDIR/fallback.starts" && ! -e "$DSR_STATE_DIR/triggered.json" ]]
 }
 
 @test "dsr check --all checks every workflow" {

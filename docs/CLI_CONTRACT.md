@@ -643,6 +643,13 @@ authorize fallback. The selected repository and policy are reread before every
 automatic admission, including when a throttled result predates a local edit.
 A duplicate registry entry cannot revive a per-tool opt-out. `repos list`
 reports the same effective inventory and preserves explicit `false` in JSON.
+Separate per-tool recipes can remain enabled when they select different
+workflow files or different supported events in the same file. An opt-out
+also disables aliases selecting its same file and event; registry-only aliases
+remain disabled because they have no independent build recipe. An ambiguous
+disabled workflow path vetoes every route in that repository, and an invalid
+disabled event vetoes every event in its workflow. Event ownership must still
+be unique before any enabled recipe can launch.
 
 Disabling a tool before launch preserves retry budget, cooldown, pending work
 and retained checkpoints. An already started worker rechecks the policy at its

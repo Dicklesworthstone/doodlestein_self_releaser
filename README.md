@@ -817,7 +817,7 @@ that workflow's runs count. When several tools share a repository, a tool name
 selects its own workflow. A repository name or the default check polls each
 distinct configured release workflow. Aliases using the same workflow share
 one poll. A per-tool opt-out still blocks automatic fallback across aliases of
-that repository. With `--all`, DSR polls the repository once and attributes runs to
+its workflow event and registry-only aliases of the repository. With `--all`, DSR polls the repository once and attributes runs to
 their configured workflows when it can identify the tool. Queued and in-progress runs are queried separately
 and paginated, so completed history cannot hide an older throttled release.
 For an older in-progress workflow, DSR also reads every job in the observed
@@ -1624,9 +1624,11 @@ pending or failed work. Disabling a tool preserves its pending source identity,
 attempt count, cooldown and build checkpoints, so re-enabling it resumes through
 the same checks. It does not cancel an already running worker. In a shared
 repository, tools with their own per-tool recipes and distinct release
-workflow files can remain enabled independently. A second name for the
-disabled workflow, a registry-only alias, or a recipe with an ambiguous
-workflow cannot override the opt-out. Explicit
+workflow files or supported workflow events can remain enabled independently.
+For example, disabling a `push` recipe does not disable the sole `release`
+recipe in the same workflow file. A second name for the disabled file and
+event, a registry-only alias, or an ambiguous workflow or event cannot override
+the opt-out. Explicit
 `dsr check`, `build`, `release` and `fallback` commands remain available for
 manual diagnosis and recovery; `enabled` controls watcher automation.
 

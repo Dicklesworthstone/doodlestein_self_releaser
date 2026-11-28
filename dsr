@@ -1496,12 +1496,14 @@ _check_configured_repos() {
         seen_tools["$tool"]=1
         records+=("$line")
     done <<< "$registry_entries"
-    # Only independently configured release workflows can remain active
-    # alongside an opt-out. Registry aliases have no build authority, and an
-    # ambiguous per-tool route cannot prove that it selects a different run.
+    # Independently configured workflow events can remain active alongside an
+    # opt-out, including recipes sharing one workflow file. Registry aliases
+    # have no build authority; an ambiguous path or event cannot prove that it
+    # selects a different run and must retain the broader veto.
     printf '%s\n' ${records[@]+"${records[@]}"} | jq -sc '
+        def supported_event: IN("push","release","workflow_dispatch");
         (reduce (.[] | select(has("watch_route") and .enabled == false)) as $r
-            ({}; .[$r.repo | ascii_downcase] += [$r.watch_route])) as $disabled |
+            ({}; .[$r.repo | ascii_downcase] += [{path:$r.watch_route,event:$r.watch_event}])) as $disabled |
         # A single workflow file may handle several GitHub events for
         # different release recipes. Only an event with one owner can launch.
         ([.[] | select(.watch_route != null)] | group_by([(.repo | ascii_downcase),.watch_route]) |
@@ -1509,10 +1511,13 @@ _check_configured_repos() {
             .[$group[0].repo | ascii_downcase][$group[0].watch_route] = {
                 path:$group[0].watch_route, owners:($group | group_by(.watch_event) |
                     map(select(length == 1) | .[0] |
-                        select((.watch_event | IN("push","release","workflow_dispatch")) and .tool != "") |
+                        select((.watch_event | supported_event) and .tool != "") |
                         {key:.watch_event,value:.tool}) | from_entries)})) as $shared |
         .[] | . as $r | ($disabled[$r.repo | ascii_downcase] // []) as $routes |
-        if any($routes[]; . == null or $r.watch_route == null or . == $r.watch_route)
+        if any($routes[]; .path == null or $r.watch_route == null or
+            (.path == $r.watch_route and
+                ((.event | supported_event | not) or ($r.watch_event | supported_event | not) or
+                 .event == $r.watch_event)))
         then .enabled = false else . end |
         ($shared[$r.repo | ascii_downcase][$r.watch_route // ""]) as $route |
         if $route == null then . else .shared_workflow = $route end |
