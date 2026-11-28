@@ -74,6 +74,7 @@ gh_api() {
             [[ "$MODE" != network ]] || return 8
             [[ "$MODE" != timeout ]] || { sleep 30; return 0; }
             cat "$REMOTE/repository.json"
+            if [[ "$MODE" == stopped-* ]]; then return "${MODE#stopped-}"; fi
             [[ "$MODE" != multiple-json ]] || cat "$REMOTE/repository.json" ;;
         'repos/acme/tool/releases?per_page=100&page='*)
             page="${1##*page=}"
@@ -349,6 +350,14 @@ capture verify
 elapsed=$((SECONDS-start))
 check 'blocked API terminates with interrupted/timeout status' test "$status" -eq 5
 check 'API deadline bounds a stalled transport' test "$elapsed" -le 5
+for stopped in 2 124 125; do
+    new_case "stopped-read-$stopped"
+    MODE="stopped-$stopped"
+    capture verify
+    check "adapter status $stopped stops verification after a complete repository response" test "$status" -eq 5
+    check "adapter status $stopped prevents further release reads" test "$(wc -l < "$CASE/api.log")" -eq 1
+    check "adapter status $stopped emits no verification receipt" test -z "$output"
+done
 new_case download-deadline
 DOWNLOAD_MODE=timeout; start=$SECONDS
 capture verify

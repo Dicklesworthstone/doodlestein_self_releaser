@@ -44,33 +44,26 @@ _sbr_require() {
     export DSR_GH_TOKEN="$token" GITHUB_TOKEN="$token" GH_TOKEN="$token"
 }
 
-# A scoped Bash process group bounds the adapter call, including its retries and
-# descendants. No GNU-only timeout dependency and no changes to caller traps or
-# job-control policy. Functions remain in the forked shell, not an exported shim.
+# Creation, upload and promotion can commit a remote effect before a transport
+# times out. The supervisor owns the deadline even if a TERM handler later
+# reports success. Only a new invocation may reconcile that outcome.
 _sbr_run() (
-    local seconds="${SBOM_REMOTE_TIMEOUT:-900}" worker watcher status=0 cleanup
+    local seconds="${SBOM_REMOTE_TIMEOUT:-900}" status=0
     [[ "$seconds" =~ ^[1-9][0-9]{0,4}$ ]] || return 4
-    set -m
-    "$@" &
-    worker=$!
-    (
-        sleep "$seconds" || exit
-        kill -TERM -- "-$worker" 2>/dev/null || exit
-        sleep 1
-        kill -KILL -- "-$worker" 2>/dev/null || true
-    ) &
-    watcher=$!
-    printf -v cleanup 'kill -TERM -- -%s -%s 2>/dev/null || true; kill -KILL -- -%s -%s 2>/dev/null || true; wait %s %s 2>/dev/null || true' \
-        "$worker" "$watcher" "$worker" "$watcher" "$worker" "$watcher"
-    # shellcheck disable=SC2064
-    trap "$cleanup" EXIT
-    trap 'exit 5' HUP INT TERM
-    wait "$worker" 2>/dev/null || status=$?
-    if ((status >= 128)); then
-        _sbom_log error 'GitHub operation interrupted or exceeded SBOM_REMOTE_TIMEOUT'
-        status=5
+    # Keep the supervisor's descriptor probes independent of the caller's
+    # POSIX special-builtin and errexit settings, as for the local scanner.
+    export -n SHELLOPTS || return 4
+    set +e +o posix
+    if ! declare -F run_with_timeout >/dev/null || ! declare -F _gh_operation_interrupted >/dev/null; then
+        # shellcheck source=src/guardrails.sh
+        source "$_SBOM_RELEASE_MODULE_DIR/guardrails.sh" || return 3
     fi
-    exit "$status"
+    run_with_timeout "$seconds" "$@" </dev/null || status=$?
+    if _gh_operation_interrupted "$status" || ((status == 128)); then
+        _sbom_log error 'GitHub operation interrupted or exceeded SBOM_REMOTE_TIMEOUT'
+        return 5
+    fi
+    return "$status"
 )
 
 _sbr_api() {

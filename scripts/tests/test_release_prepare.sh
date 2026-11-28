@@ -30,7 +30,17 @@ fixture_stop() {
 }
 # These replace authentication, transport and the transport timeout only.
 _sbr_require() { [[ ! -e "$CASE/auth-fail" ]]; }
-_sbr_run() { "$@"; }
+_sbr_run() {
+    if [[ -f "$CASE/supervise" ]]; then
+        (
+            source "$ROOT/src/sbom.sh" || return 3
+            source "$ROOT/src/sbom_release.sh" || return 3
+            SBOM_REMOTE_TIMEOUT=1 _sbr_run "$@"
+        )
+    else
+        "$@"
+    fi
+}
 gh_resolve_tag_sha() {
     [[ ! -e "$CASE/tag-missing" ]] || return 7
     cat "$CASE/sha" || return $?
@@ -86,6 +96,14 @@ gh() {
     fi
     jq -c '.+{id:42,node_id:"REL42",url:"https://api.github.com/repos/acme/tool/releases/42",
         upload_url:"https://uploads.github.com/repos/acme/tool/releases/42/assets{?name,label}"}' "$8" > "$CASE/release"
+    if [[ -f "$CASE/supervise" ]]; then
+        # GitHub accepted the draft and returned its body, but the transport
+        # stalls before exiting, then reports success when the deadline fires.
+        trap 'exit 0' TERM
+        cat "$CASE/release" || return 1
+        sleep 30
+        return
+    fi
     [[ ! -e "$CASE/post-move-tag" ]] || printf '%s\n' "$OTHER" > "$CASE/sha"
     [[ ! -e "$CASE/post-duplicate" ]] || touch "$CASE/duplicate"
     [[ ! -e "$CASE/lost-ack" ]] || return 8
@@ -210,6 +228,21 @@ test_terminal_creation() {
     check posts 2
 }
 
+test_creation_deadline() {
+    new_case
+    touch "$CASE/supervise"
+    run
+    check assert_rc 5
+    check json 'length==1 and .[0].status=="error" and .[0].exit_code==5'
+    check test "$(tail -n 1 "$CASE/calls")" = POST
+    check jq -e '.id==42 and .draft' "$CASE/release"
+    check jq -e '.phase=="uncertain" and .attempts==1 and .candidate_id==null and .context==null' "$(state_file)"
+    run
+    check assert_rc 0
+    check posts 1
+    check json '.[0].context.release.id==42 and .[0].creation_attempts==1'
+}
+
 test_terminal_preparation_reads() {
     local probe boundary occurrence selected="${1:-all}"
     case "$selected" in all|tag:2|tag:3|tag:4|tag:5|listing:3|context:2) ;; *) return 4 ;; esac
@@ -310,6 +343,7 @@ if [[ "${1:-}" == --large-notes-only ]]; then
 fi
 
 test_terminal_creation
+test_creation_deadline
 test_terminal_preparation_reads
 
 new_case
