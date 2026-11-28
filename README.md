@@ -2439,6 +2439,7 @@ Verify the release from the machines that will run its binaries:
 
 ```bash
 dsr verify upgrade ntm --host linux-builder,mac-builder --version 1.2.3
+dsr verify upgrade ntm --host win-builder --version 1.2.3
 dsr verify upgrade ntm --all-hosts --version 1.2.3 --dry-run
 dsr --json verify upgrade --all-tools --platform linux/amd64
 ```
@@ -2452,6 +2453,8 @@ selects every enabled host. The existing `--all` option, also spelled
 DSR sends a self-contained verification runner over SSH and uses the host's
 installed updater by default. The host does not need DSR installed. Linux and
 macOS workers need Bash 4+, jq, mikefarah yq v4, and standard process utilities.
+Windows workers need PowerShell 7.4+ on their SSH command PATH; they receive a
+standalone PowerShell worker and do not need Bash, jq, yq, or an installed DSR.
 The runner checks the observed OS/architecture against the selected host before
 running the updater. An unavailable host never falls back to checking locally.
 
@@ -2464,12 +2467,18 @@ and features. Map different checkout locations in the tool recipe:
 upgrade_source_paths:
   linux-builder: /data/projects/ntm
   mac-builder: /Users/builder/projects/ntm
+  win-builder: C:/projects/ntm
 ```
 
 Without a mapping, `local_path` is interpreted on the selected host. Paths
 must be absolute. This command does not transfer source trees, install
 compilers, or replace installed tools. It checks the updater in the selected
 checkout; it does not attest that checkout as the source of a published asset.
+Windows source checks support Go and Rust. Bun/TypeScript tools can use their
+installed updater on Windows; requesting a Windows source build for those
+languages reports an explicit dependency error. Native Windows commands run
+inside a JobObject so completion, deadlines, and worker exit retire their
+remaining child processes.
 
 JSON reports each selected host, its observed platform and hostname, the
 expected and reported release versions, updater output and exit status.

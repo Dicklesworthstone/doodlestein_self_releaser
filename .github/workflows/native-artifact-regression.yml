@@ -43,7 +43,9 @@ on:
       - scripts/tests/test_toolchain_detect.sh
       - scripts/tests/test_upgrade_verify.sh
       - scripts/tests/test_upgrade_verify_remote.sh
+      - scripts/tests/test_upgrade_verify_windows.ps1
       - src/upgrade_verify_remote.sh
+      - src/upgrade_verify_windows.ps1
       - scripts/tests/test_generated_installer_source.sh
       - scripts/tests/test_generated_installer_workspace_bootstrap.sh
       - dsr
@@ -684,5 +686,36 @@ jobs:
         with:
           name: upgrade-host-evidence-${{ matrix.os }}
           path: ${{ runner.temp }}/upgrade-host-evidence
+          retention-days: 7
+          if-no-files-found: error
+
+  upgrade-windows:
+    if: github.repository == 'Dicklesworthstone/doodlestein_self_releaser' && github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify native Windows updater execution and process cleanup
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = Join-Path $env:RUNNER_TEMP 'upgrade-windows-evidence'
+          New-Item -ItemType Directory -Force $evidence | Out-Null
+          $env:GOCACHE = Join-Path $env:RUNNER_TEMP 'dsr-upgrade-go-cache'
+          $env:CARGO_HOME = Join-Path $env:RUNNER_TEMP 'dsr-upgrade-cargo-home'
+          $env:DOTNET_PROCESSOR_COUNT = '2'
+          & pwsh -NoLogo -NoProfile -NonInteractive -File scripts/tests/test_upgrade_verify_windows.ps1 -RequireNative -RequireCompilers *>&1 |
+            Tee-Object -FilePath (Join-Path $evidence 'native-windows.log')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (git status --porcelain) { throw 'Native qualification changed the checkout' }
+      - name: Retain native Windows verification results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: upgrade-windows-evidence
+          path: ${{ runner.temp }}/upgrade-windows-evidence
           retention-days: 7
           if-no-files-found: error

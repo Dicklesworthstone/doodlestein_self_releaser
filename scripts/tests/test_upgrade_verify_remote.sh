@@ -137,6 +137,7 @@ jq -n --arg platform "$PLATFORM" --arg wrong "$WRONG_PLATFORM" '{hosts:{
     cancelled:{platform:$platform,connection:"ssh",ssh_host:"fixture-cancel"},
     later:{platform:$platform,connection:"ssh",ssh_host:"fixture-later"},
     windows:{platform:"windows/amd64",connection:"ssh",ssh_host:"fixture-windows"},
+    windows_local:{platform:"windows/amd64",connection:"local"},
     disabled:{platform:$platform,connection:"ssh",ssh_host:"fixture-disabled",enabled:false}
 }}' > "$DSR_HOSTS_FILE" || exit 1
 jq -n --arg source "$WORK/local-source" --arg remote "$WORK/remote-source" --arg literal "$LITERAL" \
@@ -172,7 +173,7 @@ destination=$1
 shift
 printf '%s\n' "$destination" >> "$DSR_UPGRADE_FIXTURE_SSH_LOG"
 case "$destination" in
-    fixture-good|fixture-later) ;;
+    fixture-good|fixture-later|fixture-windows) ;;
     fixture-offline) printf 'fixture: connection refused\n' >&2; exit 255 ;;
     fixture-cancel)
         exec python3 -c 'import os, signal; signal.signal(signal.SIGINT, signal.SIG_DFL); os.kill(os.getpid(), signal.SIGINT)'
@@ -472,6 +473,27 @@ check 'all-tools selection composes with host planning' test "$STATUS" -eq 0
 check 'all-tools plan includes each configured explicit updater' json_is \
     'length == 1 and .[0].details.mode == "hosts" and .[0].details.summary.planned == 2'
 check 'all-tools dry-run invokes no transport or updater' no_execution
+
+# Exercise the complete Windows transport and JSON loader with genuine pwsh.
+# This host is Linux/macOS, so the correct outcome is an observed-platform
+# refusal. Positive native execution belongs to the Windows worker fixture;
+# no platform-observation replacement is installed in these controller tests.
+if command -v pwsh >/dev/null; then
+    for selected_host in windows_local windows; do
+        new_case "powershell-controller-$selected_host"
+        run_module upgrade-demo --host "$selected_host" --version v1.2.3
+        check "PowerShell controller refuses a non-Windows $selected_host worker" test "$STATUS" -eq 1
+        check "PowerShell $selected_host receipt retains real platform and selected release" report_is \
+            ".checks[0].host == \"$selected_host\" and .checks[0].platform == \"$PLATFORM\" and
+             .checks[0].expected_platform == \"windows/amd64\" and .checks[0].expected_version == \"1.2.3\" and
+             .checks[0].verification_exit_code == 4 and .checks[0].status == \"error\" and
+             .summary.passed == 0 and .summary.failed == 1"
+        check "PowerShell $selected_host platform refusal cannot run an updater" test ! -e "$CASE/updater.jsonl"
+    done
+    check 'Windows transport uses its configured SSH destination' bash -c '[[ $(cat "$1") == fixture-windows ]]' _ "$CASE/ssh.log"
+else
+    printf 'SKIP: PowerShell controller transport requires pwsh\n'
+fi
 
 printf '%s checks, %s failures\n' "$checks" "$failures"
 [[ "$failures" -eq 0 ]]

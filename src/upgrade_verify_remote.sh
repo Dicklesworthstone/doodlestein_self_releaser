@@ -262,11 +262,24 @@ DSR_UPGRADE_MODULE_LOAD
     printf '_upgrade_host_unix_run "$runtime/request.json" "$runtime"\nexit $?\n} </dev/null\n'
 }
 
+# PowerShell receives the same JSON request as Unix. The tiny fixed loader
+# reads all program bytes before evaluating code, avoiding per-argument size
+# limits and preventing a child process from consuming future program text.
+_upgrade_host_windows_program() {
+    local request="$1" encoded runtime="$_DSR_UPGRADE_REMOTE_DIR/upgrade_verify_windows.ps1"
+    [[ -f "$runtime" && ! -L "$runtime" ]] || return 3
+    command -v base64 >/dev/null && command -v tr >/dev/null || return 3
+    encoded=$(printf '%s' "$request" | base64 | tr -d '\r\n') || return 3
+    printf '$DsrUpgradeRequest = ConvertFrom-Json -AsHashtable -InputObject ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\x27%s\x27)))\n' "$encoded"
+    cat "$runtime"
+}
+
 # Each configured host is invoked once per selected tool. A connection failure
 # creates a failed receipt for that host; it never triggers a local fallback.
 _upgrade_host_execute() (
     local host="$1" config="$2" request="$3" host_timeout="$4"
-    local platform connection destination program result status=0 diagnostics work code
+    local platform connection destination program result status=0 diagnostics work code remote_command
+    local -a runner=()
     platform=$(jq -r .platform <<< "$config") || return 4
     connection=$(jq -r .connection <<< "$config") || return 4
     destination=$(jq -r .ssh_host <<< "$config") || return 4
@@ -275,12 +288,26 @@ _upgrade_host_execute() (
     trap 'rm -rf -- "$work"' EXIT
     program="$work/program"
     if [[ "$platform" == windows/* ]]; then
-        _upgrade_host_error "$request" 3 'Native Windows upgrade verification runtime is unavailable' dependency
-        return 3
+        if ! _upgrade_host_windows_program "$request" > "$program"; then
+            _upgrade_host_error "$request" 3 'Native Windows upgrade verification runtime is unavailable' dependency
+            return 3
+        fi
+        # UTF-16LE encoded fixed loader:
+        # [Console]::InputEncoding=[Text.UTF8Encoding]::new($false);[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);&([ScriptBlock]::Create([Console]::In.ReadToEnd()))
+        local loader='WwBDAG8AbgBzAG8AbABlAF0AOgA6AEkAbgBwAHUAdABFAG4AYwBvAGQAaQBuAGcAPQBbAFQAZQB4AHQALgBVAFQARgA4AEUAbgBjAG8AZABpAG4AZwBdADoAOgBuAGUAdwAoACQAZgBhAGwAcwBlACkAOwBbAEMAbwBuAHMAbwBsAGUAXQA6ADoATwB1AHQAcAB1AHQARQBuAGMAbwBkAGkAbgBnAD0AWwBUAGUAeAB0AC4AVQBUAEYAOABFAG4AYwBvAGQAaQBuAGcAXQA6ADoAbgBlAHcAKAAkAGYAYQBsAHMAZQApADsAJgAoAFsAUwBjAHIAaQBwAHQAQgBsAG8AYwBrAF0AOgA6AEMAcgBlAGEAdABlACgAWwBDAG8AbgBzAG8AbABlAF0AOgA6AEkAbgAuAFIAZQBhAGQAVABvAEUAbgBkACgAKQApACkA'
+        runner=(pwsh -NoLogo -NoProfile -NonInteractive -EncodedCommand "$loader")
+        remote_command="pwsh -NoLogo -NoProfile -NonInteractive -EncodedCommand $loader"
+        if [[ "$connection" == local ]] && ! command -v pwsh >/dev/null; then
+            _upgrade_host_error "$request" 3 'PowerShell 7.4 or newer is required on the selected Windows host' dependency
+            return 3
+        fi
+    else
+        _upgrade_host_unix_program "$request" > "$program" || return $?
+        runner=(env -u BASH_ENV -u ENV bash --noprofile --norc -s)
+        remote_command='env -u BASH_ENV -u ENV bash --noprofile --norc -s'
     fi
-    _upgrade_host_unix_program "$request" > "$program" || return $?
     if [[ "$connection" == local ]]; then
-        run_with_timeout "$host_timeout" env -u BASH_ENV -u ENV bash --noprofile --norc -s \
+        run_with_timeout "$host_timeout" "${runner[@]}" \
             < "$program" > "$work/result.json" 2> "$work/diagnostics" || status=$?
     else
         if ! command -v ssh >/dev/null; then
@@ -288,7 +315,7 @@ _upgrade_host_execute() (
             return 3
         fi
         run_with_timeout "$host_timeout" ssh -T -o BatchMode=yes -o ConnectTimeout=10 \
-            "$destination" 'env -u BASH_ENV -u ENV bash --noprofile --norc -s' \
+            "$destination" "$remote_command" \
             < "$program" > "$work/result.json" 2> "$work/diagnostics" || status=$?
     fi
     diagnostics=$(cat "$work/diagnostics") || diagnostics=''

@@ -4129,16 +4129,27 @@ Bash 4+, jq, mikefarah yq v4, ps and standard shell utilities are required.
 The runner observes its OS, architecture and hostname before checking tools,
 and refuses a mismatch with the configured platform before compilation or
 updater execution. A failed connection never permits local fallback.
-Native Windows requires a separate PowerShell runtime; absent that runtime,
-the selected check explicitly reports a dependency failure.
+Native Windows receives a standalone PowerShell worker through the same
+bounded transport. It requires PowerShell 7.4+ (`pwsh`) on the host's SSH
+command PATH, and no remote DSR, Bash, jq or yq installation. The worker observes
+the native OS architecture, so an amd64 process on an ARM64 Windows host cannot
+silently satisfy an amd64 host selection. Missing runtimes and wrong observed
+platforms fail explicitly. Native commands start suspended, enter a private
+kill-on-close JobObject before running, and retire their remaining children
+on completion, timeout, or worker exit.
 
 The selected recipe carries only the primary binary name, literal updater
 argument array and supported source-build fields. Optional
 `upgrade_source_paths: {HOST: ABSOLUTE_PATH}` overrides `local_path` for a
 particular host. An unmapped `local_path` is interpreted on that host.
-Source trees are not copied or fetched. Builds use the existing Go, Rust or
-Bun/TypeScript primary-executable logic and the host's installed compiler,
-with a fresh temporary output directory. No installed executable is replaced.
+Source trees are not copied or fetched. Unix builds use the existing Go, Rust
+or Bun/TypeScript primary-executable logic. Windows source verification supports
+Go and Rust, including the selected source subdirectory/entry, Cargo package,
+binary and features. Windows Bun/TypeScript source requests fail with dependency
+status 3; their installed updater checks remain available. Windows source paths
+must be drive-qualified absolute paths such as `C:/projects/ntm`.
+Builds use the host's installed compiler and a fresh temporary output directory.
+No installed executable is replaced.
 These are checkout-based updater checks, not source attestations for a release.
 
 `UPGRADE_VERIFY_TIMEOUT` defaults to 30 seconds for updater execution and
