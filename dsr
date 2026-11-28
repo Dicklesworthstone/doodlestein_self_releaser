@@ -5581,50 +5581,39 @@ EOF
     _build_get_archive_format() {
         local tool="$1"
         local os="$2"
-        local format=""
+        local document='{}' format
         local config_dir="${DSR_CONFIG_DIR:-$HOME/.config/dsr}"
         local tool_config="$config_dir/repos.d/${tool}.yaml"
 
-        # NOTE: $tool and $os are interpolated via env vars + strenv()
-        # rather than spliced directly into the yq path expression.
-        # Same defense-in-depth class as the round-4 config.sh fix:
-        # if either ever contains a yq metachar (`.`, `[`, `(`, …)
-        # the directly-spliced form silently returns the wrong value
-        # or evaluates an unintended expression.
-        if command -v yq &>/dev/null; then
-            if [[ -f "$tool_config" ]]; then
-                format=$(DSR_OS="$os" yq -r '.archive_format[strenv(DSR_OS)] // ""' "$tool_config" 2>/dev/null)
-                [[ "$format" == "null" ]] && format=""
-                if [[ -n "$format" ]]; then
-                    echo "$format"
-                    return 0
-                fi
-                format=$(yq -r '.archive_format // ""' "$tool_config" 2>/dev/null)
-                if [[ "$format" != "null" && "$format" != "" && "$format" != "{"* ]]; then
-                    echo "$format"
-                    return 0
-                fi
-            fi
-
-            if [[ -f "$DSR_REPOS_FILE" ]]; then
-                format=$(DSR_TOOL="$tool" DSR_OS="$os" yq -r '.tools[strenv(DSR_TOOL)].archive_format[strenv(DSR_OS)] // ""' "$DSR_REPOS_FILE" 2>/dev/null)
-                [[ "$format" == "null" ]] && format=""
-                if [[ -n "$format" ]]; then
-                    echo "$format"
-                    return 0
-                fi
-                format=$(DSR_TOOL="$tool" yq -r '.tools[strenv(DSR_TOOL)].archive_format // ""' "$DSR_REPOS_FILE" 2>/dev/null)
-                if [[ "$format" != "null" && "$format" != "" && "$format" != "{"* ]]; then
-                    echo "$format"
-                    return 0
-                fi
-            fi
+        command -v yq &>/dev/null && command -v jq &>/dev/null || return 3
+        # A partial OS map supplies defaults for its missing entries; it is
+        # never itself a format string. The per-tool recipe is the build
+        # authority even when a field or selected OS entry is absent.
+        if [[ -f "$tool_config" ]]; then
+            document=$(_config_read_single_mapping_json "$tool_config") || return $?
+        elif [[ -f "$DSR_REPOS_FILE" ]]; then
+            document=$(_config_read_single_mapping_json "$DSR_REPOS_FILE") || return $?
+            document=$(jq -ce --arg tool "$tool" '
+                .tools[$tool] // {} | if type == "object" then .
+                else error("tool configuration must be an object") end
+            ' <<< "$document") || return 4
         fi
 
-        case "$os" in
-            windows) echo "zip" ;;
-            *) echo "tar.gz" ;;
-        esac
+        if ! format=$(jq -er --arg os "$os" '
+            (if .archive_format == null then ""
+             elif (.archive_format | type) == "string" then .archive_format
+             elif (.archive_format | type) == "object" then
+                 if .archive_format[$os] == null then "" else .archive_format[$os] end
+             else error("archive_format must be a string or OS mapping") end) |
+            if type != "string" then error("archive format must be a string")
+            elif . == "" then (if $os == "windows" then "zip" else "tar.gz" end)
+            elif . == "tar.gz" or . == "tgz" or . == "tar.xz" or . == "zip" or . == "binary" or . == "none" then .
+            else error("unsupported archive format") end
+        ' <<< "$document" 2>/dev/null); then
+            log_error "Invalid archive format for $tool $os"
+            return 4
+        fi
+        printf '%s\n' "$format"
     }
 
     _build_get_include_files() {
@@ -6001,7 +5990,10 @@ EOF
         arch="${target#*/}"
 
         local format
-        format=$(_build_get_archive_format "$tool" "$os")
+        format=$(_build_get_archive_format "$tool" "$os") || {
+            collect_failed=true
+            return 1
+        }
 
         local compat_ext
         compat_ext=$(_build_detect_compat_ext "$tool" "$repo_path")
@@ -6244,7 +6236,10 @@ EOF
                     (map(select(endswith("-gnu"))) + .) | .[0] // ""
                 ' "$manifest_file") || return 1
             fi
-            format=$(_build_get_archive_format "$tool" "$os")
+            format=$(_build_get_archive_format "$tool" "$os") || {
+                collect_failed=true
+                return 1
+            }
 
             local compat_ext
             compat_ext=$(_build_detect_compat_ext "$tool" "$repo_path")

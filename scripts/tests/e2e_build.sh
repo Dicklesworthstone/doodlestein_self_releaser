@@ -1664,10 +1664,60 @@ test_build_names_workflow_archives() {
     done
 }
 
+test_build_archive_format_policies() {
+    ((TESTS_RUN++))
+    if [[ "$HAS_YQ" != true ]]; then skip "yq required for archive format policies"; return 0; fi
+    harness_setup
+    mkdir -p "$DSR_CONFIG_DIR/repos.d"
+    printf 'tools:\n  lane-tool:\n    archive_format: tar.xz\n' > "$DSR_CONFIG_DIR/repos.yaml"
+    # Exercise the same selector used by both real packaging callers. These
+    # configuration cases complement the complete cross-platform builds below.
+    if (
+        # shellcheck source=../../src/config.sh
+        source "$PROJECT_ROOT/src/config.sh" || exit 1
+        # shellcheck source=../../src/logging.sh
+        source "$PROJECT_ROOT/src/logging.sh" || exit 1
+        # shellcheck disable=SC1090
+        source <(sed -n '/^    _build_get_archive_format() {/,/^    }/p' "$DSR_CMD") || exit 1
+        while read -r configuration os expected expected_rc; do
+            printf '%s\n' "$configuration" > "$DSR_CONFIG_DIR/repos.d/lane-tool.yaml" || exit 1
+            actual="" rc=0
+            actual=$(_build_get_archive_format lane-tool "$os" 2> "$TEST_TMPDIR/format-error") || rc=$?
+            [[ "$expected" != - ]] || expected=""
+            if [[ "$actual" != "$expected" || "$rc" != "$expected_rc" ]]; then
+                printf 'Archive format %s for %s: expected %s/exit%s, got %s/exit%s\n' \
+                    "$configuration" "$os" "$expected" "$expected_rc" "$actual" "$rc" >&2
+                cat "$TEST_TMPDIR/format-error" >&2
+                exit 1
+            fi
+        done <<'FORMATS'
+{"archive_format":"tar.xz"} linux tar.xz 0
+{"archive_format":"tar.xz"} windows tar.xz 0
+{"archive_format":"tgz"} linux tgz 0
+{"archive_format":"binary"} windows binary 0
+{"archive_format":"none"} linux none 0
+{"archive_format":{"linux":"tar.xz"}} darwin tar.gz 0
+{"archive_format":{"windows":null}} windows zip 0
+{} windows zip 0
+{"archive_format":false} windows - 4
+{"archive_format":["zip"]} windows - 4
+{"archive_format":{"windows":false}} windows - 4
+{"archive_format":{"windows":["zip"]}} windows - 4
+{"archive_format":"unsupported"} linux - 4
+FORMATS
+    ); then
+        pass "archive format scalars, OS defaults and invalid-value refusals"
+    else
+        fail "archive format policies"
+    fi
+    harness_teardown
+}
+
 test_build_packages_cross_platform_workflow_outputs() {
     ((TESTS_RUN++))
     if [[ "$HAS_YQ" != true ]]; then skip "yq required for cross-platform packaging"; return 0; fi
     harness_setup
+    local format_policy="${1:-complete}"
     local repo="$TEST_TMPDIR/repo" out="$TEST_TMPDIR/out" inputs="$TEST_TMPDIR/source-assets"
     local manifest="$out/lane-tool-v1.2.3-manifest.json" platform triple format name member label digest problems=()
     seed_lane_archive_fixture "$repo"
@@ -1675,6 +1725,13 @@ test_build_packages_cross_platform_workflow_outputs() {
         .install_script_compat="${name}-${target_triple}" |
         .archive_format={"linux":"tar.gz","darwin":"tar.gz","windows":"zip"} |
         .include_files=["LICENSE"]' "$DSR_CONFIG_DIR/repos.d/lane-tool.yaml" || return 1
+    if [[ "$format_policy" == partial ]]; then
+        # A Linux compression override must preserve defaults for other OSes.
+        # The per-tool recipe also owns omissions; stale registry settings
+        # cannot change the archives produced by this workflow job.
+        yq -i '.archive_format={"linux":"tar.xz"}' "$DSR_CONFIG_DIR/repos.d/lane-tool.yaml" || return 1
+        printf 'tools:\n  lane-tool:\n    archive_format: tar.xz\n' > "$DSR_CONFIG_DIR/repos.yaml"
+    fi
     mkdir -p "$inputs"
     while read -r platform triple member; do
         printf 'executable for %s\n' "$platform" > "$inputs/$member"
@@ -1702,14 +1759,15 @@ EOF
     CROSS_INPUT="$inputs" exec_run run_lane_build lane-tool --version 1.2.3 --target linux/amd64 --output-dir "$out"
     [[ "$(exec_status)" == 0 ]] || problems+=("build returned $(exec_status)")
     while read -r platform triple member format; do
+        if [[ "$format_policy" == partial && "$platform" == linux/* ]]; then format=tar.xz; fi
         for label in "lane-tool-1.2.3" "lane-tool"; do
             name="$label-$triple.$format"
             if [[ "$format" == zip ]]; then
                 [[ "$(unzip -p "$out/$name" "$member" 2>/dev/null)" == "executable for $platform" ]] || problems+=("$name payload")
                 unzip -p "$out/$name" LICENSE 2>/dev/null | cmp -s - "$repo/LICENSE" || problems+=("$name LICENSE")
             else
-                [[ "$(tar -xOzf "$out/$name" "$member" 2>/dev/null)" == "executable for $platform" ]] || problems+=("$name payload")
-                tar -xOzf "$out/$name" LICENSE 2>/dev/null | cmp -s - "$repo/LICENSE" || problems+=("$name LICENSE")
+                [[ "$(tar -xOf "$out/$name" "$member" 2>/dev/null)" == "executable for $platform" ]] || problems+=("$name payload")
+                tar -xOf "$out/$name" LICENSE 2>/dev/null | cmp -s - "$repo/LICENSE" || problems+=("$name LICENSE")
             fi
             digest=$(sha256sum "$out/$name" 2>/dev/null | cut -d' ' -f1)
             jq -e --arg n "$name" --arg p "$platform" --arg t "$triple" --arg sha "$digest" \
@@ -1732,8 +1790,8 @@ TARGETS
     CROSS_INPUT="$inputs" exec_run run_lane_build lane-tool --version 1.2.3 --target linux/amd64 --output-dir "$out"
     [[ "$(exec_status)" == 1 ]] || problems+=("corrupt Windows archive did not fail collection")
     lane_publication_matches "$out" "$out/lane-tool-v1.2.3-manifest.json" false || problems+=("corrupt cross-platform output publishable")
-    if [[ ${#problems[@]} == 0 ]]; then pass "one workflow job packages each produced platform";
-    else fail "cross-platform workflow: ${problems[*]}"; echo "stderr: $(exec_stderr | tail -12)"; fi
+    if [[ ${#problems[@]} == 0 ]]; then pass "one workflow job packages each produced platform ($format_policy formats)";
+    else fail "cross-platform workflow ($format_policy formats): ${problems[*]}"; echo "stderr: $(exec_stderr | tail -12)"; fi
     harness_teardown
 }
 
@@ -2449,7 +2507,9 @@ PY
 }
 
 if [[ "${1:-}" == --cross-platform-workflow-only ]]; then
+    test_build_archive_format_policies
     test_build_packages_cross_platform_workflow_outputs
+    test_build_packages_cross_platform_workflow_outputs partial
     [[ "$TESTS_FAILED" == 0 && "$TESTS_SKIPPED" == 0 ]]
     exit $?
 fi
@@ -2544,7 +2604,9 @@ test_build_completes_lane_archive_with_include_files
 test_build_refuses_attested_thin_lane_archive
 test_build_checks_prebuilt_include_contract
 test_build_names_workflow_archives
+test_build_archive_format_policies
 test_build_packages_cross_platform_workflow_outputs
+test_build_packages_cross_platform_workflow_outputs partial
 test_build_validates_prebuilt_archives_without_includes
 test_build_workflow_zip_admission
 test_build_packages_each_target_triple_variant
