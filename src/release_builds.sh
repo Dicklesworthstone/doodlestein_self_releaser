@@ -304,8 +304,14 @@ def validate(value):
             job.setdefault("offline", False)
             require(type(job["offline"]) is bool, "offline must be boolean", 4)
         elif kind == "import":
-            require(set(job) == (base - {"timeout"}) | {"manifest", "manifest_sha256", "artifacts_dir"} and sha(job["manifest_sha256"]), "invalid imported job", 4)
-            path(job["manifest"]); path(job["artifacts_dir"])
+            fields = set(job) - (base - {"timeout"})
+            require(sha(job.get("manifest_sha256")), "import requires a manifest SHA-256", 4)
+            if fields == {"manifest", "manifest_sha256", "artifacts_dir"}:
+                path(job["manifest"]); path(job["artifacts_dir"])
+            else:
+                require(fields == {"archive", "archive_sha256", "manifest_sha256"} and
+                        sha(job.get("archive_sha256")), "invalid archive import selection", 4)
+                path(job["archive"])
         else:
             raise Failure("unknown build driver", 4)
         if kind != "import":
@@ -859,6 +865,20 @@ def driver_completion(job, attempt, session, command, manifest, retained_manifes
     require(file_observation(attempt / "driver-exit.json") == evidence, "driver exit receipt changed during admission")
     return receipt, evidence
 
+def import_job(job, attempt):
+    if "archive_sha256" not in job:
+        accept(job, attempt, selected(job, job["manifest"], job["artifacts_dir"], job["manifest_sha256"]))
+        return
+    source = plain(path(job["archive"]), "file")
+    with tempfile.TemporaryDirectory(prefix="transport-", dir=attempt) as temporary:
+        stage = Path(temporary)
+        command = ["bash", str(module / "release_build_archive.sh"), str(stage), job["manifest_sha256"],
+                   job["archive_sha256"], str(source)]
+        with open(attempt / "admission.log", "ab") as log:
+            code = run_admission(command, log, log)
+        require(code == 0, "archive acquisition failed; see " + str(attempt / "admission.log"))
+        accept(job, attempt, selected(job, stage / "build-manifest.json", stage / "artifacts", job["manifest_sha256"]))
+
 def start_job(job):
     record = state["jobs"][job["id"]]
     attempt = root / "attempts" / job["id"] / ("%06d" % (len(record["attempts"]) + 1))
@@ -871,8 +891,7 @@ def start_job(job):
     try:
         attempt.mkdir(mode=0o700)
         if job["driver"] == "import":
-            entry = selected(job, job["manifest"], job["artifacts_dir"], job["manifest_sha256"])
-            accept(job, attempt, entry)
+            import_job(job, attempt)
             return
         if job["driver"] == "dsr":
             session, resume_id, resume_pin = native_session(job, record, attempt)
@@ -1264,6 +1283,8 @@ try:
         if destination.exists() or destination.is_symlink():
             require(isinstance(entry, dict) and record["attempts"] and entry.get("id") == job["id"] and entry.get("targets") == job["targets"] and
                     sha(entry.get("manifest_sha256")), "unbound completed build", 2)
+            if job["driver"] == "import":
+                require(entry["manifest_sha256"] == job["manifest_sha256"], "completed import differs from the plan pin", 2)
             require(("variants" in entry) == ("variants" in job) and entry.get("variants") == job.get("variants"),
                     "completed build compiler selection changed", 2)
             try:

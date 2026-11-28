@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 
 root = Path(sys.argv[1])
 work = Path(tempfile.mkdtemp(prefix="dsr-release-builds-test-"))
@@ -45,7 +46,7 @@ try:
     repo = work / "repo"
     (repo / "src").mkdir(parents=True)
     (repo / "scripts").mkdir()
-    for file in ("release_builds.sh", "release_bundle.sh", "slsa.sh", "platforms.sh", "guardrails.sh"):
+    for file in ("release_builds.sh", "release_build_archive.sh", "packaging.sh", "release_bundle.sh", "slsa.sh", "platforms.sh", "guardrails.sh"):
         shutil.copyfile(root / "src" / file, repo / "src" / file)
     # The production dispatcher has no test hooks. Execute unmodified code in
     # a temporary installation with test doubles only at its driver paths.
@@ -281,6 +282,59 @@ print(json.dumps(response))
               complete["publishable"] and sha(Path(complete["bundle"]["manifest"])) == complete["bundle"]["manifest_sha256"])
         check("verified imports can be reused through the installed command",
               cli(args, 0, "success")["bundle"] == complete["bundle"])
+
+        # The same producer's complete shard can cross hosts in one pinned ZIP.
+        archive = work / "public-native.zip"
+        artifact_dir = Path(shard["artifacts_dir"])
+        inventory = read(delivered)["artifacts"]
+
+        def pack(extra=None, change_bytes=False):
+            with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as output:
+                output.write(delivered, "build-manifest.json")
+                for asset in inventory:
+                    name = asset["name"]
+                    if change_bytes:
+                        output.writestr("artifacts/" + name, b"X" * asset["size_bytes"])
+                    else:
+                        output.write(artifact_dir / name, "artifacts/" + name)
+                if extra:
+                    output.writestr(extra, b"unexpected")
+
+        pack()
+        portable = dict(id=producer["id"], driver="import", targets=producer["targets"],
+                        archive=str(archive), archive_sha256=sha(archive), manifest_sha256=sha(delivered))
+        portable_plan = work / "portable.json"
+        portable_dest = work / "portable-run"
+        portable_args = [*route, "--plan", str(portable_plan), "--output-dir", str(portable_dest), "--json"]
+        encode(portable_plan, dict(single, builds=[portable]))
+        archive.rename(work / "in-transit.zip")
+        cli([*portable_args, "--dry-run"], 0, "success")
+        check("operators can review an archive plan before delivery", not portable_dest.exists())
+        cli(portable_args, 1, "partial")
+        (work / "in-transit.zip").rename(archive)
+        recovered = cli(portable_args, 0, "success")
+        check("archive import resumes and verifies the original producer manifest",
+              recovered["publishable"] and sha(portable_dest / "completed" / producer["id"] /
+                                                "build-manifest.json") == sha(delivered))
+        archive.unlink()
+        check("completed portable shard can be collected offline",
+              cli(portable_args, 0, "success")["bundle"] == recovered["bundle"])
+        pack()
+        for label, mutations in (("archive-pin", {"archive_sha256": "0"*64}),
+                                 ("manifest-pin", {"manifest_sha256": "0"*64}),
+                                 ("unlisted", {}), ("payload-hash", {})):
+            if label == "unlisted":
+                pack(extra="artifacts/unselected")
+            elif label == "payload-hash":
+                pack(change_bytes=True)
+            invalid = dict(portable, archive_sha256=sha(archive))
+            invalid.update(mutations)
+            encode(portable_plan, dict(single, builds=[invalid]))
+            refused = work / ("refused-" + label)
+            rejected = cli([*route, "--plan", str(portable_plan), "--output-dir", str(refused), "--json"],
+                           1, "partial")
+            check("portable " + label + " mismatch withholds the bundle",
+                  not rejected["publishable"] and not (refused / "completed" / producer["id"]).exists())
 
     if os.environ.get("DSR_TEST_PUBLIC_BUILD_PLAN_ONLY") == "1":
         public_cli_cases()

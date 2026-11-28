@@ -20,6 +20,39 @@ source SHA, sibling dependencies, artifact names, sizes and hashes still pass
 the existing collector's admission rules. The coordinator does not substitute
 its own weaker successful-build profile.
 
+## Import a build delivered by another host
+
+A producer can transfer one ZIP containing its original `build-manifest.json` and
+every file listed in that manifest under `artifacts/<name>`. For a completed
+build-plan job, run the following from its `completed/<id>` directory. Put the
+ZIP outside that directory.
+
+```bash
+zip -r /srv/transfer/linux-shard.zip build-manifest.json artifacts
+sha256sum /srv/transfer/linux-shard.zip build-manifest.json
+```
+
+An import job can select that ZIP by its reviewed transport and manifest hashes.
+
+```json
+{
+  "id": "linux",
+  "driver": "import",
+  "targets": ["linux/amd64"],
+  "archive": "/srv/transfer/linux-shard.zip",
+  "archive_sha256": "<SHA-256 of the entire ZIP>",
+  "manifest_sha256": "<SHA-256 of the original manifest bytes>"
+}
+```
+
+Dry-run validates the selection before the delivery arrives. Execution checks the
+compressed bytes (up to 8 GiB), applies the shared archive limits, and requires
+an exact match between the ZIP and the manifest inventory. The manifest limit
+is 64 MiB. Each extracted payload goes through the same source, target, size,
+and content checks as a directory import. A completed job is retained and
+reverified on subsequent runs, even if the ZIP has been removed. Existing
+`manifest` plus `artifacts_dir` jobs continue to work.
+
 ## Plan and execution
 
 The following example combines native Linux/macOS builds with both Windows architectures.
