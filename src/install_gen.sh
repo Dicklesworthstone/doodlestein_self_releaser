@@ -3918,16 +3918,50 @@ _install_gen_cargo_selection() {
 # The key line of a minisign public key: the line itself, or the second line
 # of a minisign.pub file. Prints nothing (status 4) for anything else.
 _install_gen_pubkey_line() {
-    local text="$1" line
+    local text="$1" line key=''
     while IFS= read -r line; do
         line="${line%$'\r'}"
         if [[ "$line" =~ ^RW[A-Za-z0-9+/]{54}$ ]]; then
-            printf '%s\n' "$line"
-            return 0
+            [[ -z "$key" ]] || return 4
+            key="$line"
         fi
     done <<< "$text"
-    return 4
+    [[ -n "$key" ]] || return 4
+    printf '%s\n' "$key"
 }
+
+# Trust selection must distinguish an absent key from an unreadable document,
+# duplicate mappings, or a value of the wrong type. The permissive scalar
+# reader used for presentation defaults cannot make this distinction.
+_install_gen_signing_setting() (
+    local file="$1" field="$2" document count
+    if ! command -v yq >/dev/null; then
+        if [[ "$field" == signing.minisign_pubkey ]]; then
+            log_error "yq is required to read the registry signing policy in $file"
+            return 3
+        fi
+        # The Bash recipe has already passed scalar identity admission. Exact
+        # release contracts require yq earlier in generation.
+        [[ "$field" == minisign_pubkey ]] || return 0
+        count=$(grep -c '^minisign_pubkey:' "$file") || [[ "$count" == 0 ]] || return 4
+        [[ "$count" -le 1 ]] || { log_error 'Duplicate minisign_pubkey in tool recipe'; return 4; }
+        _install_gen_yaml_get "$file" minisign_pubkey ''
+        return $?
+    fi
+    command -v jq >/dev/null || return 3
+    if ! declare -F _config_read_single_mapping_json >/dev/null; then
+        # shellcheck source=SCRIPTDIR/config.sh
+        source "$_IG_SCRIPT_DIR/config.sh" || return 3
+    fi
+    document=$(_config_read_single_mapping_json "$file") || return $?
+    jq -er --arg field "$field" '
+       reduce ($field | split(".")[]) as $key (.;
+           if . == null then null elif type == "object" then .[$key]
+           else error("invalid installer signing policy in " + $field) end) |
+       if . == null then "" elif type == "string" and (index("\u0000") == null) then .
+       else error("invalid installer signing value for " + $field) end
+    ' <<< "$document" || return 4
+)
 
 # Resolve the installer's minisign public key, first match wins:
 #   1. minisign_pubkey in the tool config
@@ -3940,11 +3974,11 @@ _install_gen_resolve_pubkey() {
     local config_file="$1" local_path="$2"
     local value="" source="" key_file="" key=""
 
-    value=$(_install_gen_yaml_get "$config_file" "minisign_pubkey" "")
+    value=$(_install_gen_signing_setting "$config_file" minisign_pubkey) || return $?
     [[ -n "$value" ]] && source="minisign_pubkey in $(basename "$config_file")"
 
     if [[ -z "$value" ]]; then
-        key_file=$(_install_gen_yaml_get "$config_file" "release_contract.minisign_public_key_file" "")
+        key_file=$(_install_gen_signing_setting "$config_file" release_contract.minisign_public_key_file) || return $?
         if [[ -n "$key_file" ]]; then
             if [[ -z "$local_path" || "$key_file" == /* || "$key_file" == *..* || ! -f "$local_path/$key_file" ]]; then
                 log_error "release_contract.minisign_public_key_file is not a readable file under local_path: $key_file"
@@ -3955,17 +3989,19 @@ _install_gen_resolve_pubkey() {
         fi
     fi
 
-    if [[ -z "$value" && -f "$_IG_CONFIG_DIR/config.yaml" ]]; then
-        value=$(_install_gen_yaml_get "$_IG_CONFIG_DIR/config.yaml" "signing.minisign_pubkey" "")
+    if [[ -z "$source" && ( -e "$_IG_CONFIG_DIR/config.yaml" || -L "$_IG_CONFIG_DIR/config.yaml" ) ]]; then
+        [[ -f "$_IG_CONFIG_DIR/config.yaml" ]] || { log_error 'Invalid registry config.yaml'; return 4; }
+        value=$(_install_gen_signing_setting "$_IG_CONFIG_DIR/config.yaml" signing.minisign_pubkey) || return $?
         [[ -n "$value" ]] && source="signing.minisign_pubkey in config.yaml"
     fi
 
-    if [[ -z "$value" && -f "$_IG_CONFIG_DIR/minisign.pub" ]]; then
+    if [[ -z "$source" && ( -e "$_IG_CONFIG_DIR/minisign.pub" || -L "$_IG_CONFIG_DIR/minisign.pub" ) ]]; then
+        [[ -f "$_IG_CONFIG_DIR/minisign.pub" ]] || { log_error 'Invalid registry minisign.pub'; return 4; }
         value=$(cat -- "$_IG_CONFIG_DIR/minisign.pub") || return 4
         source="$_IG_CONFIG_DIR/minisign.pub"
     fi
 
-    if [[ -n "$value" ]] && ! key=$(_install_gen_pubkey_line "$value"); then
+    if [[ -n "$source" ]] && ! key=$(_install_gen_pubkey_line "$value"); then
         log_error "Not a minisign public key ($source)"
         return 4
     fi

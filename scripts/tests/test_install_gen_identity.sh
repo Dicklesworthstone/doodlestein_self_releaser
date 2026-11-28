@@ -20,7 +20,7 @@ import tempfile
 
 root = Path(sys.argv[1])
 module = Path(os.environ.get('GENERATOR_TEST_MODULE', str(root / 'src/install_gen.sh'))).resolve()
-assert sys.argv[2:] in ([], ['--parser-fixture']), 'Use --parser-fixture or no options'
+assert sys.argv[2:] in ([], ['--parser-fixture'], ['--signing-only'])
 work = Path(tempfile.mkdtemp(prefix='dsr-installer-identity-')).resolve()
 print('Identity regression evidence retained:', work, flush=True)
 bin_dir = work / 'bin'
@@ -59,6 +59,72 @@ def run(case, tool='example', extra=(), prefix='', action='install_gen_create'):
     result = subprocess.run(command, cwd=case / 'cwd', env=environment, capture_output=True, timeout=30)
     (case / ('run-%03d.out' % len(list(case.glob('run-*.out'))))).write_bytes(result.stdout + b'\nSTDERR\n' + result.stderr)
     return result
+
+def test_signing():
+    key = 'RW' + 'A' * 54
+    alternate = 'RW' + 'B' * 54
+    native_parser = shutil.which('yq') and shutil.which('jq')
+    policies = [
+        ('empty fallback key', None, '', '', 4, ''),
+        ('ambiguous fallback keys', None, key + '\n' + alternate, '', 4, ''),
+        ('normal public key', None, 'untrusted comment: public key\r\n' + key + '\r\n', '', 0, key),
+        ('no configured key', None, None, '', 0, ''),
+        ('valid registry key', 'signing:\n  minisign_pubkey: ' + key, alternate, '', 0, key),
+        ('malformed registry', 'signing: [', alternate, '', 4, ''),
+        ('multiple registry documents', 'signing: {}\n---\nsigning: {}', alternate, '', 4, ''),
+        ('duplicate signing keys', 'signing:\n  minisign_pubkey: ' + key + '\n  minisign_pubkey: ' + alternate,
+         None, '', 4, ''),
+        ('wrong signing section type', 'signing: false', alternate, '', 4, ''),
+        ('wrong signing key type', 'signing:\n  minisign_pubkey: false', alternate, '', 4, ''),
+        ('wrong recipe key type', None, alternate, 'minisign_pubkey: false\n', 4, ''),
+        ('recipe key has priority', 'signing: [', alternate, 'minisign_pubkey: ' + key + '\n', 0, key),
+    ]
+    for label, settings, public_key, recipe_lines, expected, selected in policies:
+        case = fixture()
+        config = case / 'user'
+        recipe = config / 'repos.d/example.yaml'
+        recipe.write_text(document() + recipe_lines)
+        if settings is not None:
+            (config / 'config.yaml').write_text(settings)
+        if public_key is not None:
+            (config / 'minisign.pub').write_text(public_key)
+        # Exercise both dependency-free recipe selection and native YAML parsing.
+        for full in ([False, True] if native_parser else [False]):
+            body = 'source "$1"; _install_gen_resolve_pubkey "$2" ""'
+            env = dict(os.environ, DSR_CONFIG_DIR=str(config), HOME=str(case), NO_COLOR='1')
+            if not full:
+                env['PATH'] = str(bin_dir)
+            proc = subprocess.run(['bash', '-c', body, '_', str(module), str(recipe)], cwd=case / 'cwd',
+                                  env=env, capture_output=True, timeout=15)
+            code = 3 if not full and settings is not None and not recipe_lines else expected
+            check(label + (' with yq' if full else ' with scalar parser'),
+                  proc.returncode == code and (not proc.stdout if code else
+                  proc.stdout.rstrip(b'\n').split(b'\t')[-1] == selected.encode()))
+    if native_parser:
+        case = fixture()
+        config = case / 'user'
+        (config / 'repos.d/example.yaml').write_text(document())
+        (config / 'config.yaml').write_text('signing: [')
+        (config / 'minisign.pub').write_text(alternate)
+        target = case / 'out/example/install.sh'
+        before = target.read_bytes(), target.stat().st_ino
+        for shell in ('bash', 'powershell'):
+            env = dict(os.environ, HOME=str(case), DSR_CONFIG_DIR=str(config), DSR_STATE_DIR=str(case / 'state'),
+                       DSR_CACHE_DIR=str(case / 'cache'), NO_COLOR='1')
+            # Give PowerShell a valid Windows target to reach the common trust-policy reader.
+            (config / 'repos.d/example.yaml').write_text(document() + 'targets: [windows/amd64]\n')
+            proc = subprocess.run(['bash', str(root / 'dsr'), '--json', 'installer', 'generate', 'example',
+                                   '--shell', shell, '--output-dir', str(case / 'out')], cwd=case / 'cwd',
+                                  env=env, capture_output=True, timeout=30)
+            check(shell + ' generation stops before publication on unreadable signing configuration',
+                  proc.returncode == 4 and json.loads(proc.stdout)['status'] == 'error' and
+                  b'config.yaml' in proc.stderr and (target.read_bytes(), target.stat().st_ino) == before and
+                  sorted(p.name for p in target.parent.iterdir()) == ['install.sh'])
+
+test_signing()
+if sys.argv[2:] == ['--signing-only']:
+    print(json.dumps(dict(checks=checks, failures=failures, evidence=str(work))))
+    sys.exit(bool(failures))
 
 # Instrument only the next boundary to establish rejection order. The module,
 # CLI identifier checks and configuration identity reader are the real code.

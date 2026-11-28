@@ -30,6 +30,13 @@ its Bash syntax, and reports the destination selected by the recipe. It leaves
 the installer, output directories and generation history untouched. The
 sourced `install_gen_create` API accepts the same `--dry-run` option.
 
+The first configured signing source determines the embedded key. An invalid
+registry `config.yaml`, a non-string signing-key setting, or an empty or
+ambiguous selected key file stops generation before publication. To read
+registry signing settings, both generators require `yq` and `jq`. A Bash
+installer with a simple per-tool recipe can still be generated without `yq`
+when it has a recipe key or no registry `config.yaml` to consult.
+
 ## Optional bundled agent skills
 
 Bash installers can install their bundled skill beneath `~/.claude/skills/TOOL`
