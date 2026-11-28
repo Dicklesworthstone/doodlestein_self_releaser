@@ -6,13 +6,16 @@
 set -uo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P) || exit 1
 exec python3 - "$ROOT" "$@" <<'PY'
+import base64
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 root = Path(sys.argv[1])
@@ -22,7 +25,7 @@ work = Path(tempfile.mkdtemp(prefix='dsr-installer-identity-')).resolve()
 print('Identity regression evidence retained:', work, flush=True)
 bin_dir = work / 'bin'
 bin_dir.mkdir()
-for name in ('bash', 'grep', 'sed', 'cat', 'awk', 'dirname', 'basename', 'mkdir', 'chmod',
+for name in ('bash', 'grep', 'sed', 'cat', 'awk', 'dirname', 'basename', 'mkdir', 'chmod', 'date',
              'tr', 'cmp', 'sha256sum', 'shasum', 'wc', 'sort', 'head', 'tar', 'base64', 'python3'):
     executable = shutil.which(name)
     if executable:
@@ -84,9 +87,9 @@ for field, value in (
     (case / 'user/repos.d/example.yaml').write_text(text)
     before = (case / 'out/example/install.sh').read_bytes()
     outside = (case / 'outside/install.sh').read_bytes()
-    result = run(case, prefix='_install_gen_workspace_cases() { printf workspace >&2; return 98; };')
+    result = run(case, prefix='_install_gen_workspace_cases() { printf WORKSPACE_BOUNDARY_INVOKED >&2; return 98; };')
     check('configured ' + field + ' refused before workspace/render: ' + repr(value),
-          result.returncode in (3, 4) and b'workspace' not in result.stderr and not result.stdout and
+          result.returncode in (3, 4) and b'WORKSPACE_BOUNDARY_INVOKED' not in result.stderr and not result.stdout and
           (case / 'out/example/install.sh').read_bytes() == before and
           (case / 'outside/install.sh').read_bytes() == outside)
 
@@ -179,6 +182,56 @@ check('missing explicit configuration never falls back', result.returncode == 4 
 for extra in (('--config-dir',), ('--unexpected', 'value'), ('--config-dir', str(case / 'user'), '--config-dir', str(case / 'user'))):
     result = run(case, extra=extra)
     check('malformed selector options are rejected: ' + repr(extra), result.returncode == 4 and not result.stdout)
+
+# Exercise the public command with conflicting registries, trust keys and skills.
+if shutil.which('jq'):
+    case = fixture()
+    registry = case / 'chosen'
+    (registry / 'repos.d').mkdir(parents=True)
+    (registry / 'repos.d/example.yaml').write_text(document(tool='renamed', repo='release/project'))
+    (case / 'cwd/config/repos.d/example.yaml').write_text(document(repo='cwd/project'))
+    (case / 'user/repos.d/example.yaml').write_text(document(repo='user/project'))
+    key = 'RW' + 'A' * 54
+    (registry / 'minisign.pub').write_text(key)
+    (case / 'user/minisign.pub').write_text('RW' + 'B' * 54)
+    (case / 'cwd/SKILL.md').write_text('unrelated checkout')
+    skill = registry / 'skills/renamed'
+    skill.mkdir(parents=True)
+    (skill / 'SKILL.md').write_text('release instructions')
+    dest = case / 'new output'
+    active = dest / 'renamed/install.sh'
+
+    def cli(*arguments, config=None):
+        env = dict(os.environ, HOME=str(case), DSR_CONFIG_DIR=str(config or case / 'user'),
+                   DSR_STATE_DIR=str(case / 'state'), DSR_CACHE_DIR=str(case / 'cache'), NO_COLOR='1')
+        proc = subprocess.run(['bash', str(root / 'dsr'), '--json', 'installer', 'generate', *arguments,
+                               '--output-dir', str(dest)], cwd=case / 'cwd', env=env, capture_output=True, timeout=60)
+        return proc.returncode, json.loads(proc.stdout)
+
+    status, result = cli('--all', '--dry-run', config=registry)
+    check('registry batch preview reports the configured alias and leaves output absent',
+          status == 0 and result['details']['installers'] == [
+              dict(tool='example', path=str(active), ok=True, exit_code=0)] and not dest.exists())
+    status, result = cli('--all', config=registry)
+    check('batch generation uses the enumerated recipe despite a working-directory collision',
+          status == 0 and active.exists() and "REPO='release/project'" in active.read_text() and
+          not (dest / 'example').exists())
+    status, result = cli('example', '--config-dir', str(registry))
+    script = active.read_text() if active.exists() else ''
+    archive = next((row.split("'")[1] for row in script.splitlines() if row.startswith('_SKILL_ARCHIVE_B64=')), '')
+    contents = None
+    if archive and not archive.startswith('__'):
+        with tarfile.open(fileobj=io.BytesIO(base64.b64decode(archive)), mode='r:gz') as bundle:
+            contents = bundle.extractfile('./SKILL.md').read()
+    check('named generation uses only the selected registry fallback key and bundled skill',
+          status == 0 and ('MINISIGN_PUBKEY="' + key + '"') in script and contents == b'release instructions')
+    before = [(p, p.stat().st_mtime_ns) for p in sorted(dest.rglob('*'))]
+    (registry / 'repos.d/invalid.yaml').write_text(document(repo='missing-owner'))
+    status, result = cli('example', 'invalid', 'missing', '--config-dir', str(registry), '--dry-run')
+    check('mixed dry run reports each invalid or missing recipe and preserves published output and history',
+          status == 1 and result['status'] == 'partial' and
+          [row['exit_code'] for row in result['details']['installers']] == [0, 4, 4] and
+          before == [(p, p.stat().st_mtime_ns) for p in sorted(dest.rglob('*'))])
 
 case = fixture()
 result = run(case, '../outside', action='_install_gen_load_config')

@@ -20395,6 +20395,7 @@ cmd_installer() {
     shift 2>/dev/null || true
     local output_dir="${DSR_INSTALLER_DIR:-$SCRIPT_DIR/installers}"
     local all=false dry_run="${DRY_RUN:-false}" installer_shell=bash
+    local selected_root=''
     local -a tools=()
 
     case "$subcmd" in
@@ -20409,8 +20410,8 @@ cmd_installer() {
 dsr installer - Generate installers and install authenticated releases
 
 USAGE:
-    dsr installer generate <tool>... [--output-dir DIR] [--dry-run]
-    dsr installer generate --all [--output-dir DIR] [--dry-run]
+    dsr installer generate <tool>... [--config-dir DIR] [--output-dir DIR] [--dry-run]
+    dsr installer generate --all [--config-dir DIR] [--output-dir DIR] [--dry-run]
     dsr installer generate <tool>... --shell powershell [--output-dir DIR] [--dry-run]
     dsr installer validate <tool>... [--output-dir DIR]
     dsr installer validate <tool>... --shell powershell [--output-dir DIR]
@@ -20430,6 +20431,10 @@ DESCRIPTION:
     installers/ beside dsr (override with --output-dir or DSR_INSTALLER_DIR).
     Commit each generated install.sh to its tool's repository so the
     documented `curl ... | bash` URL serves it.
+    --config-dir DIR selects DIR/repos.d and its fallback signing key.
+    --all uses the registry it enumerates for every generated installer.
+    A Bash dry run renders and parses each candidate and reports its actual
+    destination without creating an installer, history, or output directory.
 
     --shell powershell writes install.ps1 for the configured Windows targets.
     It selects exact release names, ZIP or raw executables, and complete workspace
@@ -20472,6 +20477,12 @@ EOF
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --all) all=true; shift ;;
+            --config-dir)
+                [[ "$subcmd" == generate && -z "$selected_root" && $# -ge 2 && -d "$2" && "$2" != *[[:cntrl:]]* ]] || {
+                    log_error '--config-dir requires one existing configuration directory for generation'; return 4;
+                }
+                selected_root=$(CDPATH='' cd -- "$2" && pwd -P) || return 4
+                shift 2 ;;
             --output-dir|-o)
                 [[ $# -ge 2 && -n "$2" ]] || { log_error "$1 requires a directory"; return 4; }
                 output_dir="$2"; shift 2 ;;
@@ -20491,7 +20502,8 @@ EOF
 
     if $all; then
         [[ ${#tools[@]} -eq 0 ]] || { log_error "Give tool names or --all, not both"; return 4; }
-        local repos_d="${DSR_CONFIG_DIR:-$HOME/.config/dsr}/repos.d" config_file
+        selected_root="${selected_root:-$_IG_CONFIG_DIR}"
+        local repos_d="$selected_root/repos.d" config_file
         for config_file in "$repos_d"/*.yaml; do
             [[ -f "$config_file" && "${config_file##*/}" != _* ]] || continue
             tools+=("$(basename "$config_file" .yaml)")
@@ -20505,6 +20517,9 @@ EOF
 
     local tool path status=0 last_status=0 ok=0
     local -a results=()
+    local -a generation_args=()
+    [[ -z "$selected_root" ]] || generation_args+=(--config-dir "$selected_root")
+    $dry_run && generation_args+=(--dry-run)
     for tool in "${tools[@]}"; do
         status=0 path="$output_dir/$tool/install.sh"
         [[ "$installer_shell" != powershell ]] || path="$output_dir/$tool/install.ps1"
@@ -20518,13 +20533,9 @@ EOF
                 install_gen_validate "$tool" >&2 || status=$?
             fi
         elif [[ "$installer_shell" == powershell ]]; then
-            local -a windows_args=()
-            $dry_run && windows_args+=(--dry-run)
-            path=$(install_gen_create_powershell "$tool" "${windows_args[@]}") || status=$?
-        elif $dry_run; then
-            log_info "[dry-run] Would generate $path"
+            path=$(install_gen_create_powershell "$tool" ${generation_args[@]+"${generation_args[@]}"}) || status=$?
         else
-            path=$(install_gen_create "$tool") || status=$?
+            path=$(install_gen_create "$tool" ${generation_args[@]+"${generation_args[@]}"}) || status=$?
         fi
         if [[ $status -eq 0 ]]; then
             ok=$((ok + 1))

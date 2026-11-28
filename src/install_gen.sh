@@ -3,7 +3,7 @@
 #
 # Usage:
 #   source install_gen.sh
-#   install_gen_create <tool> [--config-dir DIR] # Generate from selected config
+#   install_gen_create <tool> [--config-dir DIR] [--dry-run]
 #   install_gen_all                     # Generate for all tools in repos.d
 #   install_gen_validate <tool>         # Validate generated script
 #
@@ -3643,7 +3643,8 @@ try:
     need(interpreter in ('bash', 'powershell'), 'Invalid installer interpreter')
     script_name = 'install.sh' if interpreter == 'bash' else 'install.ps1'
     extension = 'sh' if interpreter == 'bash' else 'ps1'
-    need(mode in ('inspect', 'publish', 'validate') and len(sys.argv) == (7 if mode == 'publish' else 6),
+    need(mode in ('inspect', 'publish', 'preview', 'validate') and
+         len(sys.argv) == (7 if mode in ('preview', 'publish') else 6),
          'Invalid installer output operation')
     need(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+-]{0,127}', tool) and '..' not in tool,
          'Invalid installer output identity')
@@ -3682,6 +3683,9 @@ try:
         observed = observe(path)
         need(observed['directories'][:len(expected['directories'])] == expected['directories'] and
              observed['target'] == expected['target'], 'Installer output changed during generation', 2)
+        if mode == 'preview':
+            print(display)
+            sys.exit(0)
         chain, _ = directories(path, create=True)
         output_fd = chain[-1][2]
         lock = held(os.open('.install-gen.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
@@ -4229,14 +4233,23 @@ install_gen_create() {
 
     if ! _install_gen_name "$tool_name"; then
         log_error 'Invalid installer tool identifier'
-        log_info 'Usage: install_gen_create <tool> [--config-dir DIR]'
+        log_info 'Usage: install_gen_create <tool> [--config-dir DIR] [--dry-run]'
         return 4
     fi
-    local selected_root=''
-    if [[ $# -ne 1 ]]; then
-        [[ $# -eq 3 && "$2" == --config-dir && -n "$3" && -d "$3" && "$3" != *[[:cntrl:]]* ]] || return 4
-        selected_root=$(CDPATH='' cd -- "$3" && pwd -P) || return 4
-    fi
+    local selected_root='' output_mode=publish
+    shift
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --config-dir)
+                [[ -z "$selected_root" && $# -ge 2 && -d "$2" && "$2" != *[[:cntrl:]]* ]] || return 4
+                selected_root=$(CDPATH='' cd -- "$2" && pwd -P) || return 4
+                shift 2 ;;
+            --dry-run) output_mode=preview; shift ;;
+            *) return 4 ;;
+        esac
+    done
+    local _IG_CONFIG_DIR="${selected_root:-$_IG_CONFIG_DIR}"
+    local _IG_REPOS_D="$_IG_CONFIG_DIR/repos.d"
 
     # Load config
     local config_file
@@ -4452,6 +4465,10 @@ install_gen_create() {
         "./SKILL.md"
         "./config/skills/${tool_name}/SKILL.md"
     )
+    if [[ -n "$selected_root" ]]; then
+        skill_dir_candidates=("$selected_root/skills/$tool_name")
+        skill_file_candidates=()
+    fi
     if [[ -n "$local_path" ]]; then
         skill_dir_candidates=(
             "$local_path/.claude/skills/${tool_name}"
@@ -4544,23 +4561,22 @@ install_gen_create() {
     # Handle skill content - archive the full skill tree when available
     if [[ -n "$skill_root" || -n "$skill_file" ]]; then
         local skill_archive_b64=""
-        local skill_stage=""
         local archive_root=""
+        local archive_member=.
+        local -a tar_options=()
 
         if [[ -n "$skill_root" ]]; then
             archive_root="$skill_root"
         else
-            skill_stage=$(mktemp -d) || return 1
-            cp -- "$skill_file" "$skill_stage/SKILL.md" || return 1
-            archive_root="$skill_stage"
+            archive_root="${skill_file%/*}"
+            archive_member=./SKILL.md
+            # The single-file fallback historically copied the file's contents.
+            tar_options+=(-h)
         fi
 
         if [[ -n "$archive_root" ]]; then
-            skill_archive_b64=$(tar -czf - -C "$archive_root" . | base64 | tr -d '\n') || return 1
+            skill_archive_b64=$(tar ${tar_options[@]+"${tar_options[@]}"} -czf - -C "$archive_root" "$archive_member" | base64 | tr -d '\n') || return 1
             [[ -n "$skill_archive_b64" ]] || return 1
-        fi
-        if [[ -n "$skill_stage" && -d "$skill_stage" ]]; then
-            rm -rf "$skill_stage" 2>/dev/null || true
         fi
         if [[ -n "$skill_archive_b64" ]]; then
             template="${template//__SKILL_ARCHIVE_B64__/$skill_archive_b64}"
@@ -4571,8 +4587,13 @@ install_gen_create() {
     # like a template marker; it must remain literal data in the generated list.
     template="${template//__SOURCE_CARGO_NO_DEFAULT_FEATURES__/"$source_cargo_no_default_features"}"
     template="${template//__SOURCE_CARGO_FEATURES__/"$source_cargo_features"}"
-    output_file=$(printf '%s\n' "$template" | _install_gen_output publish \
+    output_file=$(printf '%s\n' "$template" | _install_gen_output "$output_mode" \
         "$_IG_OUTPUT_DIR" "$tool_name" "$output_observation") || return $?
+    if [[ "$output_mode" == preview ]]; then
+        log_info "[dry-run] Validated installer for $output_file"
+        printf '%s\n' "$output_file"
+        return 0
+    fi
 
     log_ok "Generated: $output_file"
 
@@ -4761,6 +4782,8 @@ install_gen_all() {
     local config_dirs=("./config/repos.d" "$_IG_REPOS_D")
     local count=0
     local errors=0
+    local dir config_file
+    local -A discovered=()
 
     for dir in "${config_dirs[@]}"; do
         if [[ ! -d "$dir" ]]; then
@@ -4776,9 +4799,12 @@ install_gen_all() {
             [[ "$filename" == _* ]] && continue
 
             local tool_name="${filename%.yaml}"
+            _install_gen_name "$tool_name" || { errors=$((errors + 1)); continue; }
+            [[ -z "${discovered[$tool_name]:-}" ]] || continue
+            discovered[$tool_name]=1
             log_info "Processing: $tool_name"
 
-            if install_gen_create "$tool_name" >/dev/null 2>&1; then
+            if install_gen_create "$tool_name" --config-dir "${dir%/repos.d}" >/dev/null; then
                 count=$((count + 1))
             else
                 errors=$((errors + 1))

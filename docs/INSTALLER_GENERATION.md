@@ -10,11 +10,25 @@ install_gen_create ntm --config-dir "$HOME/.config/dsr"
 ```
 
 The explicit configuration root selects `DIR/repos.d/TOOL.yaml` with no
-fallback. Without it, generation retains the existing current-directory-first
+fallback. It also selects signing defaults from that root and optional bundled
+skills from the recipe's `local_path` or `DIR/skills/TOOL`. Without it,
+named generation retains the existing current-directory-first
 configuration lookup and logs the selected file. Set `DSR_INSTALLER_DIR` before
 sourcing the module to select an output root; the default is `./installers`.
 Success prints only the generated installer path to stdout. Diagnostics and
 retained-history paths go to stderr.
+
+```bash
+dsr --json installer generate --all --config-dir "$HOME/.config/dsr" --dry-run
+dsr installer generate ntm --config-dir "$HOME/.config/dsr"
+```
+
+`--all` generates from the registry it enumerates, even when invoked from a
+checkout that has recipes with the same names. A Bash dry run renders each
+candidate, including its executable selection, key and bundled skills, checks
+its Bash syntax, and reports the destination selected by the recipe. It leaves
+the installer, output directories and generation history untouched. The
+sourced `install_gen_create` API accepts the same `--dry-run` option.
 
 ## Optional bundled agent skills
 

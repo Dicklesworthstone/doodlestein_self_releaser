@@ -146,6 +146,10 @@ for label, prefix, code in (
     result = run(case, prefix)
     check(label + ' cannot truncate or report an existing installer as generated',
           result.returncode == code and not result.stdout and state(active) == before)
+    result = run(case, prefix, action='install_gen_create example --dry-run')
+    check(label + ' also fails a preview before touching the installer or publication metadata',
+          result.returncode == code and not result.stdout and state(active) == before and
+          list(active.parent.iterdir()) == [active])
 case = fresh(False)
 result = run(case, '_install_gen_template() { printf "#!/usr/bin/env bash\\nif then\\n"; };')
 check('invalid syntax never becomes a new live installer', result.returncode == 6 and
