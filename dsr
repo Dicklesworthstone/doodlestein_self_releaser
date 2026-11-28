@@ -10328,9 +10328,11 @@ USAGE:
     dsr release dispatch --outbox <file> (recover a saved downstream handoff)
     dsr release checksums <action> [options]
     dsr release build-plan --plan <file> --output-dir <dir> [--jobs N] [--dry-run]
+    dsr release recover-native --help
 
 SUBCOMMANDS:
     build-plan  Run or resume a pinned multi-host build and assemble its release bundle
+    recover-native  Recover a manifest and payloads from completed native workers
     verify    Verify release assets against build manifest
     dispatch  Inspect or resume the saved downstream delivery outbox
     checksums Audit release bytes, synchronize downstream checksums, or recover delivery
@@ -21996,6 +21998,23 @@ main() {
 
     # Set command context for logging
     log_set_command "$command"
+
+    # The recovery supervisor owns the output and must receive signals at the
+    # CLI PID. Startup log rotation could touch the selected checkpoint or
+    # worker evidence through an inherited LOG_FILE, even on an eventual refusal.
+    if [[ "$command" == release && "${1:-}" == recover-native ]]; then
+        shift
+        if [[ ! -r "$SCRIPT_DIR/src/release_recover_native.sh" || ! -r "$SCRIPT_DIR/src/platforms.sh" ]] ||
+            ! command -v python3 >/dev/null; then
+            log_error "release recover-native requires Python 3 and the installed recovery modules"
+            if $JSON_MODE; then
+                json_envelope release-recover-native error 3 '{"error":"Native recovery dependencies are missing"}'
+            fi
+            return 3
+        fi
+        DRY_RUN="$DRY_RUN" BASH_ENV='' ENV='' exec bash "$SCRIPT_DIR/src/release_recover_native.sh" \
+            _cli "$JSON_MODE" "$DSR_VERSION" "$@"
+    fi
 
     local dry_run_requested="$DRY_RUN"
     local snapshot_prune_requested=false

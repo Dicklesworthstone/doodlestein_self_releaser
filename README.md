@@ -1099,6 +1099,11 @@ manifests. Add `--dry-run` to inspect the matrix. Rerun the same command to
 reuse verified jobs and collect the complete bundle. See the
 [build-plan format and recovery examples](docs/RELEASE_BUILDS.md).
 
+When native workers completed but the coordinator failed during packaging, use
+`dsr release recover-native` to verify the saved checkpoint and reconstruct a
+local release manifest and artifact directory. `--resume` rechecks those inputs
+and continues an interrupted copy. See the [native recovery command and required pins](docs/NATIVE_RELEASE_RECOVERY.md).
+
 New ordinary releases stay private until every selected artifact, checksum,
 and metadata sidecar matches the complete remote inventory. DSR then publishes
 the original release ID and verifies it again before running post-release

@@ -2551,6 +2551,22 @@ In JSON mode the finalization receipt is in `details` of the `release-finalize`
 envelope. The positional strict-draft recovery command still requires its
 original creation response.
 
+### `dsr release recover-native`
+
+Recover a complete set of native worker outputs when the coordinator failed during
+collection or packaging. Supply `--state`, its independently selected
+`--state-sha256`, the original `--source-repo`, `--repo`, `--tag`, `--sha`,
+`--artifacts-root` and a new `--output-dir`. Use absolute paths. `--dry-run`
+checks the inputs and reports planned names. `--resume` checks the original
+evidence again and completes a partial recovery or verifies the existing result.
+
+Default stdout is the recovery receipt. With `--json`, the
+`release-recover-native` envelope carries it in `details`. On success,
+`manifest`, `manifest_sha256` and `artifacts_dir` identify the local output.
+Recovery performs no remote release mutation. See the
+[native recovery guide](NATIVE_RELEASE_RECOVERY.md) for a full command and
+the requirements for historical checkpoints.
+
 ### `dsr release formulas`
 
 `dsr release formulas TOOL VERSION` updates package recipes from a published

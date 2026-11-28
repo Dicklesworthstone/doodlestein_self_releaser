@@ -28,11 +28,31 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import uuid
 import zipfile
 import zlib
 
 PLATFORM_PATTERN = sys.argv.pop(1)
+options = sys.argv[1:]
+public_cli = options[:1] == ["_cli"] and len(options) >= 3
+json_mode = public_cli and options[1] == "true"
+if public_cli:
+    cli_version = options[2]
+    options = options[3:]
+started_at = datetime.datetime.now(datetime.timezone.utc)
+started = time.monotonic()
+
+
+def emit(receipt):
+    if json_mode:
+        code = receipt["exit_code"]
+        receipt = dict(command="release-recover-native", tool="dsr", version=cli_version,
+                       status="success" if code == 0 else "error", exit_code=code,
+                       details=receipt, run_id=str(uuid.uuid4()),
+                       started_at=started_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                       duration_ms=int((time.monotonic() - started) * 1000))
+    sys.stdout.buffer.write(canonical(receipt))
 
 
 class Failure(Exception):
@@ -809,7 +829,15 @@ try:
     class Parser(argparse.ArgumentParser):
         def error(self, message):
             raise Failure(message, 4)
-    parser = Parser(description="Recover complete ordinary native builds into a new manifest-bound release input.",
+
+        def print_help(self, file=None):
+            if json_mode:
+                emit(dict(kind="dsr-native-recovery", status="help", exit_code=0, help=self.format_help()))
+            else:
+                super().print_help(file)
+
+    parser = Parser(prog="dsr release recover-native" if public_cli else None,
+        description="Recover complete ordinary native builds into a new manifest-bound release input.",
         epilog="No build, upload, signing or original-state mutation occurs. This preserves ordinary worker custody, "
                "not strict source/toolchain authentication. Feed the returned manifest to release package/finalize.", allow_abbrev=False)
     for option in ("state", "state-sha256", "source-repo", "repo", "tag", "sha", "artifacts-root", "output-dir"):
@@ -820,12 +848,12 @@ try:
     parser.add_argument("--jobs", type=int, default=1, help="Concurrent artifact operations (1..32; default 1)")
     parser.add_argument("--reserve-free-bytes", type=int, default=0,
         help="Additional free bytes to leave after missing copies (default 0; not a reservation)")
-    parser.add_argument("--dry-run", action="store_true", help="validate all inputs and print planned names without writing")
+    parser.add_argument("--dry-run", "-n", action="store_true", help="validate all inputs and print planned names without writing")
     parser.add_argument("--resume", action="store_true",
         help="resume a pinned interrupted recovery or revalidate completed output without rewriting it")
-    flags = [a.split("=", 1)[0] for a in sys.argv[1:] if a.startswith("--")]
+    flags = ["--dry-run" if a == "-n" else a.split("=", 1)[0] for a in options if a.startswith("--") or a == "-n"]
     need(len(flags) == len(set(flags)), "duplicate recovery option", 4)
-    args = parser.parse_args(sys.argv[1:])
+    args = parser.parse_args(options)
     need(1 <= args.jobs <= 32, "jobs must be 1..32", 4)
     need(0 <= args.reserve_free_bytes <= 9007199254740991,
          "reserve-free-bytes must be 0..9007199254740991", 4)
@@ -1018,7 +1046,7 @@ try:
     if not reuse:
         admit_remaining_capacity()
     if dry and not existing:
-        print(canonical(planned).decode(), end="")
+        emit(planned)
         sys.exit(0)
 
     if not dry and not reuse:
@@ -1103,23 +1131,23 @@ try:
                  "retained copy changed during dry run", 2)
         for selected, (data, observed) in documents.items():
             need(retain_document(selected, data, True) == observed, "retained document changed during dry run", 2)
-        print(canonical(planned).decode(), end="")
+        emit(planned)
         sys.exit(0)
     verify_stage(stage, directories, copies, documents)
     if reuse:
         print("[native-recovery] Revalidated completed recovery without rewriting retained files", file=sys.stderr)
-        print(canonical(planned if dry else result).decode(), end="")
+        emit(planned if dry else result)
         sys.exit(0)
     need(not root.is_symlink() and (root.stat().st_dev, root.stat().st_ino) == root_identity and
          not (root / "release").exists() and not (root / "release").is_symlink(), "recovery destination changed", 2)
     os.rename(stage, root / "release")
     sync_directory(root)
-    print(canonical(result).decode(), end="")
+    emit(result)
 except (Failure, OSError, ValueError, KeyError, TypeError, AttributeError, EOFError, RuntimeError,
         tarfile.TarError, zipfile.BadZipFile, lzma.LZMAError, zlib.error, struct.error, RecursionError) as error:
     code = error.code if isinstance(error, Failure) else 4
     print("[native-recovery] " + str(error), file=sys.stderr)
-    print(canonical(dict(kind="dsr-native-recovery", status="error", exit_code=code, error=str(error))).decode(), end="")
+    emit(dict(kind="dsr-native-recovery", status="error", exit_code=code, error=str(error)))
     sys.exit(code)
 finally:
     if lockfd is not None:

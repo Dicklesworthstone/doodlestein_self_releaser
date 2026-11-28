@@ -27,6 +27,7 @@ import zipfile
 root = Path(sys.argv[1])
 module = Path(os.environ.get('DSR_NATIVE_RECOVERY_TEST_MODULE', str(root / 'src/release_recover_native.sh')))
 source_inputs_only = os.environ.get('DSR_RECOVERY_SOURCE_INPUTS_ONLY') == '1'
+public_cli_only = os.environ.get('DSR_RECOVERY_PUBLIC_CLI_ONLY') == '1'
 work = Path(tempfile.mkdtemp(prefix='dsr-native-recovery-')).resolve(strict=True)
 print('Evidence directory: ' + str(work), flush=True)
 source, assets, states = work / 'source', work / 'artifacts', work / 'states'
@@ -75,7 +76,9 @@ platforms = ['linux/amd64', 'linux/arm64', 'darwin/amd64', 'darwin/arm64',
              'windows/amd64', 'windows/arm64', 'windows/386']
 native_platform = '/'.join(run(['go', 'env', 'GOHOSTOS', 'GOHOSTARCH']).decode().split())
 assert native_platform in platforms, 'No runnable fixture for host: ' + native_platform
-if source_inputs_only:
+if public_cli_only:
+    platforms = [native_platform]
+elif source_inputs_only:
     platforms = [native_platform, next(p for p in platforms if p != native_platform)]
 
 
@@ -95,7 +98,7 @@ environment.update(CGO_ENABLED='0', GOENV='off', GOTOOLCHAIN='local', GOPROXY='o
                    GOSUMDB='off', GO111MODULE='off',
                    GOCACHE=os.environ.get('DSR_RECOVERY_TEST_GOCACHE', str(work / 'go-cache')))
 built_workers = {}
-for platform in (platforms if source_inputs_only else [*platforms, 'linux/armv7', 'freebsd/amd64']):
+for platform in (platforms if (public_cli_only or source_inputs_only) else [*platforms, 'linux/armv7', 'freebsd/amd64']):
     operating_system, architecture = platform.split('/')
     directory = assets / platform.replace('/', '-')
     directory.mkdir()
@@ -282,6 +285,74 @@ def source_input_cases():
     result_path.write_bytes(result_bytes)
 
 
+def public_cli_cases():
+    # Use the identical independently selected checkpoint for every attempt.
+    # A deliberately aliased inherited log must not write into producer state.
+    checkpoint = states / 'cli.json'
+    checkpoint.write_bytes(encoded(state))
+    pin = sha(checkpoint.read_bytes())
+    destination = work / 'public-recovery'
+    env = dict(os.environ, LOG_FILE=str(checkpoint), DSR_STATE_DIR=str(work / 'cli-state'),
+               DSR_CONFIG_DIR=str(work / 'cli-config'), DSR_CACHE_DIR=str(work / 'cli-cache'))
+    args = ['--state', str(checkpoint), '--state-sha256', pin, '--source-repo', str(source),
+            '--repo', 'owner/demo', '--tag', 'v1.2.3', '--sha', commit, '--artifacts-root',
+            str(assets), '--output-dir', str(destination), '--jobs', '2']
+
+    def call(options):
+        proc = subprocess.run([str(root / 'dsr'), 'release', 'recover-native', *options],
+                              env=env, capture_output=True, timeout=60)
+        return proc.returncode, json.loads(proc.stdout)
+
+    code, envelope = call(['--json', '--help'])
+    check('recovery help comes from the public command', code == 0 and
+          envelope['command'] == 'release-recover-native' and
+          'dsr release recover-native' in envelope['details']['help'])
+    code, envelope = call([*args, '--dry-run', '--json'])
+    check('public plan validates all targets without creating output', code == 0 and
+          envelope['details']['status'] == 'planned' and
+          envelope['details']['recovered_targets'] == len(platforms) and not destination.exists())
+    wrong = args.copy()
+    wrong[wrong.index(pin)] = '0' * 64
+    code, envelope = call([*wrong, '--json'])
+    check('public recovery rejects a mismatched state pin before output', code == 7 and
+          envelope['exit_code'] == envelope['details']['exit_code'] == 7 and not destination.exists())
+
+    # Notify the exact command PID when its real recovery engine reaches the
+    # Git boundary, independent of the caller's shell or process-group policy.
+    route = work / 'recovery-cli-bin'
+    route.mkdir()
+    real_git = shutil.which('git')
+    wrapper = route / 'git'
+    wrapper.write_text('#!/bin/sh\nif [ "$1" = -c ] && [ "$2" = core.hooksPath=/dev/null ]; then\n'
+                       '  printf "%s\\n" "$PPID" > "$RECOVERY_PID_FILE"\n'
+                       '  kill -TERM "$PPID"\nfi\nexec "$RECOVERY_REAL_GIT" "$@"\n')
+    wrapper.chmod(0o700)
+    pid_file = work / 'recovery-cli-parent'
+    stopped = subprocess.Popen([str(root / 'dsr'), '--json', 'release', 'recover-native', *args],
+                               env=dict(env, PATH=str(route) + os.pathsep + env['PATH'],
+                                        RECOVERY_REAL_GIT=real_git, RECOVERY_PID_FILE=str(pid_file)),
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out, _ = stopped.communicate(timeout=60)
+    check('the public PID owns recovery and reports interruption before output',
+          stopped.returncode == 5 and int(pid_file.read_text()) == stopped.pid and
+          json.loads(out)['details']['exit_code'] == 5 and not destination.exists())
+    code, receipt = call(args)
+    manifest = json.loads(Path(receipt['manifest']).read_bytes()) if code == 0 else {}
+    check('public recovery produces the verified manifest and runnable host artifact', code == 0 and
+          receipt['state_sha256'] == pin and receipt['manifest_sha256'] == sha(Path(receipt['manifest']).read_bytes()) and
+          native_output(destination / 'release', manifest) == native_platform)
+    retained = snapshot_tree(destination)
+    code, envelope = call([*args, '--resume', '--json'])
+    check('public resume returns the original receipt and preserves recovered files', code == 0 and
+          envelope['details'] == receipt and snapshot_tree(destination) == retained and
+          sha(checkpoint.read_bytes()) == pin)
+
+
+if not source_inputs_only:
+    public_cli_cases()
+if public_cli_only:
+    print('Public native recovery: %d passed, %d failed; evidence: %s' % (passed, failed, work), flush=True)
+    raise SystemExit(1 if failed else 0)
 source_input_cases()
 if source_inputs_only:
     print('Native recovery source inputs: %d passed, %d failed; evidence: %s' % (passed, failed, work), flush=True)

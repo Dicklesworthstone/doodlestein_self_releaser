@@ -1,6 +1,6 @@
 # Recover completed native builds
 
-`src/release_recover_native.sh` imports a complete ordinary native build whose
+`dsr release recover-native` imports a complete ordinary native build whose
 compilers succeeded but whose coordinator failed during flat artifact collection
 or packaging. It does not rerun the compilers, touch the original state or output,
 create a Git tag, sign anything, upload assets or dispatch workflows.
@@ -25,7 +25,7 @@ invocation; a changed state must not be silently accepted during recovery.
 STATE=/absolute/dsr-state/builds/demo/1.2.3/RUN-UUID/state.json
 STATE_SHA=$(sha256sum "$STATE" | cut -d' ' -f1)
 
-bash src/release_recover_native.sh \
+dsr release recover-native \
   --state "$STATE" --state-sha256 "$STATE_SHA" \
   --source-repo /absolute/checkouts/demo \
   --repo owner/demo --tag v1.2.3 --sha FULL_TAG_COMMIT \
@@ -38,9 +38,11 @@ symlink-free, and the output directory must be outside (and not contain) the ori
 source, state and artifact trees. It must be new unless `--resume` explicitly selects
 an existing recovery. On macOS, `shasum -a 256` can select the state digest.
 `--dry-run` validates inputs and prints the planned names without writing output.
-The command also honors `DRY_RUN=true`. Run this module as a command, not as a
-sourceable library: its process becomes the recovery supervisor so signals go
-directly to the operation instead of leaving an orphaned copier.
+Use `--json` for the standard DSR envelope. Its `details` field contains the same
+receipt that the command prints by default. The installed command gives its process
+ID to the recovery supervisor, so sending TERM to that PID stops the operation.
+The standalone `bash src/release_recover_native.sh` interface also supports
+`DRY_RUN=true`.
 
 The original checkout is used only for local, network-disabled Git reads: its
 origin must match the selected repository and the existing tag must resolve to the
