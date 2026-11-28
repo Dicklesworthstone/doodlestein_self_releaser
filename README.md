@@ -2474,9 +2474,11 @@ Without a mapping, `local_path` is interpreted on the selected host. Paths
 must be absolute. This command does not transfer source trees, install
 compilers, or replace installed tools. It checks the updater in the selected
 checkout; it does not attest that checkout as the source of a published asset.
-Windows source checks support Go and Rust. Bun/TypeScript tools can use their
-installed updater on Windows; requesting a Windows source build for those
-languages reports an explicit dependency error. Native Windows commands run
+Windows source checks support Go, Rust, Bun and TypeScript. Bun checks require
+installed Bun and Git, committed unchanged manifests/entry files, and a
+committed `bun.lock` or `bun.lockb`. The worker checks workspace membership,
+installs frozen dependencies, compiles the configured primary entry into fresh
+output, and rechecks its selected source inputs. Native Windows commands run
 inside a JobObject so completion, deadlines, and worker exit retire their
 remaining child processes.
 

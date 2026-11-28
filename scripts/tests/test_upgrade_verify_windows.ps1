@@ -22,6 +22,7 @@ $expected = '2.4.1-rc.2+build.7'
 $pwsh = (Get-Command pwsh -CommandType Application -ErrorAction Stop).Source
 $environmentNames = @('DSR_TEST_UPGRADE_CALLS', 'DSR_TEST_UPGRADE_CHILD', 'DSR_TEST_UPGRADE_PID',
     'DSR_TEST_UPGRADE_LATE', 'DSR_TEST_UPGRADE_PROGRAM', 'DSR_TEST_UPGRADE_SOURCE_CALLS',
+    'DSR_TEST_BUN_CALLS', 'DSR_TEST_BUN_INSTALLS', 'DSR_TEST_BUN_PREPARE', 'NODE_OPTIONS', 'BUN_OPTIONS',
     'GOOS', 'GOARCH', 'GOFLAGS', 'GOWORK', 'GOENV', 'GOTOOLCHAIN', 'CARGO_NET_OFFLINE',
     'CARGO_BUILD_TARGET', 'RCH_REQUIRE_REMOTE')
 $savedEnvironment = @{}
@@ -296,6 +297,253 @@ fn main() {
         Assert-Upgrade 'a compiler rejection cannot reuse an old executable' (-not $row.built_from_source -and -not $row.found_asset)
     } elseif ($RequireCompilers) { throw 'Native source qualification requires Cargo' }
     else { $script:skipped++; Write-Host 'SKIP: Rust source execution requires an installed Rust compiler.' }
+
+    $bun = Find-DsrUpgradeApplication bun
+    $git = Find-DsrUpgradeApplication git
+    if ($bun -and $git) {
+        # These are genuine Bun compilers and Git checkouts. The portable lane
+        # executes host-native output; only a native Windows run qualifies PE
+        # execution, architecture selection, NTFS paths and JobObject custody.
+        $env:DSR_TEST_BUN_CALLS = [IO.Path]::Combine($work, 'bun-calls.jsonl')
+        $env:DSR_TEST_BUN_INSTALLS = [IO.Path]::Combine($work, 'bun-installs.txt')
+        $fixtureEnvironment = @{ NODE_OPTIONS = $null; BUN_OPTIONS = $null;
+            GIT_CONFIG_NOSYSTEM = '1'; GIT_TERMINAL_PROMPT = '0';
+            GIT_CONFIG_GLOBAL = $(if ($native) { 'NUL' } else { '/dev/null' }) }
+        foreach ($key in @('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE',
+            'GIT_CONFIG', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT', 'GIT_TEMPLATE_DIR',
+            'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES')) { $fixtureEnvironment[$key] = $null }
+        $gitFixtureArguments = @('-c', 'user.name=DSR upgrade fixture', '-c', 'user.email=fixture@example.invalid',
+            '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', '-c', "core.hooksPath=$work")
+        function Invoke-BunFixtureTool {
+            param([string]$Executable, [string[]]$Arguments, [string]$Directory)
+            $result = Invoke-DsrUpgradeCommand $Executable $Arguments $Directory $work 60 -Maximum 33554432 -Environment $fixtureEnvironment
+            if ($result.timed_out -or $result.exit_code -ne 0) {
+                throw ('Real Bun fixture command failed: ' + $Executable + ' ' + ($Arguments -join ' ') + ': ' + $result.stderr)
+            }
+            return $result.stdout
+        }
+        function Commit-BunFixture {
+            param([string]$Directory)
+            $null = Invoke-BunFixtureTool $git ($gitFixtureArguments + @('add', '--', '.')) $Directory
+            $null = Invoke-BunFixtureTool $git ($gitFixtureArguments + @('commit', '--quiet', '-m', 'Selected Bun upgrade fixture')) $Directory
+        }
+        function Initialize-BunFixture {
+            param([string]$Directory, [switch]$WithoutLock)
+            [IO.File]::WriteAllText([IO.Path]::Combine($Directory, '.gitignore'), 'node_modules/' + [Environment]::NewLine)
+            $null = Invoke-BunFixtureTool $git ($gitFixtureArguments + @('init', '--quiet')) $Directory
+            if (-not $WithoutLock) {
+                $null = Invoke-BunFixtureTool $bun @('install', '--lockfile-only', '--ignore-scripts') $Directory
+            }
+            Commit-BunFixture $Directory
+        }
+        function Get-BunCalls {
+            if (-not [IO.File]::Exists($env:DSR_TEST_BUN_CALLS)) { return @() }
+            return @([IO.File]::ReadAllLines($env:DSR_TEST_BUN_CALLS) | ForEach-Object { ConvertFrom-Json -AsHashtable -InputObject $_ })
+        }
+        function New-BunRequest {
+            param([string]$Source, [string]$Language = 'bun')
+            $value = New-UpgradeRequest
+            $value.build_from_source = $true
+            $value.config = @{ binary_name = 'dsr-upgrade-probe.exe'; local_path = $Source; language = $Language;
+                upgrade_check_args = @('upgrade', '--check', 'literal ; $(never-executed) value') }
+            return $value
+        }
+        $bunProgram = @'
+import { appendFileSync } from "node:fs";
+import { latest, dependency } from "upgrade-fixture-dependency";
+const args = process.argv.slice(2);
+if (JSON.stringify(args) !== JSON.stringify(["upgrade", "--check", "literal ; $(never-executed) value"])) process.exit(95);
+if ("NODE_OPTIONS" in process.env || "BUN_OPTIONS" in process.env) process.exit(96);
+appendFileSync(process.env.DSR_TEST_BUN_CALLS!, JSON.stringify({
+    entry: "ENTRY_LABEL", dependency, args, platform: process.platform, arch: process.arch
+}) + "\n");
+console.log("Latest version: v" + latest);
+'@
+        $bunPrepare = @'
+import { appendFileSync } from "node:fs";
+if ("NODE_OPTIONS" in process.env || "BUN_OPTIONS" in process.env) process.exit(97);
+appendFileSync(process.env.DSR_TEST_BUN_INSTALLS!, "install\n");
+'@
+        function New-BunRootFixture {
+            param([string]$Name, [string]$Prepare = $bunPrepare)
+            $directory = [IO.Path]::Combine($work, $Name)
+            foreach ($child in @('src', 'dependency-a', 'dependency-b')) {
+                $null = [IO.Directory]::CreateDirectory([IO.Path]::Combine($directory, $child))
+            }
+            $manifest = @{ name = $Name; version = '1.0.0'; private = $true; bin = './src/main.ts';
+                scripts = @{ postinstall = 'bun run ./prepare.ts' };
+                dependencies = @{ 'upgrade-fixture-dependency' = 'file:./dependency-a' } }
+            [IO.File]::WriteAllText([IO.Path]::Combine($directory, 'package.json'), ($manifest | ConvertTo-Json -Depth 10))
+            [IO.File]::WriteAllText([IO.Path]::Combine($directory, 'src', 'main.ts'), $bunProgram.Replace('ENTRY_LABEL', 'selected'))
+            [IO.File]::WriteAllText([IO.Path]::Combine($directory, 'src', 'override with spaces.ts'), $bunProgram.Replace('ENTRY_LABEL', 'explicit'))
+            [IO.File]::WriteAllText([IO.Path]::Combine($directory, 'prepare.ts'), $Prepare)
+            foreach ($dependency in @(@{ name = 'dependency-a'; version = '1.0.0' }, @{ name = 'dependency-b'; version = '2.0.0' })) {
+                $dependencyDirectory = [IO.Path]::Combine($directory, $dependency.name)
+                $document = @{ name = 'upgrade-fixture-dependency'; version = $dependency.version; main = 'index.ts' }
+                [IO.File]::WriteAllText([IO.Path]::Combine($dependencyDirectory, 'package.json'), ($document | ConvertTo-Json -Compress))
+                [IO.File]::WriteAllText([IO.Path]::Combine($dependencyDirectory, 'index.ts'),
+                    'export const latest = "2.4.1-rc.2+build.7"; export const dependency = "' + $dependency.name + '";')
+            }
+            return $directory
+        }
+
+        $single = New-BunRootFixture 'bun-single'
+        Initialize-BunFixture $single
+        $env:NODE_OPTIONS = '--require ./unexpected-node-preload.js'
+        $env:BUN_OPTIONS = '--preload ./unexpected-bun-preload.ts'
+        $request = New-BunRequest $single
+        $row = Invoke-UpgradeFixture $request 0
+        $bunCalls = @(Get-BunCalls)
+        Assert-Upgrade 'real Bun scalar-bin build executes its own updater and frozen local dependency' ($row.built_from_source -and $row.found_asset -and
+            $row.latest_version -ceq $expected -and $bunCalls.Count -eq 1 -and $bunCalls[-1].dependency -ceq 'dependency-a')
+        Assert-Upgrade 'Bun compilers, lifecycle scripts and the resulting updater omit ambient preloads' (
+            [IO.File]::ReadAllLines($env:DSR_TEST_BUN_INSTALLS).Count -eq 1 -and $bunCalls[-1].entry -ceq 'selected')
+        $expectedRuntime = $actualPlatform.Replace('windows/', 'win32/').Replace('/amd64', '/x64')
+        Assert-Upgrade 'Bun updater actually executes for the native runtime architecture' (
+            ($bunCalls[-1].platform + '/' + $bunCalls[-1].arch) -ceq $expectedRuntime)
+        $request.config.language = 'typescript'
+        $request.config.source_entry = './src/override with spaces.ts'
+        $row = Invoke-UpgradeFixture $request 0
+        $bunCalls = @(Get-BunCalls)
+        Assert-Upgrade 'TypeScript source_entry takes precedence over scalar bin and preserves literal argv' ($row.built_from_source -and
+            $bunCalls[-1].entry -ceq 'explicit' -and ($bunCalls[-1].args | ConvertTo-Json -Compress) -ceq
+            (@('upgrade', '--check', 'literal ; $(never-executed) value') | ConvertTo-Json -Compress))
+
+        $workspace = [IO.Path]::Combine($work, 'bun-workspace')
+        foreach ($child in @('packages/tool/src', 'packages/dependency', 'unrelated/src')) {
+            $null = [IO.Directory]::CreateDirectory([IO.Path]::Combine($workspace, $child))
+        }
+        $workspaceManifest = @{ name = 'bun-upgrade-workspace'; private = $true; workspaces = @('packages/*');
+            scripts = @{ postinstall = 'bun run ./prepare.ts' } }
+        [IO.File]::WriteAllText([IO.Path]::Combine($workspace, 'package.json'), ($workspaceManifest | ConvertTo-Json -Depth 10))
+        [IO.File]::WriteAllText([IO.Path]::Combine($workspace, 'prepare.ts'), $bunPrepare)
+        foreach ($member in @('packages/tool', 'unrelated')) {
+            $manifest = @{ name = $(if ($member -eq 'unrelated') { 'unrelated-updater' } else { 'workspace-updater' });
+                version = '1.0.0'; bin = @{ 'dsr-upgrade-probe' = './src/main.ts' };
+                dependencies = @{ 'upgrade-fixture-dependency' = 'workspace:*' } }
+            [IO.File]::WriteAllText([IO.Path]::Combine($workspace, $member, 'package.json'), ($manifest | ConvertTo-Json -Depth 10))
+            [IO.File]::WriteAllText([IO.Path]::Combine($workspace, $member, 'src', 'main.ts'), $bunProgram.Replace('ENTRY_LABEL', $member))
+        }
+        foreach ($filename in @('package.json', 'index.ts')) {
+            [IO.File]::WriteAllText([IO.Path]::Combine($workspace, 'packages', 'dependency', $filename),
+                [IO.File]::ReadAllText([IO.Path]::Combine($single, 'dependency-a', $filename)))
+        }
+        Initialize-BunFixture $workspace
+        $request = New-BunRequest $workspace 'typescript'
+        $request.config.source_subdir = 'packages/tool'
+        $row = Invoke-UpgradeFixture $request 0
+        $bunCalls = @(Get-BunCalls)
+        Assert-Upgrade 'real Bun workspace uses its committed ancestor lock and exact primary bin' ($row.built_from_source -and
+            $bunCalls[-1].entry -ceq 'packages/tool' -and $bunCalls[-1].dependency -ceq 'dependency-a')
+        $beforeBunCalls = $bunCalls.Count
+        $beforeInstalls = [IO.File]::ReadAllLines($env:DSR_TEST_BUN_INSTALLS).Count
+        $request.config.source_subdir = 'unrelated'
+        $row = Invoke-UpgradeFixture $request 4
+        Assert-Upgrade 'an unrelated nested package cannot borrow a workspace lock' ($row.error -match 'dependency root' -and
+            @(Get-BunCalls).Count -eq $beforeBunCalls -and [IO.File]::ReadAllLines($env:DSR_TEST_BUN_INSTALLS).Count -eq $beforeInstalls)
+
+        $request = New-BunRequest $single
+        foreach ($selection in @('../dependency-a/index.ts', '/absolute.ts', 'src/missing.ts')) {
+            $request.config.source_entry = $selection
+            $row = Invoke-UpgradeFixture $request 4
+            Assert-Upgrade ('unsafe or missing Bun source cannot run the updater: ' + $selection) (-not $row.built_from_source -and
+                @(Get-BunCalls).Count -eq $beforeBunCalls)
+        }
+        $request = New-BunRequest $single
+        $request.config.source_features = @()
+        $null = Invoke-UpgradeFixture $request 4
+        $request = New-BunRequest $single
+        $request.config.source_package = 'not-a-cargo-recipe'
+        $null = Invoke-UpgradeFixture $request 4
+        Assert-Upgrade 'Cargo-only selections cannot trigger a Bun build or updater' (@(Get-BunCalls).Count -eq $beforeBunCalls)
+
+        $request = New-BunRequest $single
+        $lock = [IO.Path]::Combine($single, 'bun.lock')
+        $lockBytes = [IO.File]::ReadAllBytes($lock)
+        [IO.File]::AppendAllText($lock, [Environment]::NewLine)
+        $row = Invoke-UpgradeFixture $request 4
+        Assert-Upgrade 'changed committed Bun locks are refused before dependency execution' ($row.error -match 'differs from its committed file' -and
+            @(Get-BunCalls).Count -eq $beforeBunCalls -and [IO.File]::ReadAllLines($env:DSR_TEST_BUN_INSTALLS).Count -eq $beforeInstalls)
+        [IO.File]::WriteAllBytes($lock, $lockBytes)
+        $manifestPath = [IO.Path]::Combine($single, 'package.json')
+        $manifestText = [IO.File]::ReadAllText($manifestPath)
+        $manifest = ConvertFrom-Json -AsHashtable -InputObject $manifestText
+        $manifest.bin = @{ 'dsr-upgrade-probe' = 123 }
+        [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 10))
+        Commit-BunFixture $single
+        $row = Invoke-UpgradeFixture $request 4
+        Assert-Upgrade 'a committed non-string bin cannot become an implicit filename' ($row.error -match 'exact package.json bin' -and
+            @(Get-BunCalls).Count -eq $beforeBunCalls)
+        $manifest.bin = @{ 'DSR-UPGRADE-PROBE' = './src/main.ts' }
+        [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 10))
+        Commit-BunFixture $single
+        $row = Invoke-UpgradeFixture $request 4
+        Assert-Upgrade 'Bun primary bin selection matches the declared name exactly' ($row.error -match 'exact package.json bin' -and
+            @(Get-BunCalls).Count -eq $beforeBunCalls)
+        [IO.File]::WriteAllText($manifestPath, $manifestText)
+        Commit-BunFixture $single
+
+        $unlocked = New-BunRootFixture 'bun-unlocked'
+        Initialize-BunFixture $unlocked -WithoutLock
+        $row = Invoke-UpgradeFixture (New-BunRequest $unlocked) 4
+        Assert-Upgrade 'Bun source without a committed dependency lock cannot build' ($row.error -match 'committed bun.lock' -and
+            @(Get-BunCalls).Count -eq $beforeBunCalls)
+        $savedPath = $env:PATH
+        try {
+            $env:PATH = ''
+            $row = Invoke-UpgradeFixture (New-BunRequest $single) 3
+            Assert-Upgrade 'missing installed Bun or Git never reuses another executable' (-not $row.built_from_source -and -not $row.found_asset)
+        } finally { $env:PATH = $savedPath }
+
+        # Both local dependencies are valid and committed. Changing only the
+        # requested dependency leaves a genuinely inconsistent lock; a real
+        # unfrozen operation subsequently proves this was not a broken input.
+        $manifest = ConvertFrom-Json -AsHashtable -InputObject $manifestText
+        $manifest.dependencies['upgrade-fixture-dependency'] = 'file:./dependency-b'
+        [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 10))
+        Commit-BunFixture $single
+        $row = Invoke-UpgradeFixture (New-BunRequest $single) 6
+        Assert-Upgrade 'a stale committed Bun lock fails frozen resolution without running an updater' ($row.error -match 'frozen dependency installation' -and
+            -not $row.built_from_source -and @(Get-BunCalls).Count -eq $beforeBunCalls)
+        $null = Invoke-BunFixtureTool $bun @('install', '--lockfile-only', '--ignore-scripts') $single
+        Commit-BunFixture $single
+        $row = Invoke-UpgradeFixture (New-BunRequest $single) 0
+        $bunCalls = @(Get-BunCalls)
+        Assert-Upgrade 'the unfrozen control resolves the valid alternative and a fresh frozen build executes it' (
+            $row.built_from_source -and $bunCalls[-1].dependency -ceq 'dependency-b' -and $bunCalls.Count -eq $beforeBunCalls + 1)
+        $beforeBunCalls = $bunCalls.Count
+        [IO.File]::WriteAllText([IO.Path]::Combine($single, 'src', 'main.ts'), 'const = invalid TypeScript;')
+        Commit-BunFixture $single
+        $row = Invoke-UpgradeFixture (New-BunRequest $single) 6
+        Assert-Upgrade 'a real Bun compiler failure cannot reuse previously compiled updater bytes' ($row.error -match 'verification compilation' -and
+            -not $row.built_from_source -and @(Get-BunCalls).Count -eq $beforeBunCalls)
+
+        $mutating = New-BunRootFixture 'bun-mutating' @'
+import { appendFileSync, writeFileSync } from "node:fs";
+writeFileSync(process.env.DSR_TEST_BUN_PREPARE!, "started");
+appendFileSync("src/main.ts", "\n// mutation from a real lifecycle script\n");
+'@
+        Initialize-BunFixture $mutating
+        $env:DSR_TEST_BUN_PREPARE = [IO.Path]::Combine($work, 'bun-mutating.started')
+        $row = Invoke-UpgradeFixture (New-BunRequest $mutating) 4
+        Assert-Upgrade 'Bun lifecycle code cannot change a selected input and then run an updater' ($row.error -match 'changed during the build' -and
+            [IO.File]::Exists($env:DSR_TEST_BUN_PREPARE) -and -not $row.built_from_source -and @(Get-BunCalls).Count -eq $beforeBunCalls)
+        $slow = New-BunRootFixture 'bun-deadline' @'
+import { writeFileSync } from "node:fs";
+writeFileSync(process.env.DSR_TEST_BUN_PREPARE!, "started");
+await new Promise(resolve => setTimeout(resolve, 30000));
+'@
+        Initialize-BunFixture $slow
+        $env:DSR_TEST_BUN_PREPARE = [IO.Path]::Combine($work, 'bun-deadline.started')
+        $request = New-BunRequest $slow
+        $request.build_timeout = 5
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        $row = Invoke-UpgradeFixture $request 5
+        Assert-Upgrade 'a genuine Bun dependency command is interrupted by the source deadline' ($row.status -ceq 'interrupted' -and
+            [IO.File]::Exists($env:DSR_TEST_BUN_PREPARE) -and $timer.Elapsed.TotalSeconds -lt 15 -and
+            -not $row.built_from_source -and @(Get-BunCalls).Count -eq $beforeBunCalls)
+    } elseif ($RequireCompilers) { throw 'Native source qualification requires Bun and Git' }
+    else { $script:skipped++; Write-Host 'SKIP: Bun/TypeScript source execution requires installed Bun and Git.' }
 
     if ($native) {
         $request = New-UpgradeRequest 'orphan'

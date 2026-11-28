@@ -305,6 +305,185 @@ function Get-DsrUpgradeBuildDeadline {
     return $remaining
 }
 
+function Invoke-DsrUpgradeBunOperation {
+    param($Build, [string]$Executable, [string[]]$Arguments, [string]$Directory,
+        [string]$Label, [int]$FailureCode = 6, $Environment = @{})
+    $remaining = Get-DsrUpgradeBuildDeadline $Build.clock $Build.timeout
+    $result = Invoke-DsrUpgradeCommand $Executable $Arguments $Directory $Build.work $remaining `
+        -Maximum 33554432 -Environment $Environment
+    if ($result.timed_out -or (Test-DsrUpgradeInterrupted $result.exit_code)) {
+        Stop-DsrUpgradeVerification ($Label + ' interrupted or timed out') 5
+    }
+    if ($result.exit_code -ne 0) {
+        Stop-DsrUpgradeVerification ($Label + ' failed: ' + $result.stderr) $FailureCode
+    }
+    return $result.stdout
+}
+
+# Bun uses the source installer's committed-manifest/lock policy even for a
+# checkout-based updater check. Capture the selected commit before dependency
+# code runs; neither staged metadata nor a changed HEAD can redefine it later.
+function Get-DsrUpgradeBunFile {
+    param($Build, [string]$Directory, [string]$Relative)
+    try { $path = Resolve-DsrUpgradeSourcePath $Directory $Relative }
+    catch { Stop-DsrUpgradeVerification ('Bun source selection must be a regular file: ' + $Relative) 4 }
+    $relativePath = [IO.Path]::GetRelativePath($Build.root, $path).Replace('\', '/')
+    $item = Get-Item -LiteralPath $path -Force
+    if ($item.Length -gt 33554432) { Stop-DsrUpgradeVerification 'Bun source metadata or entry exceeds its size bound' 4 }
+    $row = Invoke-DsrUpgradeBunOperation $Build $Build.git `
+        ($Build.git_arguments + @('ls-tree', '-z', $Build.commit, '--', $relativePath)) `
+        $Build.root 'Bun committed source inspection' 4 $Build.git_environment
+    $pattern = '\A(?:100644|100755) blob ([0-9a-f]{40}|[0-9a-f]{64})\t' + [regex]::Escape($relativePath) + '\x00\z'
+    $selected = [regex]::Match($row, $pattern)
+    if (-not $selected.Success) { Stop-DsrUpgradeVerification ('Bun source requires a committed regular file: ' + $relativePath) 4 }
+    $expected = $selected.Groups[1].Value
+    $actual = (Invoke-DsrUpgradeBunOperation $Build $Build.git `
+        ($Build.git_arguments + @('hash-object', '--no-filters', '--', $path)) `
+        $Build.root 'Bun source byte inspection' 4 $Build.git_environment).Trim()
+    if ($actual -cne $expected) {
+        # Normal Windows text checkouts can use CRLF. Let Git normalize text,
+        # while disabling its selected external clean/process filter so this
+        # admission step cannot execute an arbitrary filter command.
+        $attributes = Invoke-DsrUpgradeBunOperation $Build $Build.git `
+            ($Build.git_arguments + @('check-attr', '-z', 'filter', '--', $relativePath)) `
+            $Build.root 'Bun source attribute inspection' 4 $Build.git_environment
+        $fields = $attributes.Split([char]0)
+        if ($fields.Count -ne 4 -or $fields[0] -cne $relativePath -or $fields[1] -cne 'filter' -or
+            $fields[2] -cnotmatch '^[A-Za-z0-9_/-][A-Za-z0-9._/-]*$' -or $fields[3] -cne '') {
+            Stop-DsrUpgradeVerification 'Bun source filter selection is invalid' 4
+        }
+        $filter = $fields[2]
+        $actual = (Invoke-DsrUpgradeBunOperation $Build $Build.git `
+            ($Build.git_arguments + @('-c', "filter.$filter.clean=", '-c', "filter.$filter.process=",
+                '-c', "filter.$filter.required=false", 'hash-object', "--path=$relativePath", '--', $path)) `
+            $Build.root 'Bun normalized source inspection' 4 $Build.git_environment).Trim()
+    }
+    if ($actual -cne $expected) { Stop-DsrUpgradeVerification ('Bun source differs from its committed file: ' + $relativePath) 4 }
+    return @{ path = $path; relative = $relativePath; size_bytes = $item.Length;
+        sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash }
+}
+
+function Read-DsrUpgradeBunManifest {
+    param([string]$Path)
+    if ((Get-Item -LiteralPath $Path -Force).Length -gt 8388608) {
+        Stop-DsrUpgradeVerification 'Bun package.json exceeds its size bound' 4
+    }
+    try { $document = ConvertFrom-Json -AsHashtable -Depth 100 -InputObject ([IO.File]::ReadAllText($Path)) }
+    catch { Stop-DsrUpgradeVerification 'Bun package.json is not valid JSON' 4 }
+    if ($document -isnot [Collections.IDictionary]) { Stop-DsrUpgradeVerification 'Bun package.json must be an object' 4 }
+    return $document
+}
+
+function Assert-DsrUpgradeBunInputs {
+    param($Build, [object[]]$Evidence)
+    foreach ($file in $Evidence) {
+        try { $path = Resolve-DsrUpgradeSourcePath $Build.root $file.relative }
+        catch { Stop-DsrUpgradeVerification ('Selected Bun source changed during the build: ' + $file.relative) 4 }
+        if ((Get-Item -LiteralPath $path -Force).Length -ne $file.size_bytes -or
+            (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -cne $file.sha256) {
+            Stop-DsrUpgradeVerification ('Selected Bun source changed during the build: ' + $file.relative) 4
+        }
+    }
+}
+
+function Build-DsrUpgradeBunExecutable {
+    param([string]$Root, [string]$Tree, [string]$Entry, [string]$Name, [string]$Output,
+        [string]$Work, [Diagnostics.Stopwatch]$Clock, [int]$Timeout)
+    $compiler = Find-DsrUpgradeApplication bun
+    $git = Find-DsrUpgradeApplication git
+    if (-not $compiler -or -not $git) { Stop-DsrUpgradeVerification 'Bun source verification requires installed Bun and Git' 3 }
+    $gitEnvironment = @{ GIT_TERMINAL_PROMPT = '0'; GIT_NO_REPLACE_OBJECTS = '1' }
+    foreach ($key in @('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE',
+        'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CONFIG',
+        'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT', 'GIT_IMPLICIT_WORK_TREE', 'GIT_PREFIX',
+        'GIT_SHALLOW_FILE', 'GIT_GRAFT_FILE', 'GIT_NAMESPACE', 'GIT_REPLACE_REF_BASE')) {
+        $gitEnvironment[$key] = $null
+    }
+    $build = @{ root = $Root; work = $Work; clock = $Clock; timeout = $Timeout;
+        git = $git; git_environment = $gitEnvironment;
+        git_arguments = @('-C', $Root, '-c', "core.worktree=$Root", '-c', "core.hooksPath=$Work",
+            '-c', 'core.fsmonitor=false', '--literal-pathspecs') }
+    $build.commit = (Invoke-DsrUpgradeBunOperation $build $git `
+        ($build.git_arguments + @('rev-parse', '--verify', 'HEAD^{commit}')) `
+        $Root 'Bun source commit inspection' 4 $gitEnvironment).Trim()
+    if ($build.commit -cnotmatch '^([0-9a-f]{40}|[0-9a-f]{64})$') {
+        Stop-DsrUpgradeVerification 'Bun source requires a committed checkout' 4
+    }
+    $evidence = [Collections.Generic.List[object]]::new()
+    $manifestFile = Get-DsrUpgradeBunFile $build $Tree 'package.json'
+    $evidence.Add($manifestFile)
+    $manifest = Read-DsrUpgradeBunManifest $manifestFile.path
+    if (-not $Entry) {
+        $bins = $manifest['bin']
+        $selectedEntry = $null
+        if ($bins -is [Collections.IDictionary]) {
+            $matches = @($bins.Keys | Where-Object { $_ -ceq $Name })
+            if ($matches.Count -eq 1) { $selectedEntry = $bins[$matches[0]] }
+        } elseif ($bins -is [string]) { $selectedEntry = $bins }
+        if ($selectedEntry -isnot [string] -or -not $selectedEntry) {
+            Stop-DsrUpgradeVerification 'Select a Bun primary entry with source_entry or its exact package.json bin' 4
+        }
+        $Entry = $selectedEntry
+    }
+    if (-not $Entry) { Stop-DsrUpgradeVerification 'Select a Bun primary entry with source_entry or its exact package.json bin' 4 }
+    if ($Entry.StartsWith('./', [StringComparison]::Ordinal)) { $Entry = $Entry.Substring(2) }
+    $evidence.Add((Get-DsrUpgradeBunFile $build $Tree $Entry))
+    $comparison = if ([OperatingSystem]::IsWindows()) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    $dependencyRoot = $Tree
+    while ($true) {
+        $locks = @()
+        foreach ($filename in @('bun.lock', 'bun.lockb')) {
+            $candidate = Get-Item -LiteralPath ([IO.Path]::Combine($dependencyRoot, $filename)) -Force -ErrorAction SilentlyContinue
+            if ($null -ne $candidate) { $locks += Get-DsrUpgradeBunFile $build $dependencyRoot $filename }
+        }
+        if ($locks.Count -gt 0) {
+            foreach ($lock in $locks) { $evidence.Add($lock) }
+            $dependencyManifest = Get-DsrUpgradeBunFile $build $dependencyRoot 'package.json'
+            $evidence.Add($dependencyManifest)
+            if (-not $dependencyRoot.Equals($Tree, $comparison)) {
+                $document = Read-DsrUpgradeBunManifest $dependencyManifest.path
+                $patterns = $document['workspaces']
+                if ($patterns -is [Collections.IDictionary]) { $patterns = $patterns['packages'] }
+                if ($patterns -isnot [array] -or $patterns.Count -eq 0 -or
+                    @($patterns | Where-Object { $_ -isnot [string] -or -not $_ }).Count -gt 0) {
+                    Stop-DsrUpgradeVerification 'Bun ancestor lock requires a declared workspace' 4
+                }
+            }
+            break
+        }
+        if ($dependencyRoot.Equals($Root, $comparison)) {
+            Stop-DsrUpgradeVerification 'Bun source requires a committed bun.lock or bun.lockb in its package or workspace' 4
+        }
+        $dependencyRoot = [IO.Path]::GetDirectoryName($dependencyRoot)
+        if (-not $dependencyRoot) { Stop-DsrUpgradeVerification 'Bun package escaped its configured checkout' 4 }
+    }
+    # Bun owns workspace/glob interpretation. A nearby root lock alone does
+    # not grant an unrelated nested package membership in that workspace.
+    $environment = @{ NODE_OPTIONS = $null; BUN_OPTIONS = $null }
+    $projectBin = (Invoke-DsrUpgradeBunOperation $build $compiler @('pm', 'bin') $Tree `
+        'Bun workspace selection' 4 $environment).TrimEnd([char[]]"`r`n")
+    $expectedBin = [IO.Path]::Combine($dependencyRoot, 'node_modules', '.bin')
+    if (-not $projectBin.Replace('\', '/').Equals($expectedBin.Replace('\', '/'), $comparison)) {
+        Stop-DsrUpgradeVerification 'Bun did not select the committed dependency root for this package' 4
+    }
+    $null = Invoke-DsrUpgradeBunOperation $build $compiler @('install', '--frozen-lockfile') `
+        $dependencyRoot 'Bun frozen dependency installation' 6 $environment
+    Assert-DsrUpgradeBunInputs $build $evidence.ToArray()
+    $arguments = @('build', '--compile')
+    if ([OperatingSystem]::IsWindows()) {
+        $target = switch ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()) {
+            'X64' { 'bun-windows-x64-baseline' }; 'Arm64' { 'bun-windows-arm64' }
+            default { Stop-DsrUpgradeVerification 'Unsupported native Windows Bun architecture' 4 }
+        }
+        $arguments += '--target=' + $target
+    }
+    $arguments += @('--outfile', $Output, ('./' + $Entry))
+    $null = Invoke-DsrUpgradeBunOperation $build $compiler $arguments $Tree 'Bun verification compilation' 6 $environment
+    Assert-DsrUpgradeBunInputs $build $evidence.ToArray()
+    try { $null = Resolve-DsrUpgradeSourcePath $Work ([IO.Path]::GetFileName($Output)) }
+    catch { Stop-DsrUpgradeVerification 'Bun compilation did not produce a regular executable' 6 }
+}
+
 function Build-DsrUpgradeExecutable {
     param($Config, [string]$Binary, [string]$Work, [int]$Timeout)
     if ($Config['local_path'] -isnot [string] -or -not [IO.Path]::IsPathFullyQualified($Config['local_path'])) {
@@ -419,8 +598,13 @@ function Build-DsrUpgradeExecutable {
         $built = Invoke-DsrUpgradeCommand $compiler @('build', '-o', $output, "./$entry") @run -Environment $environment
         if ($built.timed_out -or (Test-DsrUpgradeInterrupted $built.exit_code)) { Stop-DsrUpgradeVerification 'Go verification build interrupted or timed out' 5 }
         if ($built.exit_code -ne 0) { Stop-DsrUpgradeVerification ('Go verification build failed: ' + $built.stderr) 6 }
+    } elseif ($language -cin @('bun', 'typescript')) {
+        if ($package -or $Config.Contains('source_features') -or $Config.Contains('source_no_default_features')) {
+            Stop-DsrUpgradeVerification 'Cargo source selections cannot be used for Bun or TypeScript' 4
+        }
+        Build-DsrUpgradeBunExecutable $root $tree $entry $name $output $Work $clock $Timeout
     } else {
-        Stop-DsrUpgradeVerification 'Windows source verification supports Go and Rust; use an installed updater for other languages' 3
+        Stop-DsrUpgradeVerification 'Windows source verification supports Go, Rust, Bun and TypeScript' 3
     }
     if (-not (Test-Path -LiteralPath $output -PathType Leaf) -or (Get-Item -LiteralPath $output).Length -le 0) {
         Stop-DsrUpgradeVerification 'Source build produced no executable' 6
@@ -497,7 +681,11 @@ function Invoke-DsrUpgradeRequest {
             $application = Build-DsrUpgradeExecutable $config $binary $work $Request.build_timeout
             $result.built_from_source = $true
         }
-        $checked = Invoke-DsrUpgradeCommand $application $arguments $work $work $Request.check_timeout
+        $checkEnvironment = @{}
+        if ($result.built_from_source -and $config['language'] -cin @('bun', 'typescript')) {
+            $checkEnvironment = @{ NODE_OPTIONS = $null; BUN_OPTIONS = $null }
+        }
+        $checked = Invoke-DsrUpgradeCommand $application $arguments $work $work $Request.check_timeout -Environment $checkEnvironment
         $result.exit_code = $checked.exit_code
         $result.output = $checked.stdout + $(if ($checked.stdout -and $checked.stderr) { [Environment]::NewLine } else { '' }) + $checked.stderr
         $result.latest_version = Get-DsrUpgradeLatestVersion $result.output

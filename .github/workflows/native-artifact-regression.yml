@@ -697,6 +697,9 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.5
       - name: Verify native Windows updater execution and process cleanup
         shell: pwsh
         timeout-minutes: 5

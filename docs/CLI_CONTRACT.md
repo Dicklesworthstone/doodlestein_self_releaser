@@ -4144,9 +4144,15 @@ argument array and supported source-build fields. Optional
 particular host. An unmapped `local_path` is interpreted on that host.
 Source trees are not copied or fetched. Unix builds use the existing Go, Rust
 or Bun/TypeScript primary-executable logic. Windows source verification supports
-Go and Rust, including the selected source subdirectory/entry, Cargo package,
-binary and features. Windows Bun/TypeScript source requests fail with dependency
-status 3; their installed updater checks remain available. Windows source paths
+Go, Rust, Bun and TypeScript, including the selected source subdirectory/entry,
+Cargo package, binary and features. Bun selects an explicit `source_entry`,
+the exact configured binary in a `package.json` bin map, or a scalar bin entry.
+It requires installed Bun/Git and committed unchanged manifest, lock and entry
+files; ancestor workspace locks require genuine workspace membership. Dependency
+installation is frozen, ambient Node/Bun preloads are cleared, compilation uses
+fresh output, and selected source inputs are rechecked before updater execution.
+Native Windows Bun output selects the x64 baseline or ARM64 target to match the
+observed operating system architecture. Windows source paths
 must be drive-qualified absolute paths such as `C:/projects/ntm`.
 Builds use the host's installed compiler and a fresh temporary output directory.
 No installed executable is replaced.
