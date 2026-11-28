@@ -309,9 +309,15 @@ def validate(value):
             if fields == {"manifest", "manifest_sha256", "artifacts_dir"}:
                 path(job["manifest"]); path(job["artifacts_dir"])
             else:
-                require(fields == {"archive", "archive_sha256", "manifest_sha256"} and
-                        sha(job.get("archive_sha256")), "invalid archive import selection", 4)
-                path(job["archive"])
+                require(sha(job.get("archive_sha256")), "archive import requires a transport SHA-256", 4)
+                if fields == {"archive", "archive_sha256", "manifest_sha256"}:
+                    path(job["archive"])
+                else:
+                    source = job.get("github_artifact")
+                    require(fields == {"github_artifact", "archive_sha256", "manifest_sha256"} and
+                            isinstance(source, dict) and set(source) == {"run_id", "artifact_id"} and
+                            all(integer(v, 1, 2**53 - 1) for v in source.values()),
+                            "select one GitHub Actions run ID and artifact ID", 4)
         else:
             raise Failure("unknown build driver", 4)
         if kind != "import":
@@ -869,11 +875,15 @@ def import_job(job, attempt):
     if "archive_sha256" not in job:
         accept(job, attempt, selected(job, job["manifest"], job["artifacts_dir"], job["manifest_sha256"]))
         return
-    source = plain(path(job["archive"]), "file")
+    if "github_artifact" in job:
+        source = job["github_artifact"]
+        transport = ["github", plan["repo"], plan["source_sha"], str(source["run_id"]), str(source["artifact_id"])]
+    else:
+        transport = ["local", str(plain(path(job["archive"]), "file"))]
     with tempfile.TemporaryDirectory(prefix="transport-", dir=attempt) as temporary:
         stage = Path(temporary)
         command = ["bash", str(module / "release_build_archive.sh"), str(stage), job["manifest_sha256"],
-                   job["archive_sha256"], str(source)]
+                   job["archive_sha256"], *transport]
         with open(attempt / "admission.log", "ab") as log:
             code = run_admission(command, log, log)
         require(code == 0, "archive acquisition failed; see " + str(attempt / "admission.log"))

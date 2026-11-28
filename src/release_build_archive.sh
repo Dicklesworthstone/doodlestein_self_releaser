@@ -14,12 +14,14 @@ umask 077
 # by either ZIP parser. The coordinator owns the timeout for this entire worker.
 python3 -I - "$stage" "$archive_pin" "$@" <<'PY'
 import hashlib
+import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 
-stage, pin, source = sys.argv[1:]
+stage, pin, kind, *source = sys.argv[1:]
 limit = 8 * 1024**3
 
 
@@ -40,14 +42,61 @@ def copy_pinned(stream, size):
             raise ValueError("compressed archive size or SHA-256 differs from the plan")
 
 
+def gh_read(endpoint, consume):
+    env = dict(os.environ, GH_PROMPT_DISABLED="1")
+    env.pop("GH_DEBUG", None)
+    with subprocess.Popen(["gh", "api", "--hostname", "github.com", "--method", "GET", endpoint],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, env=env) as proc:
+        try:
+            result = consume(proc.stdout)
+        finally:
+            proc.stdout.close()
+            if sys.exc_info()[0] is not None:
+                proc.kill()
+        if proc.wait() != 0:
+            raise ValueError("GitHub artifact API request failed")
+        return result
+
+
+def metadata(stream):
+    raw = stream.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise ValueError("GitHub artifact metadata exceeds 1 MiB")
+    return json.loads(raw)
+
+
+def github(repo, source_sha, run_id, artifact_id):
+    # Only access API routes constructed from the validated plan. No name-based
+    # lookup and no URL from the metadata can redirect credentialed gh commands.
+    endpoint = "repos/" + repo + "/actions/artifacts/" + artifact_id
+    artifact = gh_read(endpoint, metadata)
+    run = artifact["workflow_run"]
+    if (type(artifact["id"]) is not int or artifact["id"] != int(artifact_id)
+            or type(run["id"]) is not int or run["id"] != int(run_id)
+            or type(run["repository_id"]) is not int or run["repository_id"] <= 0
+            or type(run["head_repository_id"]) is not int or run["head_repository_id"] != run["repository_id"]
+            or run["head_sha"] != source_sha or artifact["expired"] is not False
+            or artifact["digest"] != "sha256:" + pin):
+        raise ValueError("GitHub artifact does not match the pinned run, repository, source and digest")
+    size = artifact["size_in_bytes"]
+    if type(size) is not int or not 0 < size <= limit:
+        raise ValueError("invalid GitHub artifact size")
+    gh_read(endpoint + "/zip", lambda stream: copy_pinned(stream, size))
+
+
 try:
-    fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError("expected a regular archive")
-        copy_pinned(stream, info.st_size)
-except (OSError, ValueError) as exc:
+    if kind == "github":
+        github(*source)
+    elif kind == "local":
+        fd = os.open(source[0], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("expected a regular archive")
+            copy_pinned(stream, info.st_size)
+    else:
+        raise ValueError("unknown archive transport")
+except (OSError, ValueError, TypeError, KeyError) as exc:
     sys.exit(str(exc))
 PY
 

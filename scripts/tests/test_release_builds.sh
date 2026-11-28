@@ -336,6 +336,71 @@ print(json.dumps(response))
             check("portable " + label + " mismatch withholds the bundle",
                   not rejected["publishable"] and not (refused / "completed" / producer["id"]).exists())
 
+        # Replace only the gh boundary. The coordinator downloads actual ZIP
+        # bytes, verifies the retained manifest/payload, and assembles a bundle.
+        pack()
+        transport_pin = sha(archive)
+        service = work / "actions-service"
+        service.mkdir()
+        gh = service / "gh"
+        gh.write_text("""#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+root = Path(os.environ["DSR_ACTIONS_FIXTURE"])
+if sys.argv[1:6] != ["api", "--hostname", "github.com", "--method", "GET"] or len(sys.argv) != 7:
+    sys.exit(2)
+endpoint = sys.argv[6]
+with (root / "calls").open("a") as log:
+    print(endpoint, file=log)
+prefix = "repos/owner/demo/actions/artifacts/57"
+files = {prefix: "metadata.json", prefix + "/zip": "delivery.zip"}
+if endpoint not in files:
+    sys.exit(2)
+sys.stdout.buffer.write((root / files[endpoint]).read_bytes())
+""")
+        gh.chmod(0o755)
+        shutil.copyfile(archive, service / "delivery.zip")
+        actions_job = dict(id=producer["id"], driver="import", targets=producer["targets"],
+                           github_artifact={"artifact_id": 57, "run_id": 91},
+                           manifest_sha256=sha(delivered), archive_sha256=transport_pin)
+        registry = dict(id=57, expired=False, digest="sha256:" + transport_pin,
+                        size_in_bytes=archive.stat().st_size,
+                        workflow_run=dict(id=91, repository_id=123, head_repository_id=123, head_sha=plan["source_sha"]))
+        encode(service / "metadata.json", registry)
+        encode(portable_plan, dict(single, builds=[actions_job]))
+        public_env.update(PATH=str(service) + os.pathsep + public_env["PATH"], DSR_ACTIONS_FIXTURE=str(service))
+        def remote(output, *extra, exit_code=0, status="success"):
+            return cli([*route, "--plan", str(portable_plan), "--output-dir", str(output), "--json", *extra],
+                       exit_code, status)
+        ci_dest = work / "actions-run"
+        remote(ci_dest, "--dry-run")
+        check("GitHub artifact preview performs no API requests", not (service / "calls").exists())
+        hosted = remote(ci_dest)
+        check("GitHub acquisition uses the pinned repository and artifact ID",
+              hosted["publishable"] and (service / "calls").read_text().splitlines() ==
+              ["repos/owner/demo/actions/artifacts/57", "repos/owner/demo/actions/artifacts/57/zip"])
+        for key, new_value in (("expired", True), ("digest", "sha256:" + "0"*64), ("id", 58),
+                               ("workflow_run.id", 92), ("workflow_run.head_sha", "b"*40),
+                               ("workflow_run.head_repository_id", 111)):
+            changed = json.loads(json.dumps(registry))
+            if key.startswith("workflow_run."):
+                changed["workflow_run"][key.split(".")[1]] = new_value
+            else:
+                changed[key] = new_value
+            encode(service / "metadata.json", changed)
+            count = len((service / "calls").read_text().splitlines())
+            result = remote(work / ("rejected-ci-" + key), exit_code=1, status="partial")
+            check("GitHub " + key + " mismatch is rejected before download",
+                  not result["publishable"] and len((service / "calls").read_text().splitlines()) == count + 1)
+        encode(service / "metadata.json", registry)
+        (service / "delivery.zip").write_bytes(archive.read_bytes()[:-1])
+        check("truncated GitHub transfer withholds release",
+              not remote(work / "truncated-ci", exit_code=1, status="partial")["publishable"])
+        gh.unlink()
+        calls_before = (service / "calls").read_bytes()
+        check("completed GitHub artifact works offline",
+              remote(ci_dest)["bundle"] == hosted["bundle"] and (service / "calls").read_bytes() == calls_before)
+
     if os.environ.get("DSR_TEST_PUBLIC_BUILD_PLAN_ONLY") == "1":
         public_cli_cases()
         print(f"Public build-plan CLI: {passes} passed", flush=True)

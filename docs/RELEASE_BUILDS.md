@@ -53,6 +53,32 @@ and content checks as a directory import. A completed job is retained and
 reverified on subsequent runs, even if the ZIP has been removed. Existing
 `manifest` plus `artifacts_dir` jobs continue to work.
 
+### Import an artifact from a GitHub Actions run
+
+A hosted job can upload the same manifest and `artifacts/` directory as a
+single Actions artifact. Supply the artifact ID, its run ID, the ZIP digest
+reported for that upload, and an independently reviewed manifest digest.
+Replace the local `archive` path with the selection below.
+
+```json
+{
+  "id": "linux",
+  "driver": "import",
+  "targets": ["linux/amd64"],
+  "github_artifact": {"run_id": 1234567, "artifact_id": 7654321},
+  "archive_sha256": "<SHA-256 of the uploaded ZIP>",
+  "manifest_sha256": "<SHA-256 of build-manifest.json>"
+}
+```
+
+Execution uses `gh` with Actions read access to the plan's repository on
+GitHub.com. It checks artifact ID, run ID, originating repository, head commit,
+expiry, and the service digest before downloading. Only the selected job's
+bytes are needed, so a usable artifact from a partially failed CI matrix can
+still contribute to the release. Transport and payload admission also run on
+the downloaded bytes. Dry-run and verified checkpoint reuse require no GitHub
+request. A missing or expired artifact leaves the job incomplete.
+
 ## Plan and execution
 
 The following example combines native Linux/macOS builds with both Windows architectures.
