@@ -1468,6 +1468,9 @@ dsr release --repo <name> --version <tag> [--draft] [--prerelease] [--dispatch]
 | `--prerelease` | false | Mark as prerelease |
 | `--artifacts` | auto | Artifact directory |
 | `--verify-upgrade` | false | After successful public publication, run the primary executable's configured update check against the released version |
+| `--verify-upgrade-host` | none | Repeatable configured host names or comma-separated list for post-release checks; implies `--verify-upgrade` |
+| `--verify-upgrade-platform` | none | Repeatable platform names or comma-separated list; selects matching enabled hosts or filters explicit hosts; implies `--verify-upgrade` |
+| `--verify-upgrade-all-hosts` | false | Check every enabled host; conflicts with explicit host names and implies `--verify-upgrade` |
 | `--dispatch` | false | Trigger repository dispatch hooks after release |
 | `--no-dispatch` | false | Disable repository dispatch for this run |
 | `--dispatch-event` | `dsr_release` | Override dispatch event type |
@@ -3303,10 +3306,33 @@ Full fallback pipeline: check -> build -> release.
 ```bash
 dsr fallback --repo <name> [--version <tag>]
              [--parallel[=N] | --jobs <N>] [--resume[=RUN_ID]] [--draft] [--prerelease]
+             [--verify-upgrade | --verify-upgrade-host <names> |
+              --verify-upgrade-platform <targets> | --verify-upgrade-all-hosts]
 ```
 
 This command coordinates quality checks, builds, verification, signing and
 publication, preserving source and artifact identity between stages.
+
+`--verify-upgrade` adds an advisory updater check after confirmed public release
+and build-lock cleanup. `--verify-upgrade-host NAME[,NAME...]`,
+`--verify-upgrade-platform OS/ARCH[,OS/ARCH...]`, and
+`--verify-upgrade-all-hosts` select the existing native host verifier and imply
+verification. Repeated host/platform selectors accumulate; explicit hosts may
+be filtered by platform, while explicit hosts and `--verify-upgrade-all-hosts`
+conflict. Host selection and its literal updater recipes are frozen before quality
+checks, builds, signing or publication. Invalid host selections fail before
+those stages. A dry run reports the planned host matrix and contacts no hosts.
+
+The release child does not execute a second updater check. Ordinary and strict
+resume both run the check only after confirming the final public release;
+drafts report `{status:"skipped",reason:"draft"}`. `--build-only` with any
+verification option returns 4 before configuration-derived work. Pipeline
+failures after planning retain a skipped `pipeline_incomplete` report.
+Successful publication retains exit 0 even if this optional check fails or is
+interrupted. `details.upgrade_verification` contains its separate status and
+`verification_exit_code`, with the selected host identities and individual
+results in host mode. Interruption stops the remaining host matrix. The existing
+`dsr verify upgrade` command retries checks independently of publication.
 
 `--draft` runs keep the release private after uploading and checking its
 assets. A successful release step reports `details.release` with the confirmed
@@ -4047,6 +4073,36 @@ a failed check with `exit_code: 0` and `verification_exit_code: 1`. The release
 envelope still records successful publication. Requested checks that reach
 release reporting without running carry `status: "skipped"` and a reason of
 `draft`, `release_failed`, or `dry_run`.
+
+The release options `--verify-upgrade-host`, `--verify-upgrade-platform` and
+`--verify-upgrade-all-hosts` select the same configured matrix as the standalone
+host verifier. They imply verification without requiring a second
+`--verify-upgrade` flag. Host and platform options are repeatable and accept
+comma-separated values; a platform selection filters explicit hosts.
+`--verify-upgrade-all-hosts` conflicts with explicit hosts. The default
+`--verify-upgrade` remains a local check.
+
+Release validates every selected host and updater recipe before authentication,
+artifact custody, or upload. It retains an in-memory plan containing each
+destination, platform, tool, exact updater argv, selected source recipe, version
+and operation deadlines. Execution after public publication uses that plan
+without rereading host or tool configuration. A configuration edit during a
+long release cannot select a different host or updater. A release preview adds
+the read-only matrix to `details.upgrade_verification.plan`; its checks have
+`status: "planned"` and no observed platform or hostname. Planning never
+contacts hosts or runs an updater.
+
+Executed matrix results have `mode: "hosts"`, overall `status`,
+`verification_exit_code`, `checks`, and `summary` under
+`details.upgrade_verification`. Every check is bound to the selected host,
+connection, platform, primary binary and released version. Ordinary failures
+retain the complete matrix; cancellation retains only its completed prefix and
+stops before any remaining host. Publication remains successful in the outer
+release envelope because these checks run after it has been confirmed.
+Retry verification separately with `dsr verify upgrade TOOL --host ... --version
+VERSION`. Drafts and unsuccessful publication skip execution. These selectors
+belong to the ordinary release command; strict draft finalization remains a
+separate operation.
 
 When the executable is absent, or `--build-from-source` is selected, verification
 builds the configured primary executable from `local_path`. Go, Rust, Bun and

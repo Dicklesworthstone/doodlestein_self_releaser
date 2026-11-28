@@ -24,6 +24,19 @@
       "type": "boolean",
       "description": "Whether --prerelease explicitly requires prerelease publication"
     },
+    "upgrade_verification": {
+      "type": "object",
+      "description": "Optional advisory updater check after confirmed public publication. Host dry runs contain a planned matrix; skipped and failed pipeline outcomes retain their reason independently of release status.",
+      "properties": {
+        "mode": { "const": "hosts" },
+        "status": { "enum": ["passed", "failed", "error", "interrupted", "skipped"] },
+        "reason": { "enum": ["dry_run", "draft", "pipeline_incomplete"] },
+        "verification_exit_code": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "dry_run": { "type": "boolean" },
+        "checks": { "type": "array", "items": { "type": "object" } },
+        "summary": { "type": "object" }
+      }
+    },
     "draft_requested": {
       "type": "boolean",
       "description": "Whether this manual fallback explicitly requested a private release for review"

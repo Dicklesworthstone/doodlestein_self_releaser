@@ -10290,6 +10290,8 @@ cmd_release() {
     local resume=false
     local publish_draft=false
     local verify_upgrade=false
+    local verify_upgrade_hosts=false upgrade_host_plan='null' upgrade_host_preview='null'
+    local -a upgrade_host_args=()
     local dispatch_override=""
     local dispatch_event_override=""
     local dispatch_repos_override=""
@@ -10345,6 +10347,31 @@ cmd_release() {
                 ;;
             --verify-upgrade)
                 verify_upgrade=true
+                shift
+                ;;
+            --verify-upgrade-host|--verify-upgrade-platform)
+                [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || {
+                    log_error "$1 requires a value"; return 4;
+                }
+                verify_upgrade=true
+                verify_upgrade_hosts=true
+                upgrade_host_args+=("--${1#--verify-upgrade-}" "$2")
+                shift 2
+                ;;
+            --verify-upgrade-host=*|--verify-upgrade-platform=*)
+                [[ -n "${1#*=}" && "${1#*=}" != -* ]] || {
+                    log_error "${1%%=*} requires a value"; return 4;
+                }
+                verify_upgrade=true
+                verify_upgrade_hosts=true
+                local upgrade_selector="${1%%=*}"
+                upgrade_host_args+=("--${upgrade_selector#--verify-upgrade-}" "${1#*=}")
+                shift
+                ;;
+            --verify-upgrade-all-hosts)
+                verify_upgrade=true
+                verify_upgrade_hosts=true
+                upgrade_host_args+=(--all-hosts)
                 shift
                 ;;
             --sbom) sbom_override=true; shift ;;
@@ -10415,6 +10442,13 @@ OPTIONS:
                              every target succeeded; without it the directory
                              may hold a partial build, and no checksums are made)
     --verify-upgrade         Run upgrade verification after successful release
+    --verify-upgrade-host <name,...>
+                             Check selected configured hosts (repeatable)
+    --verify-upgrade-platform <os/arch>
+                             Check hosts for selected platforms (repeatable)
+    --verify-upgrade-all-hosts
+                             Check every enabled host; each selector implies
+                             --verify-upgrade and freezes its matrix before upload
     --sbom                   Generate and verify SBOMs for every manifest payload
     --no-sbom                Disable automatic SBOM generation for this run
     --sbom-format <format>   SPDX or CycloneDX (implies --sbom)
@@ -10441,6 +10475,8 @@ EXAMPLES:
     dsr release ntm 1.2.3                   Create release v1.2.3
     dsr release ntm 1.2.3 --draft           Create as draft
     dsr release ntm 1.2.3 --verify-upgrade  Release + verify upgrade works
+    dsr release ntm 1.2.3 --verify-upgrade-host linux-builder,mac-builder
+                                          Release + check the selected hosts
     dsr release ntm 1.2.3 --dispatch        Release + dispatch downstream workflows
     dsr release ntm 1.2.3 --sbom            Release + complete verified SBOM coverage
     dsr release ntm 1.2.3 --resume          Resume interrupted upload
@@ -10512,6 +10548,29 @@ EOF
     sbom_policy=$(_release_sbom_policy "$sbom_override" "$sbom_format_override") || return $?
     sbom_enabled=$(jq -r '.enabled' <<< "$sbom_policy") || return 4
     sbom_format=$(jq -r '.format // empty' <<< "$sbom_policy") || return 4
+
+    # Select every updater host and its literal recipe before any publication
+    # work. Keep the prepared matrix in memory: a long upload must not silently
+    # adopt changed host routing or tool arguments when checks finally start.
+    if $verify_upgrade_hosts; then
+        local upgrade_admission_status=0
+        _dsr_require upgrade_verify_remote || return 3
+        upgrade_host_plan=$(upgrade_verify_hosts "$tool_name" "${upgrade_host_args[@]}" \
+            --version "$version" --prepare-plan) || upgrade_admission_status=$?
+        if [[ "$upgrade_admission_status" == 0 ]]; then
+            upgrade_host_preview=$(upgrade_verify_hosts_plan "$upgrade_host_plan" --json --dry-run) || upgrade_admission_status=$?
+        fi
+        if [[ "$upgrade_admission_status" != 0 ]]; then
+            log_error 'Post-release upgrade host selection or recipe validation failed'
+            if $JSON_MODE; then
+                json_envelope release error "$upgrade_admission_status" \
+                    "$(jq -nc --arg tool "$tool_name" --arg version "$version" \
+                        '{repo:"",tag:"",tool:$tool,version:$version,stage:"upgrade_verification",
+                          error:"Post-release upgrade host selection or recipe validation failed"}')" || return 4
+            fi
+            return "$upgrade_admission_status"
+        fi
+    fi
 
     # Credential cancellation and deadlines are terminal before artifact
     # custody, checksums, draft creation, or publication can change any state.
@@ -11479,7 +11538,7 @@ EOF
                 --slurpfile reports /dev/fd/6 \
                 --slurpfile contract_assets /dev/fd/5 \
                 'if ($artifacts | length) == 1 and ($extra | length) == 1 and
-                    ($contract_assets | length) == 1 and ($reports | length) == 2 then
+                    ($contract_assets | length) == 1 and ($reports | length) == 3 then
                  $artifacts[0] as $artifacts | $extra[0] as $extra |
                  $contract_assets[0] as $contract_assets |
                  $reports[0] as $installer | $reports[1] as $sbom |
@@ -11491,13 +11550,14 @@ EOF
                          else {strict: false, artifacts: $artifacts, additional_files: $extra,
                                generated: ["SHA256SUMS", "<name>.sha256 per uploaded name"]} end),
                   installer_check: $installer, sbom:$sbom} +
-                 (if $verify_upgrade then {upgrade_verification:{status:"skipped",reason:"dry_run"}} else {} end)
+                 (if $verify_upgrade then {upgrade_verification:({status:"skipped",reason:"dry_run"} +
+                    (if $reports[2] == null then {} else {mode:"hosts",plan:$reports[2]} end))} else {} end)
                  else error("Invalid release plan report inputs") end' \
                 3<<< "$plan_artifacts_json" 4<<< "$plan_extra_json" \
                 5< <(if $release_contract_enabled; then
                     jq -c '[.assets[].name]' <<< "$release_contract_plan"
                 else printf '[]\n'; fi) \
-                6< <(printf '%s\n' "$installer_report" "$ordinary_sbom_report"))"
+                6< <(printf '%s\n' "$installer_report" "$ordinary_sbom_report" "$upgrade_host_preview"))"
         fi
         return 0
     fi
@@ -13199,7 +13259,9 @@ EOF
         local check_rc=0 receipt_ok=true report
         $JSON_MODE || echo ""
         log_info "Running post-release upgrade verification..."
-        if $JSON_MODE; then
+        if $verify_upgrade_hosts; then
+            upgrade_report=$(upgrade_verify_release_report "$tool_name" "$version" "$upgrade_host_plan") || check_rc=$?
+        elif $JSON_MODE; then
             report=$(upgrade_verify_tool "$tool_name" --version "$version" --json) || check_rc=$?
             # The updater's own exit_code may be null if it never ran. Keep
             # the verifier's status separately, including a version mismatch
@@ -14901,6 +14963,8 @@ cmd_fallback() {
     local resume_selector="latest" resume_run_id="" resume_state="" reuse_completed=false
     local resume_publication=false
     local sbom_override="" sbom_format="" sbom_policy
+    local verify_upgrade=false verify_upgrade_hosts=false upgrade_plan=null upgrade_report=null
+    local -a upgrade_host_args=()
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -14937,6 +15001,25 @@ cmd_fallback() {
             --build-only) build_only=true; shift ;;
             --draft) keep_draft=true; shift ;;
             --prerelease) prerelease=true; prerelease_requested=true; shift ;;
+            --verify-upgrade) verify_upgrade=true; shift ;;
+            --verify-upgrade-host|--verify-upgrade-platform)
+                [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || {
+                    log_error "$1 requires a value"; return 4;
+                }
+                verify_upgrade=true; verify_upgrade_hosts=true
+                upgrade_host_args+=("--${1#--verify-upgrade-}" "$2")
+                shift 2 ;;
+            --verify-upgrade-host=*|--verify-upgrade-platform=*)
+                [[ -n "${1#*=}" && "${1#*=}" != -* ]] || {
+                    log_error "${1%%=*} requires a value"; return 4;
+                }
+                verify_upgrade=true; verify_upgrade_hosts=true
+                local upgrade_selector="${1%%=*}"
+                upgrade_host_args+=("--${upgrade_selector#--verify-upgrade-}" "${1#*=}")
+                shift ;;
+            --verify-upgrade-all-hosts)
+                verify_upgrade=true; verify_upgrade_hosts=true
+                upgrade_host_args+=(--all-hosts); shift ;;
             --parallel|-p)
                 parallel_jobs="${DSR_BUILD_PARALLELISM:-2}"; shift ;;
             --parallel=*)
@@ -14976,6 +15059,10 @@ OPTIONS:
     --build-only           Build and verify artifacts without publishing
     --draft                Upload and verify a draft for manual review
     --prerelease           Publish as a prerelease; retain this choice on strict resume
+    --verify-upgrade       Check the updater after confirmed public publication
+    --verify-upgrade-host <names>       Check selected configured hosts (comma-separated)
+    --verify-upgrade-platform <targets> Check hosts for selected platforms
+    --verify-upgrade-all-hosts          Check every enabled configured host
     -p, --parallel[=N]     Build targets concurrently (default bound: 2)
     --jobs <N>             Explicit target concurrency bound (1-32)
     --skip-checks          Skip ordinary quality checks; required checks still run
@@ -15005,6 +15092,11 @@ DESCRIPTION:
     An explicit --draft keeps it private. Repeat --draft when resuming that
     strict attempt; retain its creation response for manual finalization.
     Missing original POST responses, changed inputs, and unrelated drafts block.
+    Upgrade host selectors imply --verify-upgrade. Host selection and its updater
+    recipes are frozen before the build; checks run once after confirmed publication,
+    including strict recovery. Drafts skip the check. Verification is advisory:
+    a failed or interrupted updater does not undo a successful publication.
+    JSON retains its separate status; --build-only conflicts with verification.
     Watcher workers revalidate their exact workflow attempt before source
     preparation, after preparation, before compilation and before publication.
     Upstream progress, reruns or unreadable evidence withdraw automatic work;
@@ -15060,6 +15152,10 @@ EOF
     fi
     if $keep_draft && $build_only; then
         log_error "--draft requires a release pipeline; it conflicts with --build-only"
+        return 4
+    fi
+    if $verify_upgrade && $build_only; then
+        log_error "--verify-upgrade requires a release pipeline; it conflicts with --build-only"
         return 4
     fi
     if $watch_admission_set && { ! $expected_sha_set || $build_only; }; then
@@ -15275,7 +15371,8 @@ EOF
                 --argjson rc "$rc" --argjson now_ms "$(_fallback_now_ms)" \
                 --argjson check_step "$fallback_check_step" --arg trigger "$fallback_trigger" \
                 --arg build_started "$fallback_build_started_ms" \
-                --arg release_started "$fallback_release_started_ms" '
+                --arg release_started "$fallback_release_started_ms" \
+                --slurpfile upgrade /dev/fd/4 '
                 def step($command; $failed; $started; $ended):
                     {command: $command,
                      status: (if $failed | not then "success" elif $rc == 1 then "partial" else "error" end),
@@ -15309,8 +15406,9 @@ EOF
                     {watch_admission:$watch_admission,watch_observation:$watch_observation} end)
                 + (if $isolate_source then {isolated_source:true,source_materialization:$materialization} else {} end)
                 + (if $publication_recovery == null then {} else {publication_recovery:$publication_recovery} end)
-                + (if $interruption == null then {} else {interruption:$interruption} end)' \
-                3<<< "$configured_workflow_event") || return 4
+                + (if $interruption == null then {} else {interruption:$interruption} end)
+                + (if $upgrade[0] == null then {} else {upgrade_verification:$upgrade[0]} end)' \
+                3<<< "$configured_workflow_event" 4<<< "$upgrade_report") || return 4
             if ! json_envelope fallback "$status" "$rc" "$details"; then
                 log_error "Could not write the final fallback result; inspect retained publication evidence before retrying"
                 return 4
@@ -15389,6 +15487,35 @@ EOF
         build_status="blocked"; release_status="blocked"
         _fallback_result 4 source "Checkout and version tag must match the expected workflow commit"
         return 4
+    fi
+
+    # Plan before builds, signing or publication. Keep the selected hosts and
+    # literal updater recipes in this invocation, even if configuration changes
+    # while a long build runs. The release child must not run the check too.
+    if $verify_upgrade; then
+        upgrade_report='{"status":"skipped","reason":"pipeline_incomplete"}'
+        _dsr_require upgrade_verify || return 3
+        if $verify_upgrade_hosts; then
+            _dsr_require upgrade_verify_remote || return 3
+            local upgrade_plan_status=0
+            upgrade_plan=$(upgrade_verify_hosts "$tool_name" "${upgrade_host_args[@]}" \
+                --version "$version" --prepare-plan) || upgrade_plan_status=$?
+            if ((upgrade_plan_status != 0)); then
+                build_status=blocked; release_status=blocked
+                upgrade_report=$(jq -nc --argjson code "$upgrade_plan_status" \
+                    '{status:"error",phase:"admission",verification_exit_code:$code,
+                      error:"Upgrade host selection or recipe validation failed"}') || return 4
+                _fallback_result "$upgrade_plan_status" config "Upgrade verification could not be planned"
+                return "$upgrade_plan_status"
+            fi
+        fi
+        if $dry_run; then
+            if $verify_upgrade_hosts; then
+                upgrade_report=$(upgrade_verify_hosts_plan "$upgrade_plan" --json --dry-run) || return $?
+            else
+                upgrade_report='{"status":"skipped","reason":"dry_run"}'
+            fi
+        fi
     fi
 
     if $dry_run; then
@@ -16497,6 +16624,37 @@ EOF
         return 4
     fi
     trap - EXIT
+    if $verify_upgrade; then
+        if $keep_draft; then
+            upgrade_report='{"status":"skipped","reason":"draft"}'
+            log_info "Upgrade verification skipped while release remains a draft"
+        else
+            local upgrade_status=0 upgrade_result
+            log_info "Running post-release upgrade verification..."
+            if $verify_upgrade_hosts; then
+                upgrade_report=$(upgrade_verify_release_report "$tool_name" "$version" "$upgrade_plan") || upgrade_status=$?
+            else
+                upgrade_result=$(upgrade_verify_tool "$tool_name" --version "$version" --json) || upgrade_status=$?
+                if ! upgrade_report=$(jq -ces --arg tool "$tool_name" --arg version "${version#v}" \
+                        --argjson code "$upgrade_status" '
+                    select(length == 1) | .[0] |
+                    select(type == "object" and .tool == $tool and .expected_version == $version and
+                        (if $code == 0 then .status == "passed"
+                         elif $code == 5 then .status == "interrupted"
+                         else .status == "failed" or .status == "error" end)) |
+                    . + {verification_exit_code:$code}' <<< "$upgrade_result"); then
+                    upgrade_report=$(jq -nc --argjson code "$upgrade_status" \
+                        '{status:"error",verification_exit_code:$code,error:"Invalid upgrade verification report"}') || return 4
+                fi
+            fi
+            if [[ "$upgrade_status" == 0 ]] && ! jq -e '.status == "error"' <<< "$upgrade_report" >/dev/null; then
+                log_ok "Upgrade verification passed for $tool_name"
+            else
+                log_warn "Release is published; upgrade verification did not complete successfully (exit $upgrade_status)"
+                log_info "Run 'dsr verify upgrade $tool_name --version $version' with the same host selection to retry"
+            fi
+        fi
+    fi
     _fallback_result 0
     )
 }

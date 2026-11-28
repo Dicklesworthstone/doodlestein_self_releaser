@@ -4,6 +4,7 @@
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# shellcheck source=../../src/github.sh
 source "${DSR_TEST_GITHUB_MODULE:-$PROJECT_ROOT/src/github.sh}"
 source "$PROJECT_ROOT/src/config.sh"
 source "$PROJECT_ROOT/src/artifact_naming.sh"
@@ -310,6 +311,11 @@ gh_api() {
         [[ "$endpoint" == repos/owner/repo/releases/9 ]] || return 8
         if [[ "$data" == '{"draft":false}' ]]; then
             printf 'PUBLISH\n' >> "$CALLS"
+            if [[ "${UPGRADE_HOST_DRIFT_ON_PUBLISH:-false}" == true ]]; then
+                printf '{"hosts":{}}\n' > "$DSR_HOSTS_FILE" || return 8
+                printf 'binary_name: changed-after-publication\nupgrade_check_args: [wrong]\n' \
+                    > "$ACT_REPOS_DIR/tool.yaml" || return 8
+            fi
             $PUBLISH_FAIL && return 8
             if [[ "$PUBLISH_STOP_STATUS" != 0 ]] && ! $PUBLISH_STOP_COMMITTED; then
                 late_fixture_stop publish "$PUBLISH_STOP_STATUS"
@@ -1330,7 +1336,7 @@ UPDATER
         draft) jq '.draft=true' "$CASE/release.json" > "$CASE/draft.json" &&
                    mv "$CASE/draft.json" "$CASE/release.json" || return 1 ;;
         upload-failed) UPLOAD_FAIL=true; expected_rc=1 ;;
-        dry-run) options+=(--dry-run) ;;
+        dry-run) DRY_RUN=true ;;
         human) JSON_MODE=false ;;
         invalid)
             upgrade_verify_tool() {
@@ -1392,6 +1398,179 @@ test_release_upgrade_receipt_upload_failure() { release_upgrade_receipt_case upl
 test_release_upgrade_receipt_dry_run() { release_upgrade_receipt_case dry-run; }
 test_release_upgrade_receipt_human() { release_upgrade_receipt_case human; }
 test_release_upgrade_receipt_invalid() { release_upgrade_receipt_case invalid; }
+
+# Post-release host checks use the real controller, bundled worker, configured
+# argv, updater processes and report validator. Only GitHub and SSH transports
+# are fixtures; an SSH fixture executes the actual received worker program.
+release_upgrade_hosts_setup() {
+    local mode="$1" platform
+    setup "release_upgrade_hosts_$mode" || return 1
+    # shellcheck source=../../src/upgrade_verify_remote.sh
+    source "$PROJECT_ROOT/src/upgrade_verify_remote.sh" || return 1
+    platform=$(_upgrade_host_platform) || return 1
+    export DSR_HOSTS_FILE="$CASE/config/hosts.yaml"
+    jq -nc --arg platform "$platform" '{hosts:{
+        local:{platform:$platform,connection:"local"},
+        remote:{platform:$platform,connection:"ssh",ssh_host:"fixture-remote"},
+        disabled:{platform:$platform,connection:"ssh",ssh_host:"fixture-disabled",enabled:false}
+    }}' > "$DSR_HOSTS_FILE" || return 1
+    printf 'binary_name: tool\nupgrade_check_args: [probe, "--latest", "literal ; argument"]\n' \
+        >> "$ACT_REPOS_DIR/tool.yaml" || return 1
+    mkdir "$CASE/upgrade-bin" || return 1
+    export PATH="$CASE/upgrade-bin:$PATH" UPGRADE_HOST_TEST_MODE="$mode"
+    export UPGRADE_HOST_TEST_CALLS="$CASE/updater-calls" UPGRADE_HOST_SSH_CALLS="$CASE/ssh-calls"
+    export UPGRADE_HOST_RELEASE_CALLS="$CALLS" UPGRADE_HOST_TEST_DEST=local
+    export UPGRADE_HOST_DRIFT_ON_PUBLISH=false
+    export DSR_UPGRADE_HOST_TIMEOUT=20 DSR_BUILD_TIMEOUT=10 UPGRADE_VERIFY_TIMEOUT=5
+    cat > "$CASE/upgrade-bin/tool" <<'UPDATER'
+#!/usr/bin/env bash
+[[ $# == 3 && $1 == probe && $2 == --latest && $3 == 'literal ; argument' ]] || exit 4
+printf '%s\n' "$UPGRADE_HOST_TEST_DEST" >> "$UPGRADE_HOST_TEST_CALLS"
+printf 'UPGRADE-HOST %s\n' "$UPGRADE_HOST_TEST_DEST" >> "$UPGRADE_HOST_RELEASE_CALLS"
+case "$UPGRADE_HOST_TEST_MODE" in
+    wrong-version) printf 'Latest version: 9.9.9\n' ;;
+    interrupted) printf 'Partial updater output\n'; kill -TERM "$$" ;;
+    large) awk 'BEGIN {for (i=0; i<10000; ++i) printf "0123456789abcdef"; print ""}'
+           printf 'Latest version: 1.2.3\n' ;;
+    *) printf 'Latest version: 1.2.3\n' ;;
+esac
+UPDATER
+    cat > "$CASE/upgrade-bin/ssh" <<'SSH'
+#!/usr/bin/env bash
+set -uo pipefail
+while (($#)); do
+    case "$1" in -o) shift 2 ;; -T) shift ;; *) break ;; esac
+done
+[[ $# == 2 && $1 == fixture-remote && $2 == 'env -u BASH_ENV -u ENV bash --noprofile --norc -s' ]] || exit 64
+printf '%s\n' "$1" >> "$UPGRADE_HOST_SSH_CALLS"
+[[ $UPGRADE_HOST_TEST_MODE != unavailable ]] || exit 255
+if [[ $UPGRADE_HOST_TEST_MODE == transport-interrupted ]]; then
+    exec python3 -c 'import os,signal;signal.signal(signal.SIGINT,signal.SIG_DFL);os.kill(os.getpid(),signal.SIGINT)'
+fi
+export UPGRADE_HOST_TEST_DEST="$1"
+exec env -u BASH_ENV -u ENV bash --noprofile --norc -s
+SSH
+    chmod 700 "$CASE/upgrade-bin/tool" "$CASE/upgrade-bin/ssh" || return 1
+    CREATE_FAIL=false
+}
+
+release_upgrade_hosts_case() {
+    local mode="$1" expected_rc=0 platform
+    release_upgrade_hosts_setup "$mode" || return 1
+    local -a options=(--no-dispatch --verify-upgrade-host 'remote,local')
+    case "$mode" in
+        all-hosts) options=(--no-dispatch --verify-upgrade-all-hosts) ;;
+        platform)
+            platform=$(_upgrade_host_platform) || return 1
+            jq '.hosts.other={platform:"windows/amd64",connection:"ssh",ssh_host:"not-selected"}' \
+                "$DSR_HOSTS_FILE" > "$CASE/hosts.next" && mv "$CASE/hosts.next" "$DSR_HOSTS_FILE" || return 1
+            options=(--no-dispatch '--verify-upgrade-host=remote,other' --verify-upgrade-host 'local,remote'
+                "--verify-upgrade-platform=$platform") ;;
+        frozen) export UPGRADE_HOST_DRIFT_ON_PUBLISH=true ;;
+        draft) options+=(--draft) ;;
+        dry-run) DRY_RUN=true ;;
+        upload-failed) UPLOAD_FAIL=true; expected_rc=1 ;;
+        human) JSON_MODE=false ;;
+    esac
+    run_release "${options[@]}"
+    [[ "$STATUS" == "$expected_rc" ]] || return 1
+    case "$mode" in
+        draft|dry-run|upload-failed)
+            [[ ! -e "$UPGRADE_HOST_TEST_CALLS" && ! -e "$UPGRADE_HOST_SSH_CALLS" ]] || return 1
+            local reason="$mode"
+            [[ "$mode" != upload-failed ]] || reason=release_failed
+            [[ "$mode" != dry-run ]] || reason=dry_run
+            jq -e --arg reason "$reason" '.details.upgrade_verification.status=="skipped" and
+                .details.upgrade_verification.reason==$reason' "$CASE/stdout" >/dev/null || return 1
+            if [[ "$mode" == dry-run ]]; then
+                [[ ! -s "$CALLS" && ! -e "$DSR_STATE_DIR/builds" ]] || return 1
+                jq -e '.details.upgrade_verification.mode=="hosts" and
+                    .details.upgrade_verification.plan.summary.planned==2 and
+                    [.details.upgrade_verification.plan.checks[].host]==["remote","local"]' "$CASE/stdout" >/dev/null || return 1
+            fi
+            return 0 ;;
+    esac
+    # No worker can execute until the exact ordinary release is public.
+    if [[ "$mode" == transport-interrupted ]]; then
+        grep -Fxq PUBLISH "$CALLS" && ! grep -q '^UPGRADE-HOST ' "$CALLS" || return 1
+    else
+        awk '/^PUBLISH$/{published=1} /^UPGRADE-HOST /{if(!published) exit 1; seen=1} END{if(!seen) exit 1}' \
+            "$CALLS" || return 1
+    fi
+    [[ "$(cat "$UPGRADE_HOST_SSH_CALLS")" == fixture-remote ]] || return 1
+    if [[ "$mode" == human ]]; then
+        [[ $(wc -l < "$UPGRADE_HOST_TEST_CALLS") -eq 2 ]] &&
+            grep -q 'Upgrade verification passed for tool' "$CASE/stderr"
+        return $?
+    fi
+    jq -es 'length==1 and .[0].status=="success" and .[0].exit_code==0 and
+        .[0].details.draft==false and .[0].details.release_id==9' "$CASE/stdout" >/dev/null || return 1
+    case "$mode" in
+        interrupted|transport-interrupted)
+            jq -e '.details.upgrade_verification | .mode=="hosts" and .status=="interrupted" and
+                .verification_exit_code==5 and .summary.interrupted==1 and .summary.passed==0 and
+                (.checks|length)==1 and .checks[0].host=="remote"' "$CASE/stdout" >/dev/null || return 1
+            if [[ "$mode" == interrupted ]]; then [[ $(wc -l < "$UPGRADE_HOST_TEST_CALLS") -eq 1 ]]
+            else [[ ! -e "$UPGRADE_HOST_TEST_CALLS" ]]; fi
+            return $? ;;
+        unavailable)
+            [[ "$(cat "$UPGRADE_HOST_TEST_CALLS")" == local ]] &&
+                jq -e '.details.upgrade_verification | .status=="failed" and .verification_exit_code==1 and
+                    .summary.failed==1 and .summary.passed==1 and .checks[0].verification_exit_code==8 and
+                    .checks[0].platform==null and .checks[1].status=="passed"' "$CASE/stdout" >/dev/null
+            return $? ;;
+        wrong-version)
+            [[ $(wc -l < "$UPGRADE_HOST_TEST_CALLS") -eq 2 ]] &&
+                jq -e '.details.upgrade_verification | .status=="failed" and .verification_exit_code==1 and
+                    .summary.failed==2 and all(.checks[]; .expected_version=="1.2.3" and
+                        .latest_version=="9.9.9" and .exit_code==0)' "$CASE/stdout" >/dev/null
+            return $? ;;
+    esac
+    [[ $(wc -l < "$UPGRADE_HOST_TEST_CALLS") -eq 2 ]] || return 1
+    jq -e --arg mode "$mode" '.details.upgrade_verification | .mode=="hosts" and .status=="passed" and
+        .verification_exit_code==0 and .summary.passed==2 and (.checks|length)==2 and
+        ([.checks[].host]|sort)==["local","remote"] and all(.checks[]; .expected_version=="1.2.3" and
+            .latest_version=="1.2.3" and .platform==.expected_platform and .status=="passed" and
+            (if $mode=="large" then (.output|length)>150000 else true end))' "$CASE/stdout" >/dev/null || return 1
+    if [[ "$mode" == frozen ]]; then
+        jq -e '.hosts=={}' "$DSR_HOSTS_FILE" >/dev/null &&
+            grep -q changed-after-publication "$ACT_REPOS_DIR/tool.yaml"
+    fi
+}
+
+test_release_upgrade_hosts_passed() { release_upgrade_hosts_case passed; }
+test_release_upgrade_hosts_all() { release_upgrade_hosts_case all-hosts; }
+test_release_upgrade_hosts_platform() { release_upgrade_hosts_case platform; }
+test_release_upgrade_hosts_frozen() { release_upgrade_hosts_case frozen; }
+test_release_upgrade_hosts_wrong_version() { release_upgrade_hosts_case wrong-version; }
+test_release_upgrade_hosts_unavailable() { release_upgrade_hosts_case unavailable; }
+test_release_upgrade_hosts_interrupted() { release_upgrade_hosts_case interrupted; }
+test_release_upgrade_hosts_transport_interrupted() { release_upgrade_hosts_case transport-interrupted; }
+test_release_upgrade_hosts_large() { release_upgrade_hosts_case large; }
+test_release_upgrade_hosts_human() { release_upgrade_hosts_case human; }
+test_release_upgrade_hosts_draft() { release_upgrade_hosts_case draft; }
+test_release_upgrade_hosts_dry_run() { release_upgrade_hosts_case dry-run; }
+test_release_upgrade_hosts_upload_failure() { release_upgrade_hosts_case upload-failed; }
+
+test_release_upgrade_hosts_invalid_selection() {
+    local mode
+    for mode in missing empty unknown conflicting recipe; do
+        (
+            release_upgrade_hosts_setup "invalid-$mode" || exit 1
+            case "$mode" in
+                missing) run_release --verify-upgrade-host ;;
+                empty) run_release --verify-upgrade-platform= ;;
+                unknown) run_release --verify-upgrade-host absent ;;
+                conflicting) run_release --verify-upgrade-host local --verify-upgrade-all-hosts ;;
+                recipe)
+                    printf 'upgrade_check_args: not-an-argv-array\n' > "$ACT_REPOS_DIR/tool.yaml"
+                    run_release --verify-upgrade-host local ;;
+            esac
+            [[ "$STATUS" == 4 && ! -s "$CALLS" && ! -e "$UPGRADE_HOST_TEST_CALLS" &&
+                ! -e "$UPGRADE_HOST_SSH_CALLS" && ! -e "$DSR_STATE_DIR/builds" ]]
+        ) || return 1
+    done
+}
 
 test_draft_resume_does_not_dispatch_or_verify_upgrade() {
     setup draft
@@ -2479,7 +2658,7 @@ test_release_dispatch_saved_interrupt_propagates_and_recovers() {
         # Save a valid plan with one accepted destination and two pending.
         # The real publication guard stops delivery when the fixture becomes
         # draft after its first POST; no outbox state is fabricated.
-        DISPATCH_MODE=draft-after-first
+        DISPATCH_MODE='draft-after-first'
         run_release --resume
         outbox=$(jq -r '.details.dispatch.outbox_file // empty' "$CASE/stdout")
         [[ $STATUS -eq 0 && -f "$outbox" ]] &&
@@ -4478,6 +4657,11 @@ for test in test_release_auth_cancellation_never_falls_back_or_publishes \
     test_release_upgrade_receipt_interrupted test_release_upgrade_receipt_large \
     test_release_upgrade_receipt_draft test_release_upgrade_receipt_upload_failure \
     test_release_upgrade_receipt_dry_run test_release_upgrade_receipt_human test_release_upgrade_receipt_invalid \
+    test_release_upgrade_hosts_passed test_release_upgrade_hosts_all test_release_upgrade_hosts_platform \
+    test_release_upgrade_hosts_frozen test_release_upgrade_hosts_wrong_version test_release_upgrade_hosts_unavailable \
+    test_release_upgrade_hosts_interrupted test_release_upgrade_hosts_transport_interrupted \
+    test_release_upgrade_hosts_large test_release_upgrade_hosts_human test_release_upgrade_hosts_draft \
+    test_release_upgrade_hosts_dry_run test_release_upgrade_hosts_upload_failure test_release_upgrade_hosts_invalid_selection \
     test_draft_resume_does_not_dispatch_or_verify_upgrade test_named_upload_emits_one_json_envelope \
     test_prerelease_request_refuses_existing_stable_release \
     test_prerelease_resume_preserves_matching_public_mode test_prerelease_new_release_preserves_mode_through_promotion \

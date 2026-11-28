@@ -140,6 +140,7 @@ jq -n --arg platform "$PLATFORM" --arg wrong "$WRONG_PLATFORM" '{hosts:{
     windows_local:{platform:"windows/amd64",connection:"local"},
     disabled:{platform:$platform,connection:"ssh",ssh_host:"fixture-disabled",enabled:false}
 }}' > "$DSR_HOSTS_FILE" || exit 1
+cp "$DSR_HOSTS_FILE" "$WORK/original-hosts.json" || exit 1
 jq -n --arg source "$WORK/local-source" --arg remote "$WORK/remote-source" --arg literal "$LITERAL" \
     '{repo:"example/upgrade-demo",tool_name:"upgrade-demo",binary_name:"upgrade-demo",language:"go",
       local_path:$source,source_subdir:"module",source_entry:"cmd/upgrader",
@@ -213,6 +214,14 @@ run_cli() {
     "$deadline" -k 2 35 bash "$ROOT/dsr" --json --non-interactive verify upgrade "$@" \
         > "$CASE/stdout" 2> "$CASE/stderr" || STATUS=$?
 }
+run_prepared_plan() {
+    STATUS=0
+    "$deadline" -k 2 35 bash -c '
+        source "$1/src/upgrade_verify_remote.sh" || exit 3
+        plan=$(cat "$2") || exit 4
+        upgrade_verify_hosts_plan "$plan" --json
+    ' _ "$ROOT" "$1" > "$CASE/stdout" 2> "$CASE/stderr" || STATUS=$?
+}
 
 new_case installed-local
 run_module upgrade-demo --host local --version v1.2.3
@@ -256,6 +265,44 @@ check 'preview describes two planned checks without claiming observations' repor
 check 'preview launches neither transport nor updater' no_execution
 check 'preview never creates release/build persistent state' bash -c '[[ ! -e "$1" && ! -e "$2" ]]' _ "$DSR_STATE_DIR" "$DSR_CACHE_DIR"
 check 'preview preserves configured recipe bytes' cmp -s "$WORK/original-recipe.json" "$ACT_REPOS_DIR/upgrade-demo.yaml"
+
+new_case prepare-plan
+run_module upgrade-demo --host remote,local --version 1.2.3 --prepare-plan
+check 'preparation admits a complete immutable execution matrix' test "$STATUS" -eq 0
+check 'prepared matrix pins destinations, requests and deadlines' report_is \
+    '.schema_version == 1 and .timeout == 30 and (.checks | length) == 2 and
+     .checks[0].host == "remote" and .checks[0].host_config.ssh_host == "fixture-good" and
+     .checks[0].request.version == "1.2.3" and .checks[0].request.config.binary_name == "upgrade-demo" and
+     .checks[1].host == "local" and .checks[1].host_config.connection == "local"'
+check 'preparation launches no worker or transport' no_execution
+cp "$CASE/stdout" "$WORK/prepared-plan.json" || exit 1
+
+new_case execute-frozen-plan
+printf '{"hosts":{}}\n' > "$DSR_HOSTS_FILE"
+printf 'binary_name: changed-after-plan\nupgrade_check_args: invalid\n' > "$ACT_REPOS_DIR/upgrade-demo.yaml"
+run_prepared_plan "$WORK/prepared-plan.json"
+check 'retained plan remains executable after host and recipe configuration changes' test "$STATUS" -eq 0
+check 'retained plan executes its original two exact requests' report_is \
+    '.summary.passed == 2 and [.checks[].host] == ["remote","local"] and
+     all(.checks[]; .binary == "upgrade-demo" and .expected_version == "1.2.3")'
+check 'retained plan runs each selected updater once' updater_count 2
+check 'retained plan preserves the admitted SSH destination' bash -c '[[ $(cat "$1") == fixture-good ]]' _ "$CASE/ssh.log"
+cp "$WORK/original-hosts.json" "$DSR_HOSTS_FILE" || exit 1
+cp "$WORK/original-recipe.json" "$ACT_REPOS_DIR/upgrade-demo.yaml" || exit 1
+
+for plan_fault in late-argv duplicate-host wrong-platform; do
+    new_case "invalid-plan-$plan_fault"
+    case "$plan_fault" in
+        late-argv) jq '.checks[1].request.config.upgrade_check_args="not-an-array"' "$WORK/prepared-plan.json" > "$CASE/plan.json" ;;
+        duplicate-host) jq '.checks += [.checks[0]]' "$WORK/prepared-plan.json" > "$CASE/plan.json" ;;
+        wrong-platform) jq '.checks[1].request.expected_platform="windows/amd64"' "$WORK/prepared-plan.json" > "$CASE/plan.json" ;;
+    esac
+    run_prepared_plan "$CASE/plan.json"
+    check "$plan_fault refuses the complete plan before execution" test "$STATUS" -eq 4
+    check "$plan_fault never reaches the first valid host" no_execution
+    check "$plan_fault returns one explicit admission error" report_is \
+        '.phase == "admission" and .verification_exit_code == 4 and .checks == []'
+done
 
 new_case windows-installed-plan
 run_module upgrade-demo --host windows --version 1.2.3 --dry-run

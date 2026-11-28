@@ -356,11 +356,11 @@ _upgrade_host_execute() (
 # hosts and platforms, platforms constrain those hosts rather than broadening
 # the requested scope. Admission completes before the first transport starts.
 upgrade_verify_hosts() (
-    local tool="${1:-}" all_tools=false all_hosts=false structured=false dry_run=false build=false
+    local tool="${1:-}" all_tools=false all_hosts=false structured=false dry_run=false build=false prepare_plan=false
     local version='' explicit_hosts='' platforms='' value item host configured selected='' names
-    local config status=0 failed=0 attempted=0 result request recipe explicit_args timeout reported=false
+    local config status=0 request recipe explicit_args timeout reported=false plan
     local build_timeout="${DSR_BUILD_TIMEOUT:-3600}" check_timeout="${UPGRADE_VERIFY_TIMEOUT:-30}"
-    local -a tools=() hosts=() requested_platforms=() checks=() requests=() host_configs=()
+    local -a tools=() hosts=() requested_platforms=() entries=() host_configs=()
     # Emit a complete machine-readable admission failure even if no host ran.
     for item in "$@"; do [[ "$item" != --json ]] || structured=true; done
     _upgrade_hosts_admission_report() {
@@ -388,6 +388,7 @@ upgrade_verify_hosts() (
             --build-from-source) build=true; shift ;;
             --dry-run) dry_run=true; shift ;;
             --json) structured=true; shift ;;
+            --prepare-plan) prepare_plan=true; shift ;;
             *) log_error "Unknown host verification option: $1"; return 4 ;;
         esac
     done
@@ -452,7 +453,7 @@ upgrade_verify_hosts() (
 
     # Freeze every host-specific recipe before executing any of the matrix.
     # Selection mistakes must not leave a partly executed remote matrix.
-    local host_index request_index=0
+    local host_index
     for host_index in "${!admitted_hosts[@]}"; do
         host=${admitted_hosts[$host_index]}
         configured=$(jq -r .platform <<< "${host_configs[$host_index]}") || return 4
@@ -465,15 +466,94 @@ upgrade_verify_hosts() (
                 --argjson explicit "$explicit_args" --argjson build_timeout "$build_timeout" --argjson check_timeout "$check_timeout" '
                 {tool:$tool,config:$config,version:$version,expected_platform:$platform,build_from_source:$build,
                  discover:$discover,explicit_check_args:$explicit,build_timeout:$build_timeout,check_timeout:$check_timeout}') || return 4
-            requests+=("$request")
+            entries+=("$(jq -nc --arg host "$host" --argjson config "${host_configs[$host_index]}" \
+                --argjson request "$request" '{host:$host,host_config:$config,request:$request}')") || return 4
         done
     done
+    plan=$(printf '%s\n' "${entries[@]}" | jq -sc --argjson timeout "$timeout" \
+        '{schema_version:1,timeout:$timeout,checks:.}') || return 4
+    if $prepare_plan; then
+        printf '%s\n' "$plan" || return 1
+        reported=true
+        return 0
+    fi
+    local -a execution_args=()
+    $structured && execution_args+=(--json)
+    $dry_run && execution_args+=(--dry-run)
+    upgrade_verify_hosts_plan "$plan" ${execution_args[@]+"${execution_args[@]}"} || status=$?
+    reported=true
+    return "$status"
+)
+
+# Execute the exact host/recipe selection admitted by --prepare-plan. Release
+# and fallback keep this object in caller memory before publication, so later
+# configuration edits cannot reroute a post-release check or change its argv.
+# This helper never consults hosts.yaml or repos.d again. Planning and execution
+# share the same complete matrix; --dry-run has no transport or worker effects.
+upgrade_verify_hosts_plan() (
+    local plan="${1:-}" structured=false dry_run=false status=0 failed=0 attempted=0
+    local entry host config request tool result timeout item
+    local -a entries=() checks=()
+    shift 1 2>/dev/null || return 4
+    for item in "$@"; do
+        case "$item" in --json) structured=true ;; --dry-run) dry_run=true ;; *) return 4 ;; esac
+    done
+    command -v jq >/dev/null || return 3
+    # Admit every retained entry before starting any worker, including entries
+    # after the first. Invalid or incomplete plans cannot partially execute.
+    if ! plan=$(jq -cse --arg pattern "$(dsr_platform_pattern)" '
+        def text: type == "string" and (test("[[:cntrl:]]") | not);
+        def duration: type == "number" and . == floor and . > 0 and . <= 99999;
+        select(length == 1) | .[0] |
+        select(type == "object" and .schema_version == 1 and
+            (.timeout | type == "number" and . == floor and . > 0 and . <= 999999) and
+            (.checks | type == "array" and length > 0 and
+                (map([.host,.request.tool]) | length == (unique | length)))) |
+        select(all(.checks[];
+            type == "object" and
+            (.host | text and test("^[A-Za-z][A-Za-z0-9_-]*$")) and
+            (.host_config | type == "object" and
+                (.platform | text and test($pattern)) and
+                (.connection | IN("local","ssh")) and
+                (.ssh_host | text and length > 0 and length <= 4096 and
+                    test("^[^[:space:][:cntrl:]-][^[:space:][:cntrl:]]*$"))) and
+            (.request.expected_platform == .host_config.platform) and
+            (.request | type == "object" and
+                (.tool | text and test("^[A-Za-z0-9][A-Za-z0-9_.+-]*$")) and
+                (.version | text and length <= 256 and (startswith("-") | not)) and
+                ([.build_from_source,.discover,.explicit_check_args] | all(.[]; type == "boolean")) and
+                (.build_timeout | duration) and (.check_timeout | duration) and
+                (.config | . as $config | type == "object" and (tojson | utf8bytelength <= 32768) and
+                    (.binary_name | text and test("^[A-Za-z0-9][A-Za-z0-9_.+-]*$")) and
+                    (.local_path | text) and
+                    (.upgrade_check_args | type == "array" and length > 0 and length <= 64 and
+                        all(.[]; text and length > 0 and length <= 4096)) and
+                    ((has("language") | not) or (.language | IN("go","rust","bun","typescript"))) and
+                    all(["source_subdir","source_entry","source_package"][];
+                        . as $field | $config | (has($field) | not) or (.[$field] | text)) and
+                    ((has("source_features") | not) or
+                        (.source_features | type == "array" and length <= 64 and
+                         length == (unique | length) and all(.[]; text and length > 0 and length <= 128 and
+                            test("^[A-Za-z0-9_][A-Za-z0-9_.+-]*(/[A-Za-z0-9_][A-Za-z0-9_.+-]*)?$")))) and
+                    ((has("source_no_default_features") | not) or
+                        (.source_no_default_features | type == "boolean"))))))
+    ' <<< "$plan" 2>/dev/null); then
+        log_error 'Invalid retained upgrade verification plan'
+        if $structured; then
+            jq -nc --argjson dry "$dry_run" '
+                {mode:"hosts",dry_run:$dry,checks:[],summary:{passed:0,planned:0,failed:0,skipped:0,interrupted:0},
+                 phase:"admission",verification_exit_code:4,error:"Invalid retained upgrade verification plan"}'
+        fi
+        return 4
+    fi
+    timeout=$(jq -r .timeout <<< "$plan") || return 4
+    mapfile -t entries < <(jq -c '.checks[]' <<< "$plan")
     local interrupted=false
-    for host_index in "${!admitted_hosts[@]}"; do
-        host=${admitted_hosts[$host_index]}
-        config=${host_configs[$host_index]}
-        for tool in "${tools[@]}"; do
-            request=${requests[$request_index]}; ((request_index+=1))
+    for entry in "${entries[@]}"; do
+            host=$(jq -r .host <<< "$entry") || return 4
+            config=$(jq -c .host_config <<< "$entry") || return 4
+            request=$(jq -c .request <<< "$entry") || return 4
+            tool=$(jq -r .tool <<< "$request") || return 4
             status=0
             if $dry_run; then
                 result=$(jq -nc --argjson request "$request" '
@@ -494,10 +574,9 @@ upgrade_verify_hosts() (
             result=$(jq -c --arg host "$host" --argjson config "$config" \
                 '.host=$host | .connection=$config.connection | .expected_platform=$config.platform' <<< "$result") || return 1
             checks+=("$result")
-            if [[ "$status" == 5 ]]; then interrupted=true; break 2; fi
+            if [[ "$status" == 5 ]]; then interrupted=true; break; fi
             if ((status != 0)); then ((failed+=1))
             elif ! jq -e '.status == "skipped"' <<< "$result" >/dev/null; then ((attempted+=1)); fi
-        done
     done
     status=0
     if $interrupted; then status=5
@@ -512,9 +591,62 @@ upgrade_verify_hosts() (
                 skipped:map(select(.status=="skipped"))|length,
                 interrupted:map(select(.status=="interrupted"))|length}}' || return 1
     fi
-    reported=true
     return "$status"
 )
 
-export -f upgrade_verify_hosts
+# Post-release verification is advisory about an already published release.
+# Preserve the worker result independently of publication and bind every
+# receipt to the frozen plan. A cancelled matrix may contain only its completed
+# prefix; ordinary failures must still account for every selected host.
+upgrade_verify_release_report() {
+    local tool="$1" version="$2" plan="$3" report checked status=0
+    report=$(upgrade_verify_hosts_plan "$plan" --json) || status=$?
+    if ! checked=$(jq -cse --arg tool "$tool" --arg version "${version#v}" \
+            --argjson code "$status" --slurpfile plan /dev/fd/3 '
+        select(($plan | length) == 1 and length == 1) | .[0] |
+        select(type == "object" and .mode == "hosts" and .dry_run == false and
+            (.checks | type == "array" and length > 0)) |
+        .checks as $checks | $plan[0].checks as $expected |
+        select(($checks | length) <= ($expected | length)) |
+        select(all(range(0; $checks | length); . as $i |
+            $checks[$i] as $check | $expected[$i] as $entry |
+            $entry.request.tool == $tool and $entry.request.discover == false and
+            ($entry.request.version | ltrimstr("v")) == $version and
+            $check.host == $entry.host and $check.connection == $entry.host_config.connection and
+            $check.expected_platform == $entry.host_config.platform and
+            $check.tool == $tool and $check.binary == $entry.request.config.binary_name and
+            $check.expected_version == $version and $check.dry_run == false and
+            ($check.output | type == "string") and
+            ($check.verification_exit_code | type == "number" and . == floor and . >= 0 and . <= 255) and
+            (if $check.status == "passed" then
+                $check.verification_exit_code == 0 and $check.exit_code == 0 and
+                $check.found_asset == true and $check.latest_version == $version and
+                $check.platform == $entry.host_config.platform and
+                ($check.observed_hostname | type == "string" and length > 0)
+             elif $check.status == "interrupted" then $check.verification_exit_code == 5
+             else ($check.status == "failed" or $check.status == "error") and
+                $check.verification_exit_code != 0 and $check.verification_exit_code != 5 end))) |
+        select(.summary == {
+            passed:([$checks[] | select(.status == "passed")] | length),planned:0,
+            failed:([$checks[] | select(.status == "failed" or .status == "error")] | length),skipped:0,
+            interrupted:([$checks[] | select(.status == "interrupted")] | length)}) |
+        select(if $code == 0 then
+            ($checks | length) == ($expected | length) and .summary.passed == ($checks | length)
+          elif $code == 5 then
+            .summary.interrupted == 1 and $checks[-1].status == "interrupted"
+          else $code == 1 and ($checks | length) == ($expected | length) and
+            .summary.failed > 0 and .summary.interrupted == 0 end) |
+        . + {status:(if $code == 0 then "passed" elif $code == 5 then "interrupted" else "failed" end),
+             verification_exit_code:$code}
+    ' 3<<< "$plan" <<< "$report" 2>/dev/null); then
+        jq -nc --argjson code "$status" \
+            '{mode:"hosts",status:"error",verification_exit_code:$code,error:"Invalid host upgrade verification report"}' || return 4
+        ((status != 0)) || status=1
+        return "$status"
+    fi
+    printf '%s\n' "$checked" || return 1
+    return "$status"
+}
+
+export -f upgrade_verify_hosts upgrade_verify_hosts_plan upgrade_verify_release_report
 

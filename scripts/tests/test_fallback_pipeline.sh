@@ -27,6 +27,10 @@ source "$ROOT/src/sbom.sh"
 # are controlled in the focused watcher-origin fixtures below.
 # shellcheck source=src/github.sh
 source "$ROOT/src/github.sh"
+# Keep host planning, worker transport, updater execution and report admission
+# real for the post-publication verification scenarios below.
+# shellcheck source=src/upgrade_verify_remote.sh
+source "$ROOT/src/upgrade_verify_remote.sh"
 COMMAND_FILE="${DSR_TEST_COMMAND_FILE:-$ROOT/dsr}"
 HELPERS_FILE="${DSR_TEST_HELPERS_FILE:-$COMMAND_FILE}"
 # shellcheck source=/dev/null
@@ -189,6 +193,10 @@ signing_verify() {
 signing_sign_files() { signing_sign_batch "$@"; }
 cmd_release() {
     printf 'RELEASE %s\n' "$*" >> "$CALLS"
+    if [[ "${UPGRADE_MUTATE_HOSTS:-false}" == true ]]; then
+        printf '%s\n' '{"hosts":{"replacement":{"platform":"windows/arm64","connection":"ssh","ssh_host":"unselected-host"}}}' \
+            > "$DSR_HOSTS_FILE"
+    fi
     local selected_prerelease=false selected_draft=false argument
     for argument in "$@"; do
         [[ "$argument" != --prerelease ]] || selected_prerelease=true
@@ -370,6 +378,7 @@ setup() {
     BUILD_FROM_PINNED_CHILD=''
     OTHER_SHA="" REMOTE_TAG_MODE=valid RELEASE_RESULT_MODE=requested
     WATCH_ADMISSION_TRANSITION="" WATCH_HTTP_DRIFT="" WATCH_HTTP_RC=0
+    UPGRADE_MUTATE_HOSTS=false
     RUN=11111111-1111-4111-8111-111111111111 SOURCE_SHA=0000000000000000000000000000000000000000
     TARGETS='linux/amd64 darwin/arm64'
     OUT="$CASE/artifacts"
@@ -433,6 +442,126 @@ run_test() {
     [[ -z "${DSR_TEST_FILTER:-}" || "$*" == *"$DSR_TEST_FILTER"* ]] || return 0
     if ( "$@" ); then PASS=$((PASS+1)); printf 'PASS: %s\n' "$*"
     else FAIL=$((FAIL+1)); printf 'FAIL: %s\n' "$*"; fi
+}
+
+upgrade_verification_fixture() {
+    # Captured updater output can exceed the kernel's per-argument limit. Use
+    # the real streaming CLI envelope rather than this file's small fixture.
+    # shellcheck source=/dev/null
+    source <(awk '/^json_envelope\(\) \{/{copy=1} copy{print} copy && /^# ====/{exit}' "$COMMAND_FILE")
+    export DSR_VERSION=fixture
+    mkdir -p "$CASE/bin" || return 1
+    export DSR_CONFIG_DIR="$CASE/config" DSR_HOSTS_FILE="$CASE/hosts.yaml"
+    export DSR_FALLBACK_UPGRADE_CALLS="$CALLS" DSR_FALLBACK_UPGRADE_CASE="$CASE"
+    export DSR_FALLBACK_UPGRADE_MODE="${1:-passed}"
+    export PATH="$CASE/bin:$PATH" UPGRADE_VERIFY_TIMEOUT=5 DSR_UPGRADE_HOST_TIMEOUT=15
+    local platform
+    platform=$(_upgrade_host_platform) || return 1
+    jq -n --arg platform "$platform" '{hosts:{
+        first:{platform:$platform,connection:"local"},
+        second:{platform:$platform,connection:"ssh",ssh_host:"fixture-second"},
+        disabled:{platform:$platform,connection:"ssh",ssh_host:"fixture-disabled",enabled:false}}}' \
+        > "$DSR_HOSTS_FILE" || return 1
+    printf 'upgrade_check_args: ["probe", "--latest"]\n' >> "$ACT_REPOS_DIR/tool.yaml"
+    cat > "$CASE/bin/tool" <<'UPDATER'
+#!/usr/bin/env bash
+[[ ! -d "$DSR_FALLBACK_UPGRADE_CASE/lock" ]] || exit 65
+printf 'UPGRADE %s\n' "$*" >> "$DSR_FALLBACK_UPGRADE_CALLS"
+[[ $# == 2 && "$1" == probe && "$2" == --latest ]] || exit 64
+case "$DSR_FALLBACK_UPGRADE_MODE" in
+    failed) printf 'Updater refused\n'; exit 17 ;;
+    interrupted) kill -TERM "$$" ;;
+    wrong-version) printf 'Latest version: 9.9.9\n' ;;
+    large) awk 'BEGIN {for (i=0; i<10000; ++i) printf "0123456789abcdef"; print ""}'
+           printf 'Latest version: 1.2.3\n' ;;
+    *) printf 'Latest version: 1.2.3\n' ;;
+esac
+UPDATER
+    cat > "$CASE/bin/ssh" <<'TRANSPORT'
+#!/usr/bin/env bash
+set -uo pipefail
+while (($#)); do
+    case "$1" in -o) shift 2 ;; -T|-n) shift ;; *) break ;; esac
+done
+[[ $# == 2 && "$1" == fixture-second ]] || exit 64
+printf 'UPGRADE_SSH %s\n' "$1" >> "$DSR_FALLBACK_UPGRADE_CALLS"
+exec bash --noprofile --norc -c "$2"
+TRANSPORT
+    chmod 700 "$CASE/bin/tool" "$CASE/bin/ssh"
+}
+
+test_upgrade_verification_local() {
+    local mode="$1"
+    setup "upgrade-local-$mode"
+    upgrade_verification_fixture "$mode" || return 1
+    run_fallback --verify-upgrade
+    [[ "$RC" == 0 && ! -e "$CASE/lock" ]] && one_result &&
+        [[ $(grep -c '^UPGRADE ' "$CALLS") == 1 ]] &&
+        ! grep '^RELEASE ' "$CALLS" | grep -q -- --verify-upgrade || return 1
+    case "$mode" in
+        passed|large) jq -e '.details.upgrade_verification | .status == "passed" and .verification_exit_code == 0 and .expected_version == "1.2.3"' "$CASE/stdout" >/dev/null ;;
+        interrupted) jq -e '.details.upgrade_verification | .status == "interrupted" and .verification_exit_code == 5' "$CASE/stdout" >/dev/null ;;
+        *) jq -e '.details.upgrade_verification | .status == "failed" and .verification_exit_code == 1' "$CASE/stdout" >/dev/null ;;
+    esac
+}
+
+test_upgrade_verification_hosts() {
+    local mode="$1" expected=2
+    setup "upgrade-hosts-$mode"
+    upgrade_verification_fixture "$mode" || return 1
+    local -a options=(--verify-upgrade-host "first,second")
+    case "$mode" in
+        platform) options=(--verify-upgrade-platform="$(_upgrade_host_platform)") ;;
+        all) options=(--verify-upgrade-all-hosts) ;;
+        frozen) UPGRADE_MUTATE_HOSTS=true ;;
+        resume) completed_fixture || return 1; options+=(--resume) ;;
+        interrupted) expected=1 ;;
+    esac
+    run_fallback "${options[@]}"
+    [[ "$RC" == 0 && ! -e "$CASE/lock" ]] && one_result &&
+        [[ $(grep -c '^UPGRADE ' "$CALLS") == "$expected" ]] &&
+        [[ $(grep -c '^RELEASE ' "$CALLS") == 1 ]] &&
+        ! grep '^RELEASE ' "$CALLS" | grep -q -- --verify-upgrade || return 1
+    jq -e --argjson count "$expected" '.details.upgrade_verification |
+        .mode == "hosts" and (.checks | length) == $count and
+        all(.checks[]; .tool == "tool" and .expected_version == "1.2.3")' "$CASE/stdout" >/dev/null || return 1
+    if [[ "$mode" == interrupted ]]; then
+        ! grep -q '^UPGRADE_SSH ' "$CALLS" &&
+            jq -e '.details.upgrade_verification | .status == "interrupted" and .verification_exit_code == 5' "$CASE/stdout" >/dev/null
+    else
+        grep -q '^UPGRADE_SSH fixture-second$' "$CALLS" &&
+            jq -e '.details.upgrade_verification | .status == "passed" and .verification_exit_code == 0 and .summary.passed == 2' "$CASE/stdout" >/dev/null
+    fi
+}
+
+test_upgrade_verification_skipped() {
+    local mode="$1" expected_rc=0 reason=pipeline_incomplete
+    setup "upgrade-skipped-$mode"
+    upgrade_verification_fixture || return 1
+    local -a options=(--verify-upgrade-host "first,second")
+    case "$mode" in
+        draft) options+=(--draft); reason=draft ;;
+        plan) options+=(--dry-run) ;;
+        build-failed) BUILD_RC=1; expected_rc=1 ;;
+        release-failed) RELEASE_RC=7; expected_rc=7 ;;
+    esac
+    run_fallback "${options[@]}"
+    [[ "$RC" == "$expected_rc" && ! -e "$CASE/lock" ]] && one_result &&
+        ! grep -q '^UPGRADE' "$CALLS" || return 1
+    if [[ "$mode" == plan ]]; then
+        [[ ! -s "$CALLS" && ! -e "$DSR_STATE_DIR" ]] &&
+            jq -e '.details.upgrade_verification | .dry_run and .summary.planned == 2' "$CASE/stdout" >/dev/null
+    else
+        jq -e --arg reason "$reason" '.details.upgrade_verification == {status:"skipped",reason:$reason}' "$CASE/stdout" >/dev/null
+    fi
+}
+
+test_upgrade_verification_invalid() {
+    setup "upgrade-invalid-$1"
+    upgrade_verification_fixture || return 1
+    run_fallback "$@"
+    [[ "$RC" == 4 && ! -e "$DSR_STATE_DIR" && ! -e "$OUT" ]] &&
+        ! grep -q '^INIT\|^CHECK\|^BUILD\|^RELEASE\|^UPGRADE' "$CALLS"
 }
 
 test_success() {
@@ -543,6 +672,7 @@ test_parallel_default_bound() {
 }
 test_parallel_invalid() {
     setup parallel-invalid
+    # shellcheck disable=SC2034 # Consumed by the extracted production fallback.
     local value="$1" option="$2" DSR_BUILD_PARALLELISM="$1"
     case "$option" in
         env) run_fallback --parallel ;;
@@ -2478,6 +2608,16 @@ test_isolated_source_plan_and_arguments() {
     fi
 }
 
+for mode in passed failed interrupted wrong-version large; do run_test test_upgrade_verification_local "$mode"; done
+for mode in passed platform all frozen resume interrupted; do run_test test_upgrade_verification_hosts "$mode"; done
+for mode in draft plan build-failed release-failed; do run_test test_upgrade_verification_skipped "$mode"; done
+run_test test_upgrade_verification_invalid --verify-upgrade-host absent
+run_test test_upgrade_verification_invalid --verify-upgrade-host disabled
+run_test test_upgrade_verification_invalid --verify-upgrade-host first --verify-upgrade-all-hosts
+run_test test_upgrade_verification_invalid --verify-upgrade-platform unsupported/arch
+run_test test_upgrade_verification_invalid --verify-upgrade-host
+run_test test_upgrade_verification_invalid --verify-upgrade-host=
+run_test test_upgrade_verification_invalid --verify-upgrade --build-only
 run_test test_success
 for mode in fresh resume plan public conflict watch; do run_test test_draft_visibility "$mode"; done
 for mode in fresh plan resume completed; do run_test test_prerelease_forwarding "$mode"; done

@@ -310,6 +310,7 @@ source "$ROOT/src/act_runner.sh"
 source "${DSR_TEST_SIGNING_MODULE:-$ROOT/src/signing.sh}"
 source "$ROOT/src/artifact_naming.sh"
 source "$ROOT/src/sbom.sh"
+source "$ROOT/src/upgrade_verify.sh"
 source "$FUNCTIONS"
 export DSR_CHECKER_SECRET_PROBE='must not reach the downstream process'
 dsr_checker_injected_function() { return 42; }
@@ -1091,7 +1092,7 @@ def test_strict_publication_interruptions():
 
 
 def test_fallback_recovery(pagination_only=False, prerelease_only=False, interruption_only=False,
-                           caller_interruption_only=False, draft_only=False):
+                           caller_interruption_only=False, draft_only=False, upgrade_only=False):
     run_id='11111111-1111-4111-8111-111111111111'
     missing='payload.tar.gz.sha256'
 
@@ -1151,6 +1152,51 @@ def test_fallback_recovery(pagination_only=False, prerelease_only=False, interru
               len([row for row in rows if '--post' in row])==1 and
               json.loads((c/'remote.json').read_text())['draft'] is True)
         return c,env,output,details['publication_recovery']
+
+    if upgrade_only:
+        c,env,output=prepare('upgrade-recovery',{'fail_upload_name':missing})
+        binary_dir=c/'updater-bin'
+        binary_dir.mkdir()
+        updater=binary_dir/'app'
+        updater.write_text('''#!/usr/bin/env bash
+[[ $# == 2 && "$1" == upgrade && "$2" == --check ]] || exit 64
+python3 - "$CASE/remote.json" <<'CHECK'
+import json,sys
+assert json.load(open(sys.argv[1]))['draft'] is False
+CHECK
+[[ $? == 0 ]] || exit 65
+printf 'updater\\n' >> "$CASE/updater-calls"
+printf 'Latest version: 1.2.3\\n'
+''')
+        updater.chmod(0o700)
+        env['PATH']=str(binary_dir)+os.pathsep+env['PATH']
+        initial,rows=invoke_fallback(c,env,output,extra=['--verify-upgrade'])
+        details=json.loads(initial.stdout)['details']
+        check('failed strict publication does not execute the optional updater',
+              initial.returncode!=0 and not (c/'updater-calls').exists() and
+              details['upgrade_verification']=={'status':'skipped','reason':'pipeline_incomplete'})
+        response=Path(details['publication_recovery']['create_response'])
+        original=response.read_bytes()
+        (c/'control.json').write_text('{}')
+        resumed,rows=invoke_fallback(c,env,output,True,['--verify-upgrade'],label='verified-resume')
+        if resumed.returncode:
+            print(resumed.stderr[-6000:],file=sys.stderr,flush=True)
+        details=json.loads(resumed.stdout)['details']
+        check('strict publication recovery executes one updater after confirmed promotion',
+              resumed.returncode==0 and (c/'updater-calls').exists() and
+              (c/'updater-calls').read_text().splitlines()==['updater'] and
+              details['publication_recovery']['status']=='finalized' and
+              details['release']['draft'] is False and
+              details['upgrade_verification']['status']=='passed' and
+              details['upgrade_verification']['verification_exit_code']==0 and
+              details['upgrade_verification']['expected_version']=='1.2.3')
+        check('optional verification preserves strict source and creation custody',
+              response.read_bytes()==original and not any('--post' in row for row in rows) and
+              (c/'build-calls').read_text().splitlines().count('build')==1)
+        validator=Draft202012Validator(json.loads((root/'schemas/fallback-details.json').read_text()))
+        check('strict recovery with updater evidence satisfies fallback schema',
+              not list(validator.iter_errors(details)))
+        return
 
     if draft_only:
         options=['--draft','--prerelease']
@@ -2290,6 +2336,11 @@ if os.environ.get('DSR_TEST_RELEASE_VERIFY_INTERRUPTION_ONLY')=='1':
     print(json.dumps({'checks':checks,'passed':True,'fixtures':str(work)}),flush=True)
     raise SystemExit(0)
 
+if os.environ.get('DSR_TEST_STRICT_FALLBACK_UPGRADE_ONLY')=='1':
+    test_fallback_recovery(upgrade_only=True)
+    print(json.dumps({'checks':checks,'passed':True,'fixtures':str(work)}),flush=True)
+    raise SystemExit(0)
+
 if os.environ.get('DSR_TEST_FALLBACK_CALLER_INTERRUPTION_ONLY')=='1':
     test_fallback_recovery(caller_interruption_only=True)
     print(json.dumps({'checks':checks,'passed':True,'fixtures':str(work)}),flush=True)
@@ -2595,6 +2646,7 @@ test_fallback_recovery()
 test_fallback_recovery(pagination_only=True)
 test_fallback_recovery(prerelease_only=True)
 test_fallback_recovery(draft_only=True)
+test_fallback_recovery(upgrade_only=True)
 test_strict_upload_interruptions()
 test_strict_creation_interruptions()
 test_strict_publication_interruptions()
