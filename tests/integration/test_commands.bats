@@ -3679,6 +3679,40 @@ EOF
     [[ ! -e "$DSR_STATE_DIR/builds/ntm/v1.2.3" ]]
 }
 
+@test "watch admits a later release when another run has unclaimed artifacts" {
+    harness_create_config
+    _watch_configure_ntm
+    local observations blocked="$DSR_STATE_DIR/watch-artifacts/12345"
+    observations=$(_watch_multiple_runs_json | jq '.details.throttled |= .[:2]')
+    mkdir -p "$blocked"
+    printf 'original bytes\n' > "$blocked/retained.bin"
+    run --separate-stderr _routing_watch "$observations" --auto-fallback --max-concurrent 1
+    assert_equal 4 "$status"
+    jq -e '.details.triggered_state.attempts["12346"].attempt == 1' <<< "$output"
+    _watch_completed 12346
+    jq -e '.status == "error" and .details.output_conflicts == ["12345"] and
+        .details.triggered_state.attempts["12345"] == null and .details.triggered_state.pending == {}' <<< "$output"
+    assert_equal 1 "$(wc -l < "$TEST_TMPDIR/fallback.starts" | tr -d ' ')"
+    assert_equal 'original bytes' "$(cat "$blocked/retained.bin")"
+    [[ ! -e "$DSR_STATE_DIR/builds/ntm/v1.2.3" ]]
+}
+
+@test "watch preview reports unclaimed output and leaves the slot available" {
+    harness_create_config
+    _watch_configure_ntm
+    local observations blocked="$DSR_STATE_DIR/watch-artifacts/12345"
+    observations=$(_watch_multiple_runs_json | jq '.details.throttled |= .[:2]')
+    mkdir -p "$blocked"
+    printf 'original bytes\n' > "$blocked/retained.bin"
+    run --separate-stderr _routing_watch "$observations" --auto-fallback --max-concurrent 1 --dry-run
+    assert_equal 4 "$status"
+    jq -e '.details.output_conflicts == ["12345"] and .details.deferred_count == 0' <<< "$output"
+    [[ "$stderr" == *"Would trigger fallback for ntm --version v1.2.4 (run 12346)"* ]]
+    [[ "$stderr" != *"Would trigger fallback for ntm --version v1.2.3 (run 12345)"* ]]
+    assert_equal 'original bytes' "$(cat "$blocked/retained.bin")"
+    [[ ! -e "$TEST_TMPDIR/fallback.starts" && ! -e "$DSR_STATE_DIR/triggered.json" ]]
+}
+
 @test "watch admission confirmation counts distinct polls and preserves preview state" {
     harness_create_config
     _watch_configure_ntm

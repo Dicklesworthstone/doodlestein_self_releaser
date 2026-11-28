@@ -598,6 +598,12 @@ For newly started attempts, a successful release phase must report a positive
 release ID, the scheduled repository and tag, and the selected visibility.
 The reconciled attempt exposes this verified identity in its `release` object.
 
+When a never-started run's artifact path already exists, the watcher leaves
+that path untouched and can admit other runs in the same poll. A one-shot
+poll with this conflict exits 4 and reports the affected run IDs in
+`details.output_conflicts`. Dry runs report the same conflict and available
+capacity without starting a worker.
+
 Target scheduling is serial by default, including when `DSR_BUILD_PARALLELISM`
 is set. Only bare `--parallel` / `-p` selects that environment default; unset or
 empty defaults to 2. An explicit value must be a canonical integer from 1

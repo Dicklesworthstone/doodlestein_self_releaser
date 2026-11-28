@@ -2948,6 +2948,7 @@ _watch_iteration() {
     local triggered_count=0
     local state now active_count
     _WATCH_DEFERRED_COUNT=0
+    _WATCH_OUTPUT_CONFLICTS=""
     if ! $dry_run; then
         _watch_reconcile_attempts || return $?
     fi
@@ -3254,6 +3255,13 @@ _watch_iteration() {
             fi
             _WATCH_DEFERRED_COUNT=$((_WATCH_DEFERRED_COUNT + 1))
             log_info "Deferring fallback for $tool_name (run $run_id): $active_count/$_WATCH_MAX_CONCURRENT watch slots occupied"
+        elif ((attempt == 1)) && [[ -e "$_WATCH_STATE_DIR/watch-artifacts/$run_id" ||
+                                    -L "$_WATCH_STATE_DIR/watch-artifacts/$run_id" ]]; then
+            # This run has no authority over the existing output. Other runs
+            # have their own directories and may still use this free slot.
+            log_error "Unclaimed watcher artifact directory already exists: $_WATCH_STATE_DIR/watch-artifacts/$run_id"
+            _WATCH_OUTPUT_CONFLICTS+="$run_id"$'\n'
+            iteration_exit=4
         elif $dry_run; then
             log_info "[DRY RUN] Would trigger fallback for $tool_name${fallback_args[*]:+ ${fallback_args[*]}} (run $run_id); --jobs $_WATCH_PARALLEL_JOBS"
             triggered_count=$((triggered_count + 1))
@@ -3268,9 +3276,6 @@ _watch_iteration() {
                     log_error "Cannot safely resume fallback for run $run_id; automatic retry blocked"
                     continue
                 fi
-            elif [[ -e "$output" || -L "$output" ]]; then
-                log_error "Unclaimed watcher artifact directory already exists: $output"
-                return 4
             fi
             log_info "Starting fallback for $tool_name (run $run_id, attempt $attempt)..."
             _watch_launch_attempt "$run_id" "$tool_name" "$repo" "$ref" "$sha" "$attempt" "$resume" "$isolate_source" "$watch_admission" "$_WATCH_PARALLEL_JOBS" "$_WATCH_PRERELEASE" "$_WATCH_DRAFT" || return $?
@@ -3298,6 +3303,7 @@ cmd_watch() {
     local _WATCH_LOCK_FD="" _WATCH_RUNNING=false
     local _WATCH_MAX_ATTEMPTS=3 _WATCH_RETRY_DELAY=60
     local _WATCH_MAX_CONCURRENT=2 _WATCH_DEFERRED_COUNT=0
+    local _WATCH_OUTPUT_CONFLICTS=""
     local _WATCH_CONFIRM_POLLS=1 _WATCH_CONFIRMING_COUNT=0 _WATCH_PREVIEW_SAMPLES=""
     local _WATCH_PARALLEL_JOBS=1 _WATCH_PRERELEASE=false _WATCH_DRAFT=false
     local interval=$_WATCH_DEFAULT_INTERVAL
@@ -3570,7 +3576,7 @@ EOF
                 --argjson parallel_jobs "$_WATCH_PARALLEL_JOBS" \
                 --argjson prerelease "$_WATCH_PRERELEASE" \
                 --argjson draft "$_WATCH_DRAFT" \
-                --argjson deferred "$_WATCH_DEFERRED_COUNT" '
+                --argjson deferred "$_WATCH_DEFERRED_COUNT" --rawfile conflicts /dev/fd/3 '
                 (if length == 1 and (.[0] == null or (.[0] | type == "object"))
                  then .[0] else error("exactly one watcher state required") end) as $state |
                 (if $mode == "once" then
@@ -3580,8 +3586,9 @@ EOF
                         select(.status == "starting" or .status == "running")] | length)}
                  else {mode:$mode, iterations:$iterations, triggered_state:$state} end) +
                 {parallel_jobs:$parallel_jobs,prerelease_requested:$prerelease,draft_requested:$draft,
-                 confirm_polls:$confirm_polls,awaiting_confirmation:$confirming} |
-                if $error == "" then . else . + {error:$error} end' <<< "$state"); then
+                 confirm_polls:$confirm_polls,awaiting_confirmation:$confirming,
+                 output_conflicts:($conflicts | split("\n") | map(select(length > 0)))} |
+                if $error == "" then . else . + {error:$error} end' <<< "$state" 3<<< "$_WATCH_OUTPUT_CONFLICTS"); then
             result=4
             log_error "Cannot assemble watcher result"
             printf -v details '{"mode":"%s","error":"Cannot assemble watcher result"}' "$mode"
