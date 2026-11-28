@@ -95,11 +95,26 @@ _sel_limit_from_config() {
 # Usage: selector_init
 selector_init() {
     local state_dir="${DSR_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/dsr}"
+    local selector_dir="${DSR_SELECTOR_STATE_DIR:-$state_dir/selector}"
+    # Build-plan jobs retain private build state, but all jobs using one host
+    # must see the same capacity leases. The override selects only the lease
+    # namespace; it never redirects build manifests, logs, or outputs.
+    if [[ -n "${DSR_SELECTOR_STATE_DIR:-}" ]]; then
+        [[ "$selector_dir" == /* && "$selector_dir" != */ &&
+           "$selector_dir" != */. && "$selector_dir" != */.. &&
+           "$selector_dir" != *'//'* && "$selector_dir" != */./* &&
+           "$selector_dir" != */../* ]] || {
+            _sel_log_error "DSR_SELECTOR_STATE_DIR must be a canonical absolute directory"
+            return 4
+        }
+    fi
+    state_dir="${selector_dir%/*}"
+    [[ -n "$state_dir" ]] || state_dir=/
     # The operator may relocate state with a symlinked root (build_state
     # accepts one too); work in its physical path. Links below it stay refused.
     mkdir -p -- "$state_dir" || return 4
     state_dir=$(cd "$state_dir" && pwd -P) || return 4
-    _SELECTOR_STATE_DIR="$state_dir/selector"
+    _SELECTOR_STATE_DIR="${state_dir%/}/${selector_dir##*/}"
     _SELECTOR_LOCKS_DIR="$_SELECTOR_STATE_DIR/locks"
     local directory
     for directory in "$_SELECTOR_STATE_DIR" "$_SELECTOR_LOCKS_DIR" "$_SELECTOR_STATE_DIR/mutexes"; do

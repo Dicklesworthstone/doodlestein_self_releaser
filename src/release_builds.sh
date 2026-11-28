@@ -514,6 +514,18 @@ def native_command(job, session, resume_id=None):
         command.append("--resume=" + resume_id)
     return command
 
+def selector_directory():
+    # Capture the coordinator's scheduling namespace before a native driver
+    # receives its private DSR_STATE_DIR. Other plans and ordinary builds from
+    # this caller must observe the same host capacity. Resolve no filesystem
+    # links here: selector_init retains its existing state-root link policy.
+    selected = os.environ.get("DSR_SELECTOR_STATE_DIR")
+    if selected:
+        return str(path(selected))
+    state_dir = os.environ.get("DSR_STATE_DIR") or str(
+        Path(os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local/state")) / "dsr")
+    return str(path(os.path.abspath(state_dir)) / "selector")
+
 def xwin_command(job, attempt):
     command = ["bash", str(module.parent / "scripts/xwin-build.sh"), "--manifest", str(attempt / "toolchain.json"),
                "--project", job["project"], "--run-dir", str(attempt / "run"),
@@ -916,7 +928,8 @@ def start_job(job):
             cfg = str(session / "config")
             environment.update(DSR_CONFIG_DIR=cfg, DSR_CONFIG_FILE=cfg + "/config.yaml",
                                DSR_REPOS_FILE=cfg + "/repos.yaml", DSR_HOSTS_FILE=cfg + "/hosts.yaml",
-                               DSR_STATE_DIR=str(session / "state"), DSR_BUILD_PLAN_SOURCE_SHA=plan["source_sha"])
+                               DSR_STATE_DIR=str(session / "state"), DSR_BUILD_PLAN_SOURCE_SHA=plan["source_sha"],
+                               DSR_SELECTOR_STATE_DIR=selector_state_dir)
             command = native_command(job, session, resume_id)
             manifest = session / "output" / (plan["tool"] + "-" + plan["tag"] + "-manifest.json")
             artifacts = session / "output"
@@ -1199,6 +1212,7 @@ try:
     root = path(args.output_dir)
     plain(root)
     plan = validate(load(path(args.plan)))
+    selector_state_dir = selector_directory() if any(job["driver"] == "dsr" for job in plan["builds"]) else None
     plan_hash = hashlib.sha256(canonical(plan)).hexdigest()
     require(os.environ.get("DRY_RUN", "false") in ("true", "false"), "invalid DRY_RUN", 4)
     if args.dry_run or os.environ.get("DRY_RUN") == "true":

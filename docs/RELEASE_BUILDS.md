@@ -164,6 +164,22 @@ multiply; select them for the actual build-host capacity. A job failure does not
 cancel independent work. Every started command has a whole-job timeout (default
 3600 seconds, range 1..86400), including preparation and final verification.
 
+Native jobs share the caller's host-capacity reservations, even though their
+build state is private. A `hosts.yaml` concurrency limit therefore counts native
+workers from every job in the plan, other plans using the same state directory,
+and ordinary `dsr build` invocations. A full host queues additional workers while
+other hosts remain available. Waiting still consumes the job's timeout.
+
+Reservations normally live in `$DSR_STATE_DIR/selector`, or the standard XDG DSR
+state directory when `DSR_STATE_DIR` is unset. To coordinate callers that use
+different state directories, give all of them the same absolute
+`DSR_SELECTOR_STATE_DIR`, for example `/srv/dsr-host-pool`. This selects only the
+host-reservation directory; manifests, logs, outputs and resume checkpoints stay
+private to each build. Use consistent host aliases and concurrency limits across
+their configurations. Existing ownership checks and dead-worker recovery apply
+to the shared reservations. Imported artifacts do not occupy a build host, and
+the xwin driver's own scheduling behavior is unchanged.
+
 The native driver snapshots the explicitly named config files after checking
 their hashes, then freezes all DSR config-file selectors and uses a private
 `DSR_STATE_DIR`. `config.yaml`, `repos.yaml`, and `hosts.yaml` are required pins;

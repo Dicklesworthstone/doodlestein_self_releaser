@@ -46,11 +46,35 @@ try:
     repo = work / "repo"
     (repo / "src").mkdir(parents=True)
     (repo / "scripts").mkdir()
-    for file in ("release_builds.sh", "release_build_archive.sh", "packaging.sh", "release_bundle.sh", "slsa.sh", "platforms.sh", "guardrails.sh"):
+    for file in ("release_builds.sh", "release_build_archive.sh", "packaging.sh", "release_bundle.sh", "slsa.sh", "platforms.sh", "guardrails.sh", "host_selector.sh"):
         shutil.copyfile(root / "src" / file, repo / "src" / file)
     # The production dispatcher has no test hooks. Execute unmodified code in
     # a temporary installation with test doubles only at its driver paths.
-    (repo / "dsr").write_text('#!/usr/bin/env bash\nexec python3 "$(dirname "$0")/driver.py" dsr "$@"\n')
+    (repo / "dsr").write_text(r'''#!/usr/bin/env bash
+set -uo pipefail
+if [[ "${RELEASE_BUILDS_TEST_HOST_SCHEDULING:-}" == 1 ]]; then
+    source "$(dirname "$0")/src/host_selector.sh" || exit $?
+    host=$(jq -er .host "$DSR_CONFIG_FILE") || exit 4
+    gate=$(jq -er .gate "$DSR_CONFIG_FILE") || exit 4
+    identity=$(jq -er .id "$DSR_CONFIG_FILE") || exit 4
+    predecessor=$(jq -r '.predecessor // empty' "$DSR_CONFIG_FILE") || exit 4
+    deadline=$((SECONDS + 15))
+    while [[ -n "$predecessor" && ! -f "$gate/$predecessor.entered" ]]; do
+        ((SECONDS < deadline)) || exit 6
+        sleep .02 || exit 5
+    done
+    capacity=0
+    selector_has_capacity "$host" || capacity=$?
+    printf '%s\n' "$capacity" > "$gate/$identity.capacity"
+    slot="fixture-$identity-$BASHPID"
+    selector_acquire_slot "$host" "$slot" --wait || exit $?
+    trap 'selector_release_slot "$host" "$slot" >/dev/null 2>&1' EXIT
+    trap 'exit 5' HUP INT TERM
+else
+    exec python3 "$(dirname "$0")/driver.py" dsr "$@"
+fi
+python3 "$(dirname "$0")/driver.py" dsr "$@"
+''')
     (repo / "scripts/xwin-build.sh").write_text('#!/usr/bin/env bash\nexec python3 "$(dirname "$0")/../driver.py" xwin "$@"\n')
     (repo / "driver.py").write_text(r'''
 import fcntl, hashlib, json, os, signal, subprocess, sys, time
@@ -88,9 +112,18 @@ trace = Path(spec['trace'])
 def event(phase):
     with trace.open('a') as f:
         fcntl.flock(f, fcntl.LOCK_EX)
-        f.write(json.dumps({'job':spec['id'], 'phase':phase, 'at':time.monotonic(), 'pid':os.getpid()})+'\n')
+        f.write(json.dumps({'job':spec['id'], 'phase':phase, 'at':time.monotonic(), 'pid':os.getpid(),
+                            'state_dir':os.environ.get('DSR_STATE_DIR'),
+                            'selector_dir':os.environ.get('DSR_SELECTOR_STATE_DIR')})+'\n')
 mode = Path(spec['control']).read_text().strip()
 event('start')
+if os.environ.get('RELEASE_BUILDS_TEST_HOST_SCHEDULING') == '1':
+    gate = Path(spec['gate'])
+    (gate/(spec['id']+'.entered')).write_text('ready')
+    deadline = time.monotonic()+15
+    while not (gate/(spec['id']+'.release')).exists() and time.monotonic()<deadline:
+        time.sleep(.02)
+    assert (gate/(spec['id']+'.release')).exists(), 'capacity fixture release was not delivered'
 start_barrier = os.environ.get('RELEASE_BUILDS_TEST_START_BARRIER')
 if start_barrier and spec['id'] in ('linux', 'darwin'):
     # Prove actual concurrent driver execution without assuming either Python
@@ -218,7 +251,9 @@ print(json.dumps(response))
     # Only the copied compiler entry points above execute in this installation;
     # they are Python fixtures, not native or RCH builds. Keep that fixture policy
     # explicit; the real coordinator's required-remote refusal is tested below.
-    fixture_env = dict(os.environ, RCH_REQUIRE_REMOTE='0', DSR_BUILD_PLAN_SOURCE_SHA='ignored-caller-value')
+    fixture_env = dict(os.environ, RCH_REQUIRE_REMOTE='0', DSR_BUILD_PLAN_SOURCE_SHA='ignored-caller-value',
+                       DSR_STATE_DIR=str(work / 'caller-state'))
+    fixture_env.pop('DSR_SELECTOR_STATE_DIR', None)
     fixture_env.pop('RELEASE_BUILDS_TEST_START_BARRIER', None)
     def run(output, expected=0, selected=planfile, extra=(), env=None):
         proc = subprocess.run(['bash',str(script),'--plan',str(selected),'--output-dir',str(output)] + list(extra),
@@ -231,6 +266,132 @@ print(json.dumps(response))
         value = json.loads(proc.stdout)
         check('one JSON envelope agrees with process exit', value['exit_code']==expected)
         return value
+
+    def host_capacity_cases():
+        # Exercise the production dispatcher and selector together. Only the
+        # compiler driver is a fixture; slot files, process owners, host
+        # limits, contention, cancellation and bundle admission are real.
+        gate = work / 'capacity-gate'
+        gate.mkdir()
+        environment = dict(fixture_env, RELEASE_BUILDS_TEST_HOST_SCHEDULING='1')
+
+        def job(identity, target, host='shared', predecessor=None):
+            selected = native(identity, target)
+            cfg = Path(selected['config_dir'])
+            spec = read(cfg / 'config.yaml')
+            spec.update(host=host, gate=str(gate), delay=0)
+            if predecessor is not None:
+                spec['predecessor'] = predecessor
+            encode(cfg / 'config.yaml', spec)
+            encode(cfg / 'hosts.yaml', {'hosts': {
+                'shared': {'platform':'linux/amd64', 'connection':'local', 'concurrency':1},
+                'independent': {'platform':'linux/arm64', 'connection':'local', 'concurrency':1}}})
+            selected['config_files'] = {p.name:sha(p) for p in cfg.iterdir()}
+            return selected
+
+        def start(identity, jobs, env=environment):
+            selected = work / (identity + '.json')
+            encode(selected, dict(plan, builds=jobs, required_targets=[t for j in jobs for t in j['targets']]))
+            output = work / identity
+            process = subprocess.Popen(['bash', str(script), '--plan', str(selected), '--output-dir', str(output),
+                                        '--jobs', str(len(jobs))], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            return process, output
+
+        def wait_for(filename, processes):
+            selected = gate / filename
+            deadline = time.monotonic() + 15
+            while not selected.exists() and time.monotonic() < deadline:
+                if any(p.poll() is not None for p in processes):
+                    break
+                time.sleep(.02)
+            if not selected.exists():
+                raise AssertionError('capacity barrier not reached: ' + filename)
+            return selected
+
+        def release(identity):
+            (gate / (identity + '.release')).write_text('go')
+
+        def finish(process, expected=0):
+            out, err = process.communicate(timeout=20)
+            if process.returncode != expected:
+                print(err.decode(), file=sys.stderr)
+            check('capacity run returns its actual terminal status', process.returncode == expected)
+            receipt = json.loads(out)
+            check('capacity run retains truthful publication admission',
+                  receipt['exit_code'] == expected and receipt['publishable'] == (expected == 0))
+            return receipt
+
+        processes = []
+        try:
+            first = job('capacity-first', 'linux/amd64')
+            blocked = job('capacity-blocked', 'darwin/arm64', predecessor=first['id'])
+            free = job('capacity-free', 'linux/arm64', host='independent', predecessor=first['id'])
+            process, output = start('capacity-matrix', [first, blocked, free])
+            processes.append(process)
+            wait_for(first['id'] + '.entered', processes)
+            observation = wait_for(blocked['id'] + '.capacity', processes)
+            wait_for(free['id'] + '.entered', processes)
+            check('private native job state cannot bypass a shared host limit', observation.read_text().strip() == '1')
+            check('a full host delays its second job while another host executes',
+                  not (gate / (blocked['id'] + '.entered')).exists() and
+                  (gate / (free['id'] + '.entered')).exists())
+            release(first['id'])
+            wait_for(blocked['id'] + '.entered', processes)
+            release(blocked['id'])
+            release(free['id'])
+            finish(process)
+            events = [json.loads(row) for row in trace.read_text().splitlines()]
+            starts = {e['job']:e for e in events if e['phase'] == 'start'}
+            ends = {e['job']:e for e in events if e['phase'] == 'end'}
+            check('same-host compiler intervals never overlap',
+                  ends[first['id']]['at'] <= starts[blocked['id']]['at'])
+            check('independent host compiler intervals do overlap',
+                  starts[free['id']]['at'] < ends[first['id']]['at'])
+            selected = [starts[j['id']] for j in (first, blocked, free)]
+            check('jobs retain distinct private build states and one caller scheduling directory',
+                  len({e['state_dir'] for e in selected}) == 3 and
+                  {e['selector_dir'] for e in selected} == {str(work / 'caller-state/selector')} and
+                  all(not (Path(e['state_dir']) / 'selector').exists() for e in selected))
+            check('successful capacity owners leave no host reservations',
+                  not list((work / 'caller-state/selector/locks').glob('*/*.lock')))
+
+            # Distinct coordinators must share the same namespace too. Give
+            # them different ordinary state roots and one explicit host pool.
+            shared = work / 'explicit-host-pool'
+            holder = job('plan-holder', 'linux/amd64')
+            waiter = job('plan-waiter', 'linux/amd64', predecessor=holder['id'])
+            one, one_output = start('capacity-plan-one', [holder], dict(environment,
+                DSR_STATE_DIR=str(work / 'caller-one'), DSR_SELECTOR_STATE_DIR=str(shared)))
+            processes.append(one)
+            wait_for(holder['id'] + '.entered', [one])
+            two, _ = start('capacity-plan-two', [waiter], dict(environment,
+                DSR_STATE_DIR=str(work / 'caller-two'), DSR_SELECTOR_STATE_DIR=str(shared)))
+            processes.append(two)
+            check('independent plans honor an explicitly shared host pool',
+                  wait_for(waiter['id'] + '.capacity', [one, two]).read_text().strip() == '1' and
+                  not (gate / (waiter['id'] + '.entered')).exists())
+            one.send_signal(signal.SIGTERM)
+            finish(one, 5)
+            wait_for(waiter['id'] + '.entered', [two])
+            release(waiter['id'])
+            finish(two)
+            check('cancelled owner releases capacity without publishing a completed shard',
+                  not (one_output / 'completed' / holder['id']).exists() and
+                  not list((shared / 'locks').glob('*/*.lock')))
+            check('explicit host pools do not create private selector directories',
+                  not (work / 'caller-one/selector').exists() and not (work / 'caller-two/selector').exists())
+        finally:
+            for child in processes:
+                if child.poll() is None:
+                    child.terminate()
+                    child.communicate(timeout=12)
+
+    if os.environ.get('DSR_BUILD_HOST_CAPACITY_ONLY') == '1':
+        host_capacity_cases()
+        print(f'Build-plan host capacity: {passes} passed, 0 failed', flush=True)
+        print('Retained fixtures: ' + str(work), flush=True)
+        sys.exit(0)
+
     def public_cli_cases():
         public_env = dict(fixture_env, HOME=str(work / "public-home"),
                           DSR_STATE_DIR=str(work / "cli-state"), DSR_CACHE_DIR=str(work / "cli-cache"),
@@ -1060,6 +1221,7 @@ os.open, os.link = observe_open, publish_link
     supervisor_deadline_cases()
     supervisor_signal_cases()
     public_cli_cases()
+    host_capacity_cases()
     print(f'\nRelease build-plan execution: {passes} passed, 0 failed',flush=True)
 except Exception:
     print('Retained failing fixtures: '+str(work),file=sys.stderr)

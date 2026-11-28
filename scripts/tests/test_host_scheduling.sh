@@ -13,6 +13,7 @@ else
     trap 'rm -rf -- "$work"' EXIT
 fi
 export DSR_CONFIG_DIR="$work/config" DSR_STATE_DIR="$work/state"
+unset DSR_SELECTOR_STATE_DIR
 export DSR_HOSTS_FILE="$DSR_CONFIG_DIR/hosts.yaml"
 mkdir -p "$DSR_CONFIG_DIR" || exit 1
 # JSON is a YAML subset, so the actual config reader needs no yq for this input.
@@ -586,6 +587,62 @@ lease_disable_during_build() {
     selector_release_slot gamma existing
 }
 expect 'disabled hosts refuse new work immediately while existing owners can release' 0 '' lease_disable_during_build
+
+lease_shared_state() (
+    local mode="$1" holder="" status=0
+    export DSR_HOSTS_FILE="$work/original.json" DSR_SELECTOR_STATE_DIR="$work/shared-$mode/selector"
+    export DSR_STATE_DIR="$work/shared-$mode/private-one"
+    mkdir -p "$work/shared-$mode" || return 1
+    trap 'if [[ -n "$holder" ]]; then kill -TERM "$holder" 2>/dev/null || true; wait "$holder" 2>/dev/null || true; fi' EXIT
+    (
+        selector_acquire_slot gamma shared-owner || exit 1
+        : > "$work/shared-$mode/ready"
+        deadline=$((SECONDS + 10))
+        until [[ -f "$work/shared-$mode/release" ]]; do
+            ((SECONDS < deadline)) || exit 1
+            sleep .02 || exit 1
+        done
+        selector_release_slot gamma shared-owner
+    ) > "$work/shared-$mode/owner.log" 2>&1 &
+    holder=$!
+    wait_file "$work/shared-$mode/ready" || return 1
+    export DSR_STATE_DIR="$work/shared-$mode/private-two"
+    [[ "$(selector_get_usage gamma)" == 1 ]] || return 1
+    selector_acquire_slot gamma contender || status=$?
+    [[ $status -eq 2 ]] || return 1
+    # Distinct hosts remain independent in the same scheduling namespace.
+    selector_acquire_slot alpha independent || return 1
+    selector_release_slot alpha independent || return 1
+    if [[ "$mode" == crash ]]; then
+        kill -KILL "$holder" || return 1
+        wait "$holder" 2>/dev/null || true
+        holder=""
+        [[ "$(selector_get_usage gamma)" == 0 &&
+           -f "$DSR_SELECTOR_STATE_DIR/locks/gamma/shared-owner.lock" ]] || return 1
+        selector_acquire_slot gamma recovered || return 1
+        [[ ! -e "$DSR_SELECTOR_STATE_DIR/locks/gamma/shared-owner.lock" ]] || return 1
+        selector_release_slot gamma recovered || return 1
+    else
+        : > "$work/shared-$mode/release"
+        wait "$holder" || return 1
+        holder=""
+    fi
+    [[ "$(selector_get_usage gamma)" == 0 &&
+       ! -e "$work/shared-$mode/private-one" && ! -e "$work/shared-$mode/private-two" ]]
+)
+expect 'independent build state shares only host leases when requested' 0 '' lease_shared_state normal
+expect 'dead owner recovery works across independent build states' 0 '' lease_shared_state crash
+
+lease_invalid_shared_state() (
+    local selected="$1" status=0
+    export DSR_STATE_DIR="$work/invalid-shared-state"
+    export DSR_SELECTOR_STATE_DIR="$selected"
+    selector_acquire_slot gamma invalid || status=$?
+    [[ $status -eq 4 && ! -e "$DSR_STATE_DIR" ]]
+)
+for invalid in relative / "$work/trailing/" "$work/dot/." "$work/parent/.." "$work/../escape"; do
+    expect 'invalid shared scheduler path refuses before private state creation' 0 '' lease_invalid_shared_state "$invalid"
+done
 
 printf 'Host scheduling: %s passed, %s failed\n' "$passed" "$failed"
 [[ $failed -eq 0 ]]
