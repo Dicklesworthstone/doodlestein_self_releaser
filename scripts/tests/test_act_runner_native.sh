@@ -100,6 +100,7 @@ def setup(name, command, *, family=None, language='bun', target=platform, compan
     (source / 'nested').mkdir()
     write(source / 'main.ts', 'console.log("fresh-tool");\n')
     write(source / 'worker.ts', 'console.log("fresh-worker");\n')
+    write(source / 'nested/tool.cli.ts', 'console.log("fresh-tool");\n')
     write(source / 'package.json', '{"name":"native-output-fixture","private":true}\n')
     for binary in ('tool', 'worker'):
         shutil.copy2(work / 'stale', source / binary)
@@ -188,6 +189,8 @@ def run_case(name, command, *, family=None, language='bun', companion=False,
 
 if sys.argv[2] != 'plans':
     run_case('conventional-control', 'bun build --compile ./main.ts --outfile tool', selected='tool')
+    run_case('implicit-entrypoint-alias', 'bun build --compile ./nested/tool.cli.ts',
+             language='typescript', selected='tool.cli')
     run_case('nested-explicit-alias', 'bun build --compile ./main.ts --outfile=dist/emitted', language='typescript')
     run_case('complete-family',
              'bun build --compile ./main.ts --outfile dist/tool && '
@@ -200,8 +203,12 @@ if sys.argv[2] != 'plans':
         ('quoted-global-help', 'bun --help "build" --compile ./main.ts "--outfile" dist/tool'),
         ('disabled-compile', 'bun build --compile=false ./main.ts --outfile dist/tool'),
         ('skipped-producer', 'false && bun build --compile ./main.ts --outfile dist/tool; true'),
-        ('mixed-implicit-producer',
-         'bun build --compile ./main.ts --outfile dist/tool && bun build --compile ./worker.ts'),
+        ('mixed-opaque-producer',
+         'bun build --compile ./main.ts --outfile dist/tool && bun run build-worker'),
+        ('ambiguous-index-output', 'bun build --compile ./nested/index.ts'),
+        ('implicit-disabled-compile', 'bun build --compile=false ./main.ts'),
+        ('implicit-help', 'bun build --compile ./main.ts --help'),
+        ('implicit-hidden-global-cwd', 'bun --cwd nested build --compile ./tool.cli.ts'),
         ('parent-traversal', 'bun build --compile ./main.ts --outfile dist/../tool'),
         ('cwd-context', 'cd nested && bun build --compile ../main.ts --outfile dist/tool'),
         ('quoted-global-cwd', 'bun --cwd . "build" --compile ./main.ts "--outfile" dist/tool'),
@@ -210,6 +217,12 @@ if sys.argv[2] != 'plans':
         run_case(name, command, expected=False, predispatch=True)
 
 for name, command, target, shell, expected in [
+    ('implicit-namespace', 'bun build --compile ./nested/tool.cli.ts',
+     platform, 'unix', 'in-tree\t@SOURCE@/tool.cli'),
+    ('mixed-family-namespace', 'bun build --compile ./nested/tool.cli.ts && bun build --compile ./worker.ts --outfile dist/worker',
+     platform, 'unix', 'in-tree\t@SOURCE@/tool.cli\nin-tree\t@SOURCE@/dist/worker'),
+    ('implicit-windows-suffix', 'bun build --compile ./nested/tool.cli.ts --target=bun-windows-x64',
+     'windows/amd64', 'unix', 'in-tree\t@SOURCE@/tool.cli.exe'),
     ('relative-namespace', 'bun build --compile ./main.ts --outfile dist/tool',
      platform, 'unix', 'in-tree\t@SOURCE@/dist/tool'),
     ('absolute-namespace', 'bun build --compile ./main.ts --outfile /shared/tool',

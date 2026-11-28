@@ -12195,7 +12195,20 @@ def bun_output(argv, cwd, traversals):
             entries.append(argument)
         index += 1
     if not compile_selected or len(entries) != 1:
-        fail('explicit Bun outputs require --compile and one literal entrypoint')
+        fail('Bun executable outputs require --compile and one literal entrypoint')
+    if output is None:
+        # Bun compiles a direct source file to its basename minus the last
+        # extension, in the build cwd. index and bun have special renaming
+        # rules that depend on the parent and existing entries on the worker.
+        if '://' in entries[0] or '?' in entries[0] or '#' in entries[0]:
+            fail('use --outfile for a Bun entrypoint with URL or loader syntax')
+        entry = paths.basename(entries[0])
+        stem, extension = paths.splitext(entry)
+        if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+-]*', stem) or '..' in stem or
+                extension not in ('.js', '.ts', '.jsx', '.tsx', '.mjs', '.mts', '.cjs', '.cts') or
+                stem.lower() in ('index', 'bun', 'bunx')):
+            fail('use --outfile for this Bun entrypoint; its default executable name is not established')
+        output = stem
     if not output or output in ('.', '..') or output.endswith(('/', '\\')):
         fail('Bun --outfile must select one explicit executable filename')
     if '..' in output.replace('\\', '/').split('/'):
@@ -12273,7 +12286,7 @@ try:
     operations, cwd, unset, saw_go = [], root, set(), False
     directories = []
     workfile_overridden = False
-    bun_implicit_producer, bun_opaque_producer = False, False
+    bun_opaque_producer = False
     for statement_group, statement in statements:
         # Redirections are not Go arguments, including when flags follow them.
         raw, index = [], 0
@@ -12407,7 +12420,7 @@ try:
                 except ValueError:
                     classified.append(None)  # Opaque script arguments need no interpretation.
             if 'build' in classified and any(
-                    arg is not None and (arg == '--outfile' or arg.startswith('--outfile='))
+                    arg is not None and arg.split('=', 1)[0] in ('--compile', '--outfile')
                     for arg in classified):
                 fail('put build directly after bun and configure its source cwd outside the command')
             if position == len(raw) or raw[position] not in ('install', '--version', '-v', '--revision'):
@@ -12417,8 +12430,8 @@ try:
             continue
         argv = [literal(arg, effective, inline_names) for arg in raw[position:]]
         if compiler == 'bun':
-            if not any(arg == '--outfile' or arg.startswith('--outfile=') for arg in argv[1:]):
-                bun_implicit_producer = True
+            if not any(arg.split('=', 1)[0] in ('--compile', '--outfile') for arg in argv[1:]):
+                bun_opaque_producer = True
                 if terminal_exec:
                     break
                 continue
@@ -12470,8 +12483,8 @@ try:
             break
     if compiler == 'bun' and not operations:
         print('null'); raise SystemExit(0)
-    if compiler == 'bun' and (bun_implicit_producer or bun_opaque_producer):
-        fail('every Bun executable producer must use one explicit --outfile')
+    if compiler == 'bun' and bun_opaque_producer:
+        fail('cannot combine planned Bun executable outputs with an unobserved producer')
     if saw_go and unsupported:
         fail('conditional, mutating, piped or opaque compiler context; use a literal foreground command chain')
     plan = dict(shell=shell, source_root=root, operations=operations) if operations else None
