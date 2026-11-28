@@ -1590,6 +1590,7 @@ Continuous monitoring daemon.
 ```bash
 dsr watch                                       # Default: check every 60s
 dsr watch --interval 30 --auto-fallback         # Auto-trigger on throttle
+dsr watch --tool ntm --auto-fallback              # Monitor and recover ntm only
 dsr watch --auto-fallback --confirm-polls 3     # Require three consecutive stalled polls
 dsr watch --auto-fallback --max-concurrent 4    # Admit up to four fallback pipelines
 dsr watch --auto-fallback --max-concurrent 2 --jobs 4  # Four target builds per release
@@ -1603,6 +1604,15 @@ throttled release run once. With it, each run starts one `dsr fallback` for
 the repo's configured tool at the run's version tag; repos with no dsr tool
 are reported, never guessed. `dsr --dry-run watch --auto-fallback` shows which
 fallbacks would start.
+
+Pass `--tool NAME` to monitor one configured tool, or repeat it to select several.
+Each poll queries the selected release workflows. When a workflow serves several
+tools, only events attributed to a selected tool can advance confirmation, notify
+or launch a fallback. A scoped poll preserves confirmation history and pending
+or failed work for other tools. Active workers across all tools still count
+toward `--max-concurrent`. Watch JSON lists the scope in `details.selected_tools`;
+an empty list covers the full configuration. For a one-time inspection,
+`dsr check --tool NAME` queries that tool's workflow and shows its observed runs.
 
 When several tools in a repository share a release workflow file, set
 `workflow_event` in each tool's recipe to its GitHub trigger (`push` by

@@ -1565,13 +1565,18 @@ _check_save_snapshot() {
 }
 
 cmd_check() {
-    local repos=()
+    local repos=() tool_filters=()
     local threshold=""
     local all_workflows=false
 
     # Parse arguments
     while [[ $# -gt 0 ]]; do
         case "$1" in
+            --tool)
+                [[ "${2:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { log_error "--tool requires a configured tool name"; return 4; }
+                tool_filters+=("$2")
+                shift 2
+                ;;
             --repos|-r)
                 [[ $# -ge 2 && -n "$2" ]] || { log_error "$1 requires a value"; return 4; }
                 IFS=',' read -ra repos <<< "$2"
@@ -1595,6 +1600,7 @@ USAGE:
 
 OPTIONS:
     -r, --repos <list>      Comma-separated repos or tool names (default: all configured)
+    --tool <name>           Query the release workflow for a configured tool (repeatable)
     -t, --threshold <sec>   Queue time threshold in seconds
                             (default: threshold_seconds from config, else 600)
     -a, --all               Check every workflow, not only each tool's release workflow
@@ -1676,7 +1682,27 @@ EOF
     while IFS= read -r line; do
         [[ -n "$line" ]] && configured_repos+=("$line")
     done <<< "$configured_output"
-    if [[ ${#repos[@]} -eq 0 ]]; then
+    if ((${#tool_filters[@]})); then
+        if ((${#repos[@]})) || $all_workflows; then
+            log_error "--tool conflicts with other repository selectors or --all"
+            $JSON_MODE && json_envelope check error 4 '{"error":"conflicting repository selectors"}'
+            return 4
+        fi
+        local selected_tools selected_targets
+        selected_tools=$(printf '%s\n' "${tool_filters[@]}" | jq -Rcs 'split("\n")[:-1] | unique') || return 4
+        if selected_targets=$(jq -sc --argjson names "$selected_tools" '
+            . as $inventory | $names[] as $name |
+            [$inventory[] | select(.tool == $name)] |
+            if length == 1 then .[0] |
+                if .default_workflow then .workflow = ".github/workflows/release.yml" else . end
+            else error("Unknown or ambiguous configured tool: " + $name) end
+        ' <<< "$configured_output"); then
+            mapfile -t targets <<< "$selected_targets"
+        else
+            _check_abort_observation "$?" 4 "$threshold" "Cannot resolve every selected tool to one repository recipe"
+            return $?
+        fi
+    elif [[ ${#repos[@]} -eq 0 ]]; then
         targets=(${configured_repos[@]+"${configured_repos[@]}"})
     else
         for arg in "${repos[@]}"; do
@@ -2852,7 +2878,7 @@ _watch_terminal_retry_runs() {
     local include_pending="${4:-true}"
     local run_id tool repo observed conclusion pending observed_status completion_exit workflow_path
     candidates=$(printf '%s\n' "$state" "$check_output" | jq -sc \
-        --argjson now "$now" --argjson maximum "$_WATCH_MAX_ATTEMPTS" --argjson include_pending "$include_pending" '
+        --argjson tools "${_WATCH_TOOLS_JSON:-[]}" --argjson now "$now" --argjson maximum "$_WATCH_MAX_ATTEMPTS" --argjson include_pending "$include_pending" '
         . as $inputs | ($inputs[1].details.throttled | map(.run_id | tostring)) as $observed |
         [($inputs[0].attempts | to_entries[] | . as $entry |
           select(.value.status == "failed" and .value.attempt < $maximum and
@@ -2861,7 +2887,8 @@ _watch_terminal_retry_runs() {
           {run_id:.key,record:.value,pending:false}),
          (($inputs[0].pending // {}) | to_entries | sort_by(.value.queued_epoch,.key)[] | . as $entry |
           select($include_pending and ($observed | index($entry.key) | not)) |
-          {run_id:.key,record:.value,pending:true})] | .[]') || return 4
+          {run_id:.key,record:.value,pending:true})] | .[] |
+          select(.record.tool as $name | $tools == [] or ($tools | index($name)) != null)') || return 4
     [[ -n "$candidates" ]] || return 0
     while IFS= read -r candidate; do
         run_id=$(jq -r .run_id <<< "$candidate") || return 4
@@ -2962,14 +2989,21 @@ _watch_iteration() {
 
     # Consume the preceding poll's evidence before discovery. A killed,
     # malformed or cancelled poll must break the streak across --once calls.
-    local previous_samples
+    local previous_samples scope="${_WATCH_TOOLS_JSON:-[]}"
     previous_samples=$(jq -c '.queue_samples // {}' <<< "$state") || return 4
     if $dry_run; then
         previous_samples="${_WATCH_PREVIEW_SAMPLES:-$previous_samples}"
         _WATCH_PREVIEW_SAMPLES='{}'
     elif [[ "$previous_samples" != '{}' ]]; then
-        state=$(jq -c 'del(.queue_samples)' <<< "$state") || return 4
-        _watch_save_triggered "$state" || return 4
+        local remaining_state
+        remaining_state=$(jq -c --argjson tools "$scope" '
+            .queue_samples |= with_entries(select(.value.identity.tool as $name |
+                $tools != [] and ($tools | index($name)) == null)) |
+            if .queue_samples == {} then del(.queue_samples) else . end' <<< "$state") || return 4
+        if [[ "$remaining_state" != "$state" ]]; then
+            state=$remaining_state
+            _watch_save_triggered "$state" || return 4
+        fi
     fi
     _WATCH_CONFIRMING_COUNT=0
 
@@ -2980,6 +3014,10 @@ _watch_iteration() {
     # can write; the child still performs real configuration/API discovery.
     local check_output check_exit iteration_exit=0
     local -a check_args=(--json check)
+    local scoped_tool
+    for scoped_tool in ${_WATCH_TOOLS[@]+"${_WATCH_TOOLS[@]}"}; do
+        check_args+=(--tool "$scoped_tool")
+    done
     if $dry_run; then check_args=(--dry-run "${check_args[@]}"); fi
     if check_output=$("$0" "${check_args[@]}" 2>/dev/null); then
         check_exit=0
@@ -3011,6 +3049,11 @@ _watch_iteration() {
                 log_error "Throttle check interrupted"
                 return 5
             fi
+            if [[ "$scope" != '[]' && "$check_exit" == 4 ]]; then
+                _WATCH_SCOPE_ERROR="Cannot check the selected tools $scope; verify their configured names and workflows"
+                log_error "$_WATCH_SCOPE_ERROR"
+                return 4
+            fi
             log_error "Throttle check failed (exit $check_exit); run 'dsr check' for details"
             return 1
         else
@@ -3021,6 +3064,13 @@ _watch_iteration() {
     # Throttled runs: .details.throttled[] (schemas/check-details.json).
     # JSON records preserve an absent tool independently of the run's ref.
     local throttled_runs
+    if [[ "$scope" != '[]' ]]; then
+        # One workflow can report both selected and unselected event owners.
+        check_output=$(jq -ce --argjson tools "$scope" '
+            select(.details.throttled | type == "array") |
+            .details.throttled |= map(select(.tool as $name | ($tools | index($name)) != null))
+        ' <<< "$check_output") || return 8
+    fi
     if ! jq -e '.details.throttled | type == "array"' <<< "$check_output" >/dev/null 2>&1 ||
        ! throttled_runs=$(jq -c '.details.throttled[]' <<< "$check_output"); then
         log_error "Throttle check returned an invalid run inventory"
@@ -3067,7 +3117,7 @@ _watch_iteration() {
     if $dry_run; then
         _WATCH_PREVIEW_SAMPLES="$samples"
     elif [[ "$samples" != '{}' ]]; then
-        state=$(jq -c --slurpfile samples /dev/fd/3 '.queue_samples = $samples[0]' \
+        state=$(jq -c --slurpfile samples /dev/fd/3 '.queue_samples += $samples[0]' \
             <<< "$state" 3<<< "$samples") || return 4
         _watch_save_triggered "$state" || return 4
     fi
@@ -3304,6 +3354,8 @@ cmd_watch() {
     local _WATCH_MAX_ATTEMPTS=3 _WATCH_RETRY_DELAY=60
     local _WATCH_MAX_CONCURRENT=2 _WATCH_DEFERRED_COUNT=0
     local _WATCH_OUTPUT_CONFLICTS=""
+    local -a _WATCH_TOOLS=()
+    local _WATCH_TOOLS_JSON='[]' _WATCH_SCOPE_ERROR=""
     local _WATCH_CONFIRM_POLLS=1 _WATCH_CONFIRMING_COUNT=0 _WATCH_PREVIEW_SAMPLES=""
     local _WATCH_PARALLEL_JOBS=1 _WATCH_PRERELEASE=false _WATCH_DRAFT=false
     local interval=$_WATCH_DEFAULT_INTERVAL
@@ -3320,6 +3372,11 @@ cmd_watch() {
             --interval|-i)
                 [[ $# -ge 2 ]] || { log_error "$1 requires a value"; return 4; }
                 interval="$2"
+                shift 2
+                ;;
+            --tool)
+                [[ "${2:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { log_error "--tool requires a configured tool name"; return 4; }
+                _WATCH_TOOLS+=("$2")
                 shift 2
                 ;;
             --auto-fallback)
@@ -3392,6 +3449,7 @@ OPTIONS:
     --auto-fallback        Start `dsr fallback` for each throttled release run
     --confirm-polls <N>    Require 1-32 consecutive stalled polls (default: 1)
     --prerelease           Require prerelease publication for automatic fallbacks
+    --tool <name>          Monitor and recover only this configured tool (repeatable)
     --draft                Keep verified automatic releases as drafts for review
     --max-attempts <N>     Maximum fallback attempts per run (1-10, default: 3)
     --retry-delay <sec>    Initial retry cooldown (1-3600, default: 60)
@@ -3472,6 +3530,9 @@ EOF
         esac
     done
 
+    if ((${#_WATCH_TOOLS[@]})); then
+        _WATCH_TOOLS_JSON=$(printf '%s\n' "${_WATCH_TOOLS[@]}" | jq -Rcs 'split("\n")[:-1] | unique') || return 4
+    fi
     # Validate interval
     if ! [[ "$interval" =~ ^[0-9]+$ ]] || [[ "$interval" -lt 10 ]]; then
         log_error "Invalid interval: $interval (must be >= 10 seconds)"
@@ -3559,7 +3620,7 @@ EOF
     # stdin rather than passing it through the operating system's argv limit,
     # and never turn an unreadable journal or failed report into success.
     _watch_emit_result() {
-        local mode="$1" result="$2" iterations="${3:-0}" state details report_error=""
+        local mode="$1" result="$2" iterations="${3:-0}" state details report_error="${_WATCH_SCOPE_ERROR:-}"
         if ! state=$(_watch_load_triggered); then
             state=null
             result=4
@@ -3573,6 +3634,7 @@ EOF
                 --argjson max_concurrent "$_WATCH_MAX_CONCURRENT" \
                 --argjson confirm_polls "$_WATCH_CONFIRM_POLLS" \
                 --argjson confirming "$_WATCH_CONFIRMING_COUNT" \
+                --argjson selected_tools "$_WATCH_TOOLS_JSON" \
                 --argjson parallel_jobs "$_WATCH_PARALLEL_JOBS" \
                 --argjson prerelease "$_WATCH_PRERELEASE" \
                 --argjson draft "$_WATCH_DRAFT" \
@@ -3586,7 +3648,7 @@ EOF
                         select(.status == "starting" or .status == "running")] | length)}
                  else {mode:$mode, iterations:$iterations, triggered_state:$state} end) +
                 {parallel_jobs:$parallel_jobs,prerelease_requested:$prerelease,draft_requested:$draft,
-                 confirm_polls:$confirm_polls,awaiting_confirmation:$confirming,
+                 selected_tools:$selected_tools,confirm_polls:$confirm_polls,awaiting_confirmation:$confirming,
                  output_conflicts:($conflicts | split("\n") | map(select(length > 0)))} |
                 if $error == "" then . else . + {error:$error} end' <<< "$state" 3<<< "$_WATCH_OUTPUT_CONFLICTS"); then
             result=4
@@ -3638,12 +3700,12 @@ EOF
         # Run check
         iteration_status=0
         _watch_iteration "$dry_run" "$auto_fallback" || iteration_status=$?
-        if [[ $iteration_status -eq 5 ]]; then
+        if [[ $iteration_status -eq 5 || -n "$_WATCH_SCOPE_ERROR" ]]; then
             if $JSON_MODE; then
-                _watch_emit_result continuous 5 "$iteration"
+                _watch_emit_result continuous "$iteration_status" "$iteration"
                 return $?
             fi
-            return 5
+            return "$iteration_status"
         elif [[ $iteration_status -ne 0 ]]; then
             # Backoff on error
             if [[ $_WATCH_CURRENT_BACKOFF -gt 0 ]]; then

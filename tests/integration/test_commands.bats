@@ -1319,7 +1319,8 @@ _routing_watch() {
     printf '%s\n' "$check_json" > "$TEST_TMPDIR/watch-check.json"
     cat > "$TEST_TMPDIR/child-dsr" <<'EOF'
 #!/usr/bin/env bash
-[[ "${1:-}" != --dry-run ]] || shift
+preview=()
+if [[ "${1:-}" == --dry-run ]]; then preview=(--dry-run); shift; fi
 case "$1" in
     doctor) : > "$TEST_TMPDIR/watch-doctor.started"; exit 0 ;;
     --json)
@@ -1340,7 +1341,7 @@ case "$1" in
         if [[ "${DSR_WATCH_FIXTURE_REAL_CHECK:-0}" == 1 ]]; then
             # Keep the watch-to-check handoff genuine; only the external gh
             # transport, doctor preflight and fallback worker are fixtures.
-            exec "${DSR_ROUTING_TEST_ROOT:-$DSR_PROJECT_ROOT}/dsr" --json check
+            exec "${DSR_ROUTING_TEST_ROOT:-$DSR_PROJECT_ROOT}/dsr" ${preview[@]+"${preview[@]}"} "$@"
         fi
         cat "$TEST_TMPDIR/watch-check.json"
         exit "${DSR_WATCH_FIXTURE_CHECK_STATUS:-1}"
@@ -4676,6 +4677,67 @@ _shared_workflow_fixture() {
     jq -e '.attempts["12345"] | .tool == "worker" and
         .watch_admission.workflow_path == ".github/workflows/worker.yml"' "$DSR_STATE_DIR/triggered.json"
     assert_equal 1 "$(wc -l < "$TEST_TMPDIR/fallback.starts" | tr -d ' ')"
+}
+
+@test "watch tool scope polls only selected configured workflows and refuses unknown tools" {
+    _shared_workflow_fixture
+    DSR_WATCH_FIXTURE_REAL_CHECK=1 run --separate-stderr _routing_watch '{}' --tool absent --auto-fallback
+    assert_equal 4 "$status"
+    DSR_WATCH_FIXTURE_REAL_CHECK=1 DSR_WATCH_FIXTURE_CONTINUOUS=1 run --separate-stderr _routing_watch '{}' --tool absent --auto-fallback
+    assert_equal 4 "$status"
+    jq -e '.details.mode == "continuous" and .details.iterations == 1 and .details.selected_tools == ["absent"] and
+        (.details.error | contains("absent"))' <<< "$output"
+    [[ ! -s "$TEST_TMPDIR/gh.calls" && ! -e "$TEST_TMPDIR/fallback.starts" ]]
+
+    DSR_WATCH_FIXTURE_REAL_CHECK=1 run --separate-stderr _routing_watch '{}' --tool ntm --auto-fallback
+    assert_equal 0 "$status"
+    jq -e '.details.selected_tools == ["ntm"]' <<< "$output"
+    grep -q '/workflows/release.yml/runs' "$TEST_TMPDIR/gh.calls"
+    ! grep -q '/workflows/worker.yml/runs' "$TEST_TMPDIR/gh.calls"
+    [[ ! -e "$TEST_TMPDIR/fallback.starts" ]]
+    DSR_WATCH_FIXTURE_REAL_CHECK=1 run --separate-stderr _routing_watch '{}' --tool worker --tool ntm --auto-fallback
+    assert_equal 0 "$status"
+    _watch_completed 12345
+    jq -e '.details.selected_tools == ["ntm","worker"]' <<< "$output"
+    jq -e '.attempts | keys == ["12345"] and .["12345"].tool == "worker"' "$DSR_STATE_DIR/triggered.json"
+}
+
+@test "watch tool scope isolates shared workflow events and consecutive confirmation across restarts" {
+    _shared_workflow_fixture
+    yq -i '.workflow = ".github/workflows/release.yml" | .workflow_event = "release"' \
+        "$DSR_CONFIG_DIR/repos.d/worker.yaml"
+    local history
+    history=$(_queued_release_run | jq '.workflow_runs[0].event = "release" |
+        .workflow_runs += [(.workflow_runs[0] + {id:67890,event:"push"}),
+                           (.workflow_runs[0] + {id:67891,event:"workflow_dispatch"})]')
+    _mock_gh_runs "$history" true
+    DSR_WATCH_FIXTURE_REAL_CHECK=1 run --separate-stderr _routing_watch '{}' --tool worker --auto-fallback --confirm-polls 2
+    assert_equal 0 "$status"
+    jq -e '.details.awaiting_confirmation == 1 and (.details.triggered_state.queue_samples | keys == ["12345"])' <<< "$output"
+    DSR_WATCH_FIXTURE_REAL_CHECK=1 run --separate-stderr _routing_watch '{}' --tool ntm --auto-fallback --confirm-polls 2
+    assert_equal 0 "$status"
+    jq -e '.queue_samples | keys == ["12345","67890"] and all(.[]; .count == 1)' "$DSR_STATE_DIR/triggered.json"
+    [[ ! -e "$TEST_TMPDIR/fallback.starts" ]]
+    DSR_WATCH_FIXTURE_REAL_CHECK=1 run --separate-stderr _routing_watch '{}' --tool worker --auto-fallback --confirm-polls 2
+    assert_equal 0 "$status"
+    _watch_completed 12345
+    jq -e '(.attempts | keys == ["12345"]) and .attempts["12345"].tool == "worker" and
+        .queue_samples["67890"].count == 1' "$DSR_STATE_DIR/triggered.json"
+}
+
+@test "watch tool scope leaves another tool's retained terminal recovery pending" {
+    _watch_pending_fixture
+    printf 'tool_name: worker\nrepo: owner/other\nworkflow: .github/workflows/worker.yml\n' > "$DSR_CONFIG_DIR/repos.d/worker.yaml"
+    _mock_watch_upstream_run "$(_watch_upstream_run_json completed failure)"
+    cp "$DSR_STATE_DIR/triggered.json" "$TEST_TMPDIR/before-scope.json"
+    run --separate-stderr _routing_watch '{"details":{"throttled":[]}}' --tool worker --auto-fallback
+    assert_equal 0 "$status"
+    cmp "$TEST_TMPDIR/before-scope.json" "$DSR_STATE_DIR/triggered.json"
+    [[ ! -e "$TEST_TMPDIR/watch-upstream.calls" ]]
+    run --separate-stderr _routing_watch '{"details":{"throttled":[]}}' --tool ntm --auto-fallback
+    assert_equal 0 "$status"
+    _watch_completed 12345
+    jq -e '.pending == {} and .attempts["12345"].watch_admission.reason == "upstream_failure"' "$DSR_STATE_DIR/triggered.json"
 }
 
 @test "shared workflow events select the right recipe and withhold ambiguous automation" {
