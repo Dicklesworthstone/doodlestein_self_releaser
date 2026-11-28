@@ -1131,9 +1131,9 @@ POST response and frozen publication intent to recheck existing uploads and
 complete its own interrupted draft. Changed inputs or missing creation custody
 block recovery. DSR keeps explicitly requested drafts and unrelated existing
 drafts private. If you publish an explicit draft on GitHub yourself, resume
-verifies its contents without changing its visibility. Automated fallback
-reports a retained draft as blocked, so watch
-cannot mistake successful uploads for a completed public release. Ordinary
+verifies its contents without changing its visibility. Watcher fallback
+requires a public release by default. With `watch --draft`, it checks that
+GitHub retained the release as a draft. Ordinary
 creation and recovery require Python 3.
 
 Publish a draft created by DSR after reviewing it:
@@ -1589,6 +1589,7 @@ dsr watch --auto-fallback --confirm-polls 3     # Require three consecutive stal
 dsr watch --auto-fallback --max-concurrent 4    # Admit up to four fallback pipelines
 dsr watch --auto-fallback --max-concurrent 2 --jobs 4  # Four target builds per release
 dsr watch --auto-fallback --prerelease         # Publish automatic fallbacks as prereleases
+dsr watch --auto-fallback --draft              # Stage verified releases for review
 dsr watch --notify desktop                      # Desktop notifications
 ```
 
@@ -1646,6 +1647,13 @@ to fallback and records `prerelease_requested` in its JSON results, deferred
 work and attempt journal. Restart with the same choice to recover a retained
 run: changing the channel withholds that run without spending its retry budget.
 Report-only and dry-run modes show the selection without launching a worker.
+
+Use `--draft` to keep automatic releases private for review. It can be combined
+with `--prerelease`. Each deferred run and attempt keeps its original visibility
+choice across restarts. The watcher verifies the release ID, repository, tag and
+visibility in the fallback result before marking the attempt successful. To
+publish a reviewed ordinary draft, use the retained watcher artifact directory
+with `dsr release TOOL VERSION --artifacts DIR --resume --publish-draft`.
 
 `--max-concurrent` accepts 1–32. Target builds within each fallback remain serial
 unless `--parallel` / `-p`, `--parallel=N`, or `--jobs N` is selected. Bare

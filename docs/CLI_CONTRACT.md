@@ -556,7 +556,7 @@ has the same deadline, covering authentication, token lookup, and the request.
 Continuous monitoring daemon.
 
 ```bash
-dsr watch [--interval <seconds>] [--auto-fallback] [--notify <method>]
+dsr watch [--interval <seconds>] [--auto-fallback] [--draft] [--prerelease] [--notify <method>]
           [--max-concurrent <N>] [--parallel[=N] | --jobs <N>]
 ```
 
@@ -564,6 +564,7 @@ dsr watch [--interval <seconds>] [--auto-fallback] [--notify <method>]
 |------|---------|-------------|
 | `--interval` | 60 | Check interval in seconds |
 | `--auto-fallback` | false | Auto-trigger fallback on throttle |
+| `--draft` | false | Stage verified releases for review and retain that visibility on retry |
 | `--prerelease` | false | Publish automatic fallbacks as prereleases; retain that choice across retries |
 | `--max-attempts` | 3 | Maximum attempts per observed run, from 1 through 10 |
 | `--retry-delay` | 60 | Initial retry cooldown in seconds, from 1 through 3600 |
@@ -588,6 +589,14 @@ after inspecting their publication state. Legacy journals lacking this field
 retain the historical stable default. A completed prerelease attempt must
 report both the requested policy and confirmed prerelease publication before
 the watcher admits success.
+
+`--draft` selects private draft visibility independently of prerelease metadata.
+Reports, deferred candidates and started attempts record `draft_requested`.
+An older record without this field keeps its public-release policy. A restart
+with different visibility leaves the candidate and its attempts intact.
+For newly started attempts, a successful release phase must report a positive
+release ID, the scheduled repository and tag, and the selected visibility.
+The reconciled attempt exposes this verified identity in its `release` object.
 
 Target scheduling is serial by default, including when `DSR_BUILD_PARALLELISM`
 is set. Only bare `--parallel` / `-p` selects that environment default; unset or
@@ -3266,12 +3275,12 @@ dsr fallback --repo <name> [--version <tag>]
 This command coordinates quality checks, builds, verification, signing and
 publication, preserving source and artifact identity between stages.
 
-Manual `--draft` runs keep the release private after uploading and checking its
+`--draft` runs keep the release private after uploading and checking its
 assets. A successful release step reports `details.release` with the confirmed
 `repo`, `tag`, numeric `id`, `draft` and `prerelease`. Plans and outcomes
-include `details.draft_requested`. Combining `--draft` with `--build-only` or
-watcher admission returns 4 before work starts. Watcher success still requires
-a public release. On strict recovery the original build intent fixes both
+include `details.draft_requested`. Combining `--draft` with `--build-only`
+returns 4 before work starts. Watcher success requires the visibility selected
+at launch. On strict recovery the original build intent fixes both
 visibility and prerelease mode. A matching draft retry uses the original POST
 response, checks existing asset bytes, uploads missing assets, and leaves the
 owned draft available for explicit finalization. Its recovery status is `ready`.

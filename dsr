@@ -2145,6 +2145,7 @@ _WATCH_RETRY_DELAY=60
 _WATCH_MAX_CONCURRENT=2
 _WATCH_PARALLEL_JOBS=1
 _WATCH_PRERELEASE=false
+_WATCH_DRAFT=false
 
 # Internal state
 _WATCH_RUNNING=false
@@ -2209,6 +2210,7 @@ _watch_load_triggered() {
                     ((has("isolate_source") | not) or (.isolate_source | type == "boolean")) and
                     ((has("parallel_jobs") | not) or (.parallel_jobs | integer and . >= 1 and . <= 32)) and
                     ((has("prerelease_requested") | not) or (.prerelease_requested | type == "boolean")) and
+                    ((has("draft_requested") | not) or (.draft_requested | type == "boolean")) and
                     (.resume_run_id | type == "string" and
                         (. == "" or test("^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")))
                 )
@@ -2218,9 +2220,10 @@ _watch_load_triggered() {
                     (.key | test("^[1-9][0-9]{0,15}$")) and
                     ($state.runs[.key] == null) and (($state.attempts // {})[.key] == null) and
                     (.value | type == "object" and
-                        ((keys - ["workflow_event","workflow_id","workflow_path","run_attempt","prerelease_requested"]) ==
+                        ((keys - ["workflow_event","workflow_id","workflow_path","run_attempt","prerelease_requested","draft_requested"]) ==
                             ["head_sha","isolate_source","queued_epoch","repo","tool","version"]) and
                         ((has("prerelease_requested") | not) or (.prerelease_requested | type == "boolean")) and
+                        ((has("draft_requested") | not) or (.draft_requested | type == "boolean")) and
                         ((has("workflow_event") | not) or (.workflow_event | type == "object")) and
                         ((has("workflow_path") | not) or (.workflow_path | type == "string")) and
                         ((has("workflow_id") | not) or (.workflow_id | integer and . >= 1 and . <= 9007199254740991)) and
@@ -2279,7 +2282,15 @@ _watch_fallback_result_evidence() (
             (.details | type == "object" and
                 ({tool,repo,version,expected_sha,output_dir,run_id,watch_admission,build_only} +
                     (if ($identity | has("parallel_jobs")) then {parallel_jobs} else {} end) +
-                    (if ($identity | has("prerelease_requested")) then {prerelease_requested} else {} end)) == $identity and
+                    (if ($identity | has("prerelease_requested")) then {prerelease_requested} else {} end) +
+                    (if ($identity | has("draft_requested")) then {draft_requested} else {} end)) == $identity and
+                (if ($identity | has("draft_requested")) then
+                    if .phases.release == "success" then
+                        .release as $r | $r.repo == $identity.repo and $r.tag == $identity.version and
+                        $r.draft == $identity.draft_requested and $r.prerelease == .prerelease and
+                        ($r.id | type == "number" and floor == . and . > 0 and . <= 9007199254740991)
+                    else true end
+                 else (has("draft_requested") | not) or .draft_requested == false end) and
                 (if ($identity | has("prerelease_requested")) then
                     (.prerelease | type == "boolean") and
                     (if $identity.prerelease_requested then .prerelease == true else true end)
@@ -2290,7 +2301,9 @@ _watch_fallback_result_evidence() (
                     (.release | IN("pending","blocked","failed","partial","success","skipped"))) and
                 (if $observed == 0 then .phase == "complete" and .phases.release == "success"
                  else .phase != "plan" and .phase != "complete" end)))
-        then {publication_complete:(.[0].details.phases.release == "success")}
+        then .[0].details | {publication_complete:(.phases.release == "success")} +
+            (if ($identity | has("draft_requested")) and .phases.release == "success"
+             then {release:(.release | {repo,tag,id,draft,prerelease})} else {} end)
         else error("fallback result does not match the scheduled invocation and observed exit") end
     ' "$path" 2>/dev/null) || return 4
     [[ -f "$path" && ! -L "$path" ]] || return 4
@@ -2323,7 +2336,8 @@ _watch_retry_result_verified() (
          run_id:("watch-" + $run + "-" + (.attempt | tostring)),
          watch_admission,build_only:false} +
          (if has("parallel_jobs") then {parallel_jobs} else {} end) +
-         (if has("prerelease_requested") then {prerelease_requested} else {} end)' <<< "$record") || return 1
+         (if has("prerelease_requested") then {prerelease_requested} else {} end) +
+         (if has("draft_requested") then {draft_requested} else {} end)' <<< "$record") || return 1
     evidence=$(_watch_fallback_result_evidence "$directory/result.json" "$identity" "$rc") || return 1
     [[ "$(jq -r .sha256 <<< "$evidence")" == "$(jq -r .result_sha256 <<< "$receipt")" ]] || return 1
     jq -e '.publication_complete == false' <<< "$evidence" >/dev/null
@@ -2362,7 +2376,8 @@ _watch_reconcile_attempts() {
                  run_id:("watch-" + $run + "-" + (.attempt | tostring)),
                  watch_admission,build_only:false} +
                  (if has("parallel_jobs") then {parallel_jobs} else {} end) +
-                 (if has("prerelease_requested") then {prerelease_requested} else {} end)' <<< "$record") || return 4
+                 (if has("prerelease_requested") then {prerelease_requested} else {} end) +
+                 (if has("draft_requested") then {draft_requested} else {} end)' <<< "$record") || return 4
             result_valid=false
             result_evidence=""
             if jq -e '.result_status == "valid" and
@@ -2388,11 +2403,12 @@ _watch_reconcile_attempts() {
             fi
             state=$(jq -c --arg id "$run_id" --arg outcome "$outcome" \
                 --arg error "$result_error" --argjson valid "$result_valid" \
-                --argjson receipt "$receipt" --argjson delay "$delay" '
+                --argjson receipt "$receipt" --argjson delay "$delay" --argjson evidence "${result_evidence:-null}" '
                 .attempts[$id] += ({status:$outcome,
                     exit_code:$receipt.exit_code, finished_epoch:$receipt.finished_epoch,
                     result_status:(if $valid then "valid" else "invalid" end),
                     next_retry_at:(if $outcome == "failed" then $receipt.finished_epoch + $delay else null end)}
+                    + (if $valid and $evidence.release != null then {release:$evidence.release} else {} end)
                     + (if $outcome == "blocked" then
                         {error:$error}
                        else {} end))
@@ -2453,7 +2469,7 @@ _watch_run_attempt() (
     # The launcher acquired this descriptor before publishing the journal.
     # Keep it inherited by fallback and its descendants until they all exit.
     local attempt_fd="$9" isolate_source="${10}" watch_admission="${11}" parallel_jobs="${12}"
-    local prerelease="${13}"
+    local prerelease="${13}" draft="${14}"
     local rc=0 temporary finished
     local result_identity result_evidence result_status=invalid result_sha="" result_error=""
     # The worker must outlive --once without keeping the watcher mutex held.
@@ -2464,6 +2480,7 @@ _watch_run_attempt() (
     [[ "$isolate_source" == true || "$isolate_source" == false ]] || return 4
     [[ "$parallel_jobs" =~ ^([1-9]|[12][0-9]|3[0-2])$ ]] || return 4
     [[ "$prerelease" == true || "$prerelease" == false ]] || return 4
+    [[ "$draft" == true || "$draft" == false ]] || return 4
     # A queued workflow names a release commit, not the developer checkout's
     # current HEAD. Materialize that commit privately so unattended fallback
     # works after the checkout advances or acquires staged/untracked work.
@@ -2471,6 +2488,7 @@ _watch_run_attempt() (
     [[ "$isolate_source" != true ]] || args+=(--isolate-source)
     args+=(--output-dir "$output" --watch-admission "$watch_admission" --jobs "$parallel_jobs")
     $prerelease && args+=(--prerelease)
+    $draft && args+=(--draft)
     [[ -z "$resume" ]] || args+=("--resume=$resume")
     export DSR_RUN_ID="watch-$run_id-$attempt"
     # The worker reports the terminal event only after its completion receipt
@@ -2478,10 +2496,10 @@ _watch_run_attempt() (
     DSR_NOTIFY_ENABLED=false DSR_NOTIFY_METHODS=none "$0" "${args[@]}" > "$directory/result.json" || rc=$?
     result_identity=$(jq -nc --arg tool "$tool" --arg version "$version" --arg sha "$sha" \
         --arg output "$output" --arg run "$DSR_RUN_ID" --argjson admission "$watch_admission" \
-        --argjson parallel_jobs "$parallel_jobs" --argjson prerelease "$prerelease" '
+        --argjson parallel_jobs "$parallel_jobs" --argjson prerelease "$prerelease" --argjson draft "$draft" '
         {tool:$tool,repo:$admission.repo,version:$version,expected_sha:$sha,output_dir:$output,
          run_id:$run,watch_admission:$admission,build_only:false,parallel_jobs:$parallel_jobs,
-         prerelease_requested:$prerelease}') || return 4
+         prerelease_requested:$prerelease,draft_requested:$draft}') || return 4
     if result_evidence=$(_watch_fallback_result_evidence "$directory/result.json" "$result_identity" "$rc"); then
         result_status=valid
         result_sha=$(jq -r .sha256 <<< "$result_evidence") || return 4
@@ -2508,6 +2526,9 @@ _watch_run_attempt() (
         elif [[ "$rc" == 0 ]]; then
             event=fallback.success level=success title="Release Complete"
             message="$tool $version released successfully"
+            if $draft; then
+                title="Draft Ready"; message="$tool $version uploaded and verified as a draft"
+            fi
         else
             level=error
             case "$phase" in
@@ -2531,11 +2552,12 @@ _watch_run_attempt() (
 
 _watch_launch_attempt() (
     local run_id="$1" tool="$2" repo="$3" version="$4" sha="$5" attempt="$6" resume="$7"
-    local isolate_source="$8" watch_admission="$9" parallel_jobs="${10}" prerelease="${11}"
+    local isolate_source="$8" watch_admission="$9" parallel_jobs="${10}" prerelease="${11}" draft="${12}"
     local state directory now timestamp attempt_fd output="$_WATCH_STATE_DIR/watch-artifacts/$run_id"
     [[ "$isolate_source" == true || "$isolate_source" == false ]] || return 4
     [[ "$parallel_jobs" =~ ^([1-9]|[12][0-9]|3[0-2])$ ]] || return 4
     [[ "$prerelease" == true || "$prerelease" == false ]] || return 4
+    [[ "$draft" == true || "$draft" == false ]] || return 4
     _watch_validate_admission_json "$watch_admission" "$repo" "$version" "$sha" || return 4
     mkdir -p -- "$_WATCH_STATE_DIR/watch-attempts" "$_WATCH_STATE_DIR/watch-artifacts" || return 4
     [[ ! -L "$_WATCH_STATE_DIR/watch-attempts" && ! -L "$_WATCH_STATE_DIR/watch-artifacts" ]] || return 4
@@ -2549,12 +2571,12 @@ _watch_launch_attempt() (
         --arg sha "$sha" --arg directory "${directory##*/}" --arg resume "$resume" --arg timestamp "$timestamp" \
         --argjson attempt "$attempt" --argjson now "$now" --argjson isolate_source "$isolate_source" \
         --argjson admission "$watch_admission" --argjson parallel_jobs "$parallel_jobs" \
-        --argjson prerelease "$prerelease" '
+        --argjson prerelease "$prerelease" --argjson draft "$draft" '
         del(.pending[$id]) | .runs[$id] = $timestamp | .last_check = $timestamp |
         .attempts[$id] = {attempt:$attempt,attempt_id:$directory,tool:$tool,repo:$repo,version:$version,
             head_sha:$sha,status:"running",started_epoch:$now,next_retry_at:null,resume_run_id:$resume,
             isolate_source:$isolate_source,watch_admission:$admission,parallel_jobs:$parallel_jobs,
-            prerelease_requested:$prerelease}
+            prerelease_requested:$prerelease,draft_requested:$draft}
     ' <<< "$state") || return 4
     _watch_save_triggered "$state" || return 4
     local fallback_log="$_WATCH_STATE_DIR/fallback-${run_id}.log"
@@ -2570,7 +2592,7 @@ _watch_launch_attempt() (
         # Close in the background supervisor too, before invoking the worker
         # subshell; otherwise that waiting supervisor would retain the mutex.
         _watch_release_lock
-        _watch_run_attempt "$run_id" "$attempt" "$directory" "$tool" "$version" "$sha" "$output" "$resume" "$attempt_fd" "$isolate_source" "$watch_admission" "$parallel_jobs" "$prerelease"
+        _watch_run_attempt "$run_id" "$attempt" "$directory" "$tool" "$version" "$sha" "$output" "$resume" "$attempt_fd" "$isolate_source" "$watch_admission" "$parallel_jobs" "$prerelease" "$draft"
     ) >> "$fallback_log" 2>&1 &
     log_info "Fallback started (PID: $!, attempt: $attempt, log: $fallback_log)"
 )
@@ -3158,6 +3180,7 @@ _watch_iteration() {
         if [[ "$ref" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.+-][0-9A-Za-z.+-]*)?$ ]]; then
             fallback_args=(--version "$ref")
             $_WATCH_PRERELEASE && fallback_args+=(--prerelease)
+            $_WATCH_DRAFT && fallback_args+=(--draft)
         fi
 
         if ! $auto_fallback; then
@@ -3188,6 +3211,10 @@ _watch_iteration() {
             # their original false selection; it cannot authorize a new mode.
             log_warn "Run $run_id retains a different prerelease selection; repeat the original watch options or recover manually"
             continue
+        elif [[ "$bound_record" != null ]] && ! jq -e --argjson requested "$_WATCH_DRAFT" \
+                '(.draft_requested // false) == $requested' <<< "$bound_record" >/dev/null; then
+            log_warn "Run $run_id retains a different draft selection; repeat the original watch options or recover manually"
+            continue
         elif ! workflow_event=$(_act_workflow_event_plan_json "$tool_name" "$ref"); then
             log_warn "Run $run_id has invalid workflow replay configuration; automatic fallback withheld"
             continue
@@ -3217,11 +3244,11 @@ _watch_iteration() {
             if ! $dry_run && [[ "$record" == null && "$pending_record" == null ]]; then
                 state=$(jq -c --arg id "$run_id" --arg tool "$tool_name" --arg repo "$repo" \
                     --arg version "$ref" --arg sha "$sha" --argjson now "$now" --slurpfile admission /dev/fd/3 \
-                    --argjson prerelease "$_WATCH_PRERELEASE" '
+                    --argjson prerelease "$_WATCH_PRERELEASE" --argjson draft "$_WATCH_DRAFT" '
                     .pending[$id] = {tool:$tool,repo:$repo,version:$version,head_sha:$sha,
                         isolate_source:true,queued_epoch:$now,workflow_event:$admission[0].workflow_event,
                         workflow_id:$admission[0].workflow_id,workflow_path:$admission[0].workflow_path,
-                        run_attempt:$admission[0].run_attempt,prerelease_requested:$prerelease}' \
+                        run_attempt:$admission[0].run_attempt,prerelease_requested:$prerelease,draft_requested:$draft}' \
                         <<< "$state" 3<<< "$watch_admission") || return 4
                 _watch_save_triggered "$state" || return 4
             fi
@@ -3246,7 +3273,7 @@ _watch_iteration() {
                 return 4
             fi
             log_info "Starting fallback for $tool_name (run $run_id, attempt $attempt)..."
-            _watch_launch_attempt "$run_id" "$tool_name" "$repo" "$ref" "$sha" "$attempt" "$resume" "$isolate_source" "$watch_admission" "$_WATCH_PARALLEL_JOBS" "$_WATCH_PRERELEASE" || return $?
+            _watch_launch_attempt "$run_id" "$tool_name" "$repo" "$ref" "$sha" "$attempt" "$resume" "$isolate_source" "$watch_admission" "$_WATCH_PARALLEL_JOBS" "$_WATCH_PRERELEASE" "$_WATCH_DRAFT" || return $?
             state=$(_watch_load_triggered) || return 4
             triggered_count=$((triggered_count + 1))
             active_count=$((active_count + 1))
@@ -3272,7 +3299,7 @@ cmd_watch() {
     local _WATCH_MAX_ATTEMPTS=3 _WATCH_RETRY_DELAY=60
     local _WATCH_MAX_CONCURRENT=2 _WATCH_DEFERRED_COUNT=0
     local _WATCH_CONFIRM_POLLS=1 _WATCH_CONFIRMING_COUNT=0 _WATCH_PREVIEW_SAMPLES=""
-    local _WATCH_PARALLEL_JOBS=1 _WATCH_PRERELEASE=false
+    local _WATCH_PARALLEL_JOBS=1 _WATCH_PRERELEASE=false _WATCH_DRAFT=false
     local interval=$_WATCH_DEFAULT_INTERVAL
     local daemon_mode=false
     # The global --dry-run (dsr -n watch) never starts a fallback either.
@@ -3295,6 +3322,10 @@ cmd_watch() {
                 ;;
             --prerelease)
                 _WATCH_PRERELEASE=true
+                shift
+                ;;
+            --draft)
+                _WATCH_DRAFT=true
                 shift
                 ;;
             --parallel|-p)
@@ -3355,6 +3386,7 @@ OPTIONS:
     --auto-fallback        Start `dsr fallback` for each throttled release run
     --confirm-polls <N>    Require 1-32 consecutive stalled polls (default: 1)
     --prerelease           Require prerelease publication for automatic fallbacks
+    --draft                Keep verified automatic releases as drafts for review
     --max-attempts <N>     Maximum fallback attempts per run (1-10, default: 3)
     --retry-delay <sec>    Initial retry cooldown (1-3600, default: 60)
     --max-concurrent <N>   Active watcher fallbacks at once (1-32, default: 2)
@@ -3390,8 +3422,8 @@ BEHAVIOR:
       retain the bound recorded when they were started
     - --prerelease passes an explicit publication choice to fallback; version
       suffixes do not select it. Report-only and dry-run modes start no workers
-    - Deferred runs and retries retain their original prerelease selection;
-      repeat that choice after restart, or recover the release manually
+    - Deferred runs and retries retain their original --draft and --prerelease
+      choices. Repeat them after restart, or recover the release manually
     - Never replays successful, interrupted, or unknown-outcome attempts
     - --once uses the same lock and recovery state as continuous mode
     - Uses jittered intervals to avoid thundering herd
@@ -3410,6 +3442,7 @@ EXAMPLES:
     dsr watch --auto-fallback --max-concurrent 2 --jobs 4
                                       Up to 2 releases, 4 target builds each
     dsr watch --auto-fallback --prerelease   Publish automatic prereleases
+    dsr watch --auto-fallback --draft        Stage releases for review
     dsr watch --once                  Single check and exit
     dsr watch --dry-run --auto-fallback   Show which fallbacks would start
     dsr watch --interval 300          Poll every five minutes
@@ -3536,6 +3569,7 @@ EOF
                 --argjson confirming "$_WATCH_CONFIRMING_COUNT" \
                 --argjson parallel_jobs "$_WATCH_PARALLEL_JOBS" \
                 --argjson prerelease "$_WATCH_PRERELEASE" \
+                --argjson draft "$_WATCH_DRAFT" \
                 --argjson deferred "$_WATCH_DEFERRED_COUNT" '
                 (if length == 1 and (.[0] == null or (.[0] | type == "object"))
                  then .[0] else error("exactly one watcher state required") end) as $state |
@@ -3545,7 +3579,7 @@ EOF
                      active_attempts:([($state.attempts // {})[] |
                         select(.status == "starting" or .status == "running")] | length)}
                  else {mode:$mode, iterations:$iterations, triggered_state:$state} end) +
-                {parallel_jobs:$parallel_jobs,prerelease_requested:$prerelease,
+                {parallel_jobs:$parallel_jobs,prerelease_requested:$prerelease,draft_requested:$draft,
                  confirm_polls:$confirm_polls,awaiting_confirmation:$confirming} |
                 if $error == "" then . else . + {error:$error} end' <<< "$state"); then
             result=4
@@ -14923,8 +14957,8 @@ EOF
         # Replacement objects must not reinterpret the observed workflow SHA.
         export GIT_NO_REPLACE_OBJECTS=1
     fi
-    if $keep_draft && { $build_only || $watch_admission_set; }; then
-        log_error "--draft requires a manual release pipeline; it conflicts with --build-only and --watch-admission"
+    if $keep_draft && $build_only; then
+        log_error "--draft requires a release pipeline; it conflicts with --build-only"
         return 4
     fi
     if $watch_admission_set && { ! $expected_sha_set || $build_only; }; then

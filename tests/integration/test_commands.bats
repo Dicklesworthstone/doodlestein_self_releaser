@@ -1362,7 +1362,7 @@ case "$1" in
         # real arguments supply invocation identity; no watcher state is read
         # or manufactured by the fixture.
         tool="$4"; shift 4
-        version="" source="" output="" admission="" parallel_jobs=1 prerelease=false
+        version="" source="" output="" admission="" parallel_jobs=1 prerelease=false draft=false
         while (($#)); do
             case "$1" in
                 --version) version="$2"; shift 2 ;;
@@ -1371,6 +1371,7 @@ case "$1" in
                 --watch-admission) admission="$2"; shift 2 ;;
                 --jobs) parallel_jobs="$2"; shift 2 ;;
                 --prerelease) prerelease=true; shift ;;
+                --draft) draft=true; shift ;;
                 --isolate-source|--resume=*) shift ;;
                 *) exit 99 ;;
             esac
@@ -1378,13 +1379,16 @@ case "$1" in
         rc="${DSR_WATCH_FIXTURE_STATUS:-0}"
         receipt=$(jq -nc --arg tool "$tool" --arg version "$version" --arg sha "$source" \
             --arg output "$output" --arg run "$DSR_RUN_ID" --argjson admission "$admission" --argjson rc "$rc" \
-            --argjson parallel_jobs "$parallel_jobs" --argjson prerelease "$prerelease" '
+            --argjson parallel_jobs "$parallel_jobs" --argjson prerelease "$prerelease" --argjson draft "$draft" '
             {command:"fallback",status:(if $rc == 0 then "success" elif $rc == 1 then "partial" else "error" end),
              exit_code:$rc,details:{tool:$tool,repo:$admission.repo,version:$version,expected_sha:$sha,
                output_dir:$output,run_id:$run,build_only:false,watch_admission:$admission,parallel_jobs:$parallel_jobs,
-               prerelease_requested:$prerelease,prerelease:$prerelease,
+               prerelease_requested:$prerelease,prerelease:$prerelease,draft_requested:$draft,
                phase:(if $rc == 0 then "complete" else "build" end),
-               phases:{release:(if $rc == 0 then "success" else "blocked" end)}}}') || exit 99
+               phases:{release:(if $rc == 0 then "success" else "blocked" end)}}} |
+            if .details.phases.release == "success" then .details.release =
+                {repo:$admission.repo,tag:$version,id:9,draft:$draft,prerelease:$prerelease}
+            else . end') || exit 99
         case "${DSR_WATCH_FIXTURE_RECEIPT:-valid}" in
             empty) exit "$rc" ;;
             malformed) printf '{broken\n'; exit "$rc" ;;
@@ -1403,12 +1407,15 @@ case "$1" in
             missing-prerelease) receipt=$(jq 'del(.details.prerelease_requested)' <<< "$receipt") ;;
             string-prerelease) receipt=$(jq '.details.prerelease_requested |= tostring' <<< "$receipt") ;;
             stable-publication) receipt=$(jq '.details.prerelease=false' <<< "$receipt") ;;
-            observed-prerelease) receipt=$(jq '.details.prerelease=true' <<< "$receipt") ;;
+            observed-prerelease) receipt=$(jq '.details.prerelease=true | .details.release.prerelease=true' <<< "$receipt") ;;
+            wrong-visibility) receipt=$(jq '.details.release.draft |= not' <<< "$receipt") ;;
+            wrong-release-tag) receipt=$(jq '.details.release.tag = "v2.0.0"' <<< "$receipt") ;;
             wrong-exit) receipt=$(jq '.exit_code += 1' <<< "$receipt") ;;
             wrong-status) receipt=$(jq '.status="error"' <<< "$receipt") ;;
             unpublished) receipt=$(jq '.details.phases.release="blocked"' <<< "$receipt") ;;
             build-only) receipt=$(jq '.details.build_only=true' <<< "$receipt") ;;
-            post-publication-error) receipt=$(jq '.details.phase="lock" | .details.phases.release="success"' <<< "$receipt") ;;
+            post-publication-error) receipt=$(jq '.details |= (.phase="lock" | .phases.release="success" |
+                .release={repo,tag:.version,id:9,draft:.draft_requested,prerelease})' <<< "$receipt") ;;
             valid) ;;
             *) exit 99 ;;
         esac
@@ -1670,11 +1677,13 @@ cmd_release() {
     printf 'published\n' >> "$TEST_TMPDIR/release.calls" || return 4
     act_get_local_path ntm > "$TEST_TMPDIR/release-source" || return 4
     printf '%s\0' "$@" >> "$TEST_TMPDIR/release.args" || return 4
-    local prerelease=false argument
-    for argument in "$@"; do [[ "$argument" != --prerelease ]] || prerelease=true; done
-    jq -nc --argjson prerelease "$prerelease" '
+    local prerelease=false draft=false argument
+    for argument in "$@"; do
+        case "$argument" in --prerelease) prerelease=true ;; --draft) draft=true ;; esac
+    done
+    jq -nc --argjson prerelease "$prerelease" --argjson draft "$draft" '
         {command:"release",status:"success",exit_code:0,
-         details:{repo:"Dicklesworthstone/ntm",tag:"v1.2.3",release_id:9,draft:false,prerelease:$prerelease}}'
+         details:{repo:"Dicklesworthstone/ntm",tag:"v1.2.3",release_id:9,draft:$draft,prerelease:$prerelease}}'
 }
 cmd_fallback "$@"
 EOF
@@ -2587,13 +2596,13 @@ PY
 # execute unchanged. Faults alter only the child's result channel.
 _watch_refuse_completion_receipt() {
     local mode="$1" child_status="${2:-0}" check_json attempt directory
-    local -a prerelease_args=()
-    [[ "${3:-false}" != true ]] || prerelease_args=(--prerelease)
+    local -a publication_args=()
+    case "${3:-}" in true) publication_args=(--prerelease) ;; draft) publication_args=(--draft) ;; esac
     harness_create_config
     _watch_configure_ntm
     check_json=$(_watch_run_json)
     DSR_WATCH_FIXTURE_RECEIPT="$mode" DSR_WATCH_FIXTURE_STATUS="$child_status" \
-        run _routing_watch "$check_json" --auto-fallback --retry-delay 1 ${prerelease_args[@]+"${prerelease_args[@]}"}
+        run _routing_watch "$check_json" --auto-fallback --retry-delay 1 ${publication_args[@]+"${publication_args[@]}"}
     assert_equal 0 "$status"
     _watch_completed
     attempt=$(jq -r '.attempts["12345"].attempt_id' "$DSR_STATE_DIR/triggered.json")
@@ -2601,7 +2610,7 @@ _watch_refuse_completion_receipt() {
     cp "$directory/result.json" "$TEST_TMPDIR/retained-result.json"
     cp "$directory/completion.json" "$TEST_TMPDIR/retained-completion.json"
 
-    run _routing_watch "$check_json" --auto-fallback --retry-delay 1 ${prerelease_args[@]+"${prerelease_args[@]}"}
+    run _routing_watch "$check_json" --auto-fallback --retry-delay 1 ${publication_args[@]+"${publication_args[@]}"}
     assert_equal 0 "$status"
     assert_equal blocked "$(jq -r '.attempts["12345"].status' "$DSR_STATE_DIR/triggered.json")"
     jq -e --argjson rc "$child_status" '.attempts["12345"] |
@@ -2885,7 +2894,7 @@ jq -nc --arg tool "$tool" --arg version "$version" --arg sha "$source" \
     {command:"fallback",status:"error",exit_code:6,
      details:{tool:$tool,repo:$admission.repo,version:$version,expected_sha:$sha,
        output_dir:$output,run_id:$run,build_only:false,watch_admission:$admission,parallel_jobs:$parallel_jobs,
-       prerelease_requested:$prerelease,prerelease:$prerelease,
+       prerelease_requested:$prerelease,prerelease:$prerelease,draft_requested:false,
        phase:"build",phases:{release:"blocked"}}}' || exit 99
 exit 6
 EOF
@@ -4180,7 +4189,8 @@ _watch_prerelease_retry() {
     assert_equal 0 "$status"
     _watch_completed
     directory="$DSR_STATE_DIR/watch-attempts/$(jq -r '.attempts["12345"].attempt_id' "$DSR_STATE_DIR/triggered.json")"
-    jq 'del(.attempts["12345"].prerelease_requested)' "$DSR_STATE_DIR/triggered.json" > "$TEST_TMPDIR/legacy-journal.json"
+    jq 'del(.attempts["12345"].prerelease_requested, .attempts["12345"].draft_requested)' \
+        "$DSR_STATE_DIR/triggered.json" > "$TEST_TMPDIR/legacy-journal.json"
     mv "$TEST_TMPDIR/legacy-journal.json" "$DSR_STATE_DIR/triggered.json"
     cp "$directory/result.json" "$TEST_TMPDIR/legacy-result.json"
     cp "$directory/completion.json" "$TEST_TMPDIR/legacy-completion.json"
@@ -4192,10 +4202,15 @@ _watch_prerelease_retry() {
     assert_equal 0 "$status"
     [[ "$stderr" == *"different prerelease selection"* ]]
     cmp "$TEST_TMPDIR/reconciled-journal.json" "$DSR_STATE_DIR/triggered.json"
+    run --separate-stderr _routing_watch "$check_json" --auto-fallback --retry-delay 1 --draft
+    assert_equal 0 "$status"
+    [[ "$stderr" == *"different draft selection"* ]]
+    cmp "$TEST_TMPDIR/reconciled-journal.json" "$DSR_STATE_DIR/triggered.json"
     run _routing_watch "$check_json" --auto-fallback --retry-delay 1
     assert_equal 0 "$status"
     _watch_completed
-    jq -e '.attempts["12345"] | .attempt == 2 and .prerelease_requested == false' "$DSR_STATE_DIR/triggered.json"
+    jq -e '.attempts["12345"] | .attempt == 2 and .prerelease_requested == false and .draft_requested == false' \
+        "$DSR_STATE_DIR/triggered.json"
     cmp "$TEST_TMPDIR/legacy-result.json" "$directory/result.json"
     cmp "$TEST_TMPDIR/legacy-completion.json" "$directory/completion.json"
     jq -Rse 'split("\u0000") | index("--prerelease") == null' "$TEST_TMPDIR/fallback.args"
@@ -4232,6 +4247,67 @@ _watch_prerelease_retry() {
 
 @test "watch prerelease refuses stable publication when prerelease was requested" {
     _watch_refuse_completion_receipt stable-publication 0 true
+}
+
+@test "watch draft stages a prerelease through isolated fallback and records the verified release" {
+    _watch_isolated_pipeline_fixture
+    local observation directory
+    observation=$(_watch_run_json "$DSR_WATCH_PINNED_SHA")
+    run --separate-stderr _routing_watch "$observation" --auto-fallback --draft --prerelease --dry-run
+    assert_equal 0 "$status"
+    jq -e '.details.draft_requested == true and .details.prerelease_requested == true' <<< "$output"
+    [[ "$stderr" == *"Would trigger fallback for ntm --version v1.2.3 --prerelease --draft"* ]]
+    [[ ! -e "$TEST_TMPDIR/fallback.args" && ! -e "$DSR_STATE_DIR/triggered.json" ]]
+    run _routing_watch "$observation" --auto-fallback --draft --prerelease
+    assert_equal 0 "$status"
+    _watch_completed
+    directory="$DSR_STATE_DIR/watch-attempts/$(jq -r '.attempts["12345"].attempt_id' "$DSR_STATE_DIR/triggered.json")"
+    jq -Rse 'split("\u0000") | index("--draft") != null and index("--prerelease") != null' "$TEST_TMPDIR/release.args"
+    jq -e '.details.draft_requested == true and .details.release ==
+        {repo:"Dicklesworthstone/ntm",tag:"v1.2.3",id:9,draft:true,prerelease:true}' "$directory/result.json"
+    jq -e '.exit_code == 0 and .result_status == "valid"' "$directory/completion.json"
+    run _routing_watch "$observation" --auto-fallback
+    assert_equal 0 "$status"
+    jq -e '.attempts["12345"] | .draft_requested == true and .status == "succeeded" and
+        .release == {repo:"Dicklesworthstone/ntm",tag:"v1.2.3",id:9,draft:true,prerelease:true}' "$DSR_STATE_DIR/triggered.json"
+    assert_equal 1 "$(wc -l < "$TEST_TMPDIR/release.calls" | tr -d ' ')"
+}
+
+@test "watch draft refuses a public result for a staged release" {
+    _watch_refuse_completion_receipt wrong-visibility 0 draft
+}
+
+@test "watch draft refuses a release receipt for another tag" {
+    _watch_refuse_completion_receipt wrong-release-tag 0 draft
+}
+
+@test "watch draft keeps waiting and failed candidates private across a restart" {
+    harness_create_config
+    _watch_configure_ntm
+    local observations status_first
+    observations=$(_watch_multiple_runs_json | jq '.details.throttled |= .[:2]')
+    DSR_WATCH_FIXTURE_WAIT="$TEST_TMPDIR/finish-child" DSR_WATCH_FIXTURE_STATUS=6 \
+        run _routing_watch "$observations" --auto-fallback --draft --max-concurrent 1 --retry-delay 1
+    status_first=$status
+    touch "$TEST_TMPDIR/finish-child"
+    assert_equal 0 "$status_first"
+    _watch_completed
+    run _routing_watch '{"details":{"throttled":[]}}' --retry-delay 1
+    assert_equal 0 "$status"
+    jq -e '.pending["12346"].draft_requested and (.attempts["12345"] |
+        .draft_requested and .status == "failed")' "$DSR_STATE_DIR/triggered.json"
+    cp "$DSR_STATE_DIR/triggered.json" "$TEST_TMPDIR/draft-journal.json"
+    sleep 1
+    run _routing_watch "$observations" --auto-fallback --retry-delay 1
+    assert_equal 0 "$status"
+    cmp "$TEST_TMPDIR/draft-journal.json" "$DSR_STATE_DIR/triggered.json"
+    run _routing_watch "$observations" --auto-fallback --draft --retry-delay 1
+    assert_equal 0 "$status"
+    _watch_completed 12345
+    _watch_completed 12346
+    jq -e '.pending == {} and .attempts["12345"].attempt == 2 and .attempts["12346"].attempt == 1 and
+        all(.attempts[]; .draft_requested == true)' "$DSR_STATE_DIR/triggered.json"
+    jq -Rse 'split("\u0000") | map(select(. == "--draft")) | length == 3' "$TEST_TMPDIR/fallback.args"
 }
 
 @test "watch recovery refuses source identity changes and legacy unknown outcomes" {
