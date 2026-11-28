@@ -10256,8 +10256,10 @@ USAGE:
     dsr release verify <tool> <version>   (verify existing release)
     dsr release dispatch --outbox <file> (recover a saved downstream handoff)
     dsr release checksums <action> [options]
+    dsr release build-plan --plan <file> --output-dir <dir> [--jobs N] [--dry-run]
 
 SUBCOMMANDS:
+    build-plan  Run or resume a pinned multi-host build and assemble its release bundle
     verify    Verify release assets against build manifest
     dispatch  Inspect or resume the saved downstream delivery outbox
     checksums Audit release bytes, synchronize downstream checksums, or recover delivery
@@ -21893,6 +21895,20 @@ main() {
         release)
             # Check for subcommand
             case "${1:-}" in
+                build-plan)
+                    shift
+                    if ! command -v python3 >/dev/null; then
+                        log_error "release build-plan requires Python 3"
+                        if $JSON_MODE; then
+                            json_envelope release-build-plan error 3 '{"error":"Python 3 is required","publishable":false}'
+                        fi
+                        return 3
+                    fi
+                    # Keep the coordinator at the public PID so it owns both
+                    # its workers and cancellation through the installed CLI.
+                    DRY_RUN="$DRY_RUN" BASH_ENV='' ENV='' exec bash "$SCRIPT_DIR/src/release_builds.sh" \
+                        _cli "$JSON_MODE" "$DSR_VERSION" "$@"
+                    ;;
                 checksums)
                     shift
                     cmd_release_checksums "$@"

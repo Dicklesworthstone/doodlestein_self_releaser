@@ -16,6 +16,7 @@ _rbuild_execute() {
         DSR_PLATFORM_PATTERN="$(dsr_platform_pattern)" \
         python3 - "$_RELEASE_BUILDS_DIR" "$@" <<'PY'
 import argparse
+import datetime
 import fcntl
 import hashlib
 import json
@@ -327,6 +328,25 @@ def validate(value):
     return value
 
 module = Path(sys.argv[1])
+options = sys.argv[2:]
+public_cli = options[:1] == ["_cli"] and len(options) >= 3
+json_mode = public_cli and options[1] == "true"
+if public_cli:
+    cli_version = options[2]
+    options = options[3:]
+started_at = datetime.datetime.now(datetime.timezone.utc)
+started = time.monotonic()
+
+def emit(receipt):
+    if json_mode:
+        code = receipt["exit_code"]
+        receipt = dict(command="release-build-plan", tool="dsr", version=cli_version,
+                       status="success" if code == 0 else "partial" if receipt["status"] == "incomplete" else "error",
+                       exit_code=code, details=receipt, run_id=str(uuid.uuid4()),
+                       started_at=started_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                       duration_ms=int((time.monotonic() - started) * 1000))
+    sys.stdout.buffer.write(canonical(receipt))
+
 active = {}
 interrupted = False
 lockfd = None
@@ -1129,16 +1149,22 @@ try:
     class Parser(argparse.ArgumentParser):
         def error(self, message):
             raise Failure(message, 4)
-    parser = Parser(description="Run pinned DSR/xwin jobs, resume completed builds, and assemble a release. No publication.")
+        def print_help(self, file=None):
+            if json_mode:
+                emit(dict(status="help", exit_code=0, help=self.format_help(), publishable=False))
+            else:
+                super().print_help(file)
+    parser = Parser(prog="dsr release build-plan" if public_cli else None, allow_abbrev=not public_cli,
+                    description="Run pinned DSR/xwin/import jobs, resume verified builds, and assemble a local release bundle.")
     parser.add_argument("--plan", required=True)
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--admission-timeout", type=int, default=900)
-    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--dry-run", "-n", action="store_true")
     # argparse otherwise accepts repeated flags and silently keeps the last one.
-    flags = [a.split("=", 1)[0] for a in sys.argv[2:] if a.startswith("--")]
+    flags = [a.split("=", 1)[0] for a in options if a.startswith("--")]
     require(len(flags) == len(set(flags)), "repeated build-plan option", 4)
-    args = parser.parse_args(sys.argv[2:])
+    args = parser.parse_args(options)
     require(integer(args.jobs, 1, 32), "jobs must be 1..32", 4)
     require(integer(args.admission_timeout, 1, 86400), "admission-timeout must be 1..86400 seconds", 4)
     root = path(args.output_dir)
@@ -1147,9 +1173,9 @@ try:
     plan_hash = hashlib.sha256(canonical(plan)).hexdigest()
     require(os.environ.get("DRY_RUN", "false") in ("true", "false"), "invalid DRY_RUN", 4)
     if args.dry_run or os.environ.get("DRY_RUN") == "true":
-        print(canonical({"kind": "dsr-release-builds", "status": "planned", "exit_code": 0, "dry_run": True,
-                         "publishable": False, "plan": plan, "plan_sha256": plan_hash, "jobs": args.jobs,
-                         "admission_timeout": args.admission_timeout}).decode(), end="")
+        emit({"kind": "dsr-release-builds", "status": "planned", "exit_code": 0, "dry_run": True,
+              "publishable": False, "plan": plan, "plan_sha256": plan_hash, "jobs": args.jobs,
+              "admission_timeout": args.admission_timeout})
         sys.exit(0)
     require(sys.platform.startswith("linux"), "build-plan execution requires Linux", 3)
     for tool in ("bash", "jq", "flock", "sha256sum"):
@@ -1168,7 +1194,7 @@ try:
                 refusal.get("reason_code") == "RCH_REQUIRED_NATIVE_UNAVAILABLE" and
                 all(job["driver"] == "import" for job in plan["builds"])):
             sys.stderr.buffer.write(policy.stderr)
-            sys.stdout.buffer.write(policy.stdout)
+            emit(refusal)
             sys.exit(policy.returncode)
     plain(root.parent, "dir")
     root.mkdir(mode=0o700, exist_ok=True)
@@ -1337,13 +1363,13 @@ try:
         require(bundle.get("status") == "verified" and bundle.get("publishable") is True, "collector did not verify the build set")
         result.update(bundle=bundle, build_set=str(root / "build-set.json"), build_set_sha256=digest(root / "build-set.json"))
     require(not interrupted, "build-plan execution interrupted", 5)
-    print(canonical(result).decode(), end="")
+    emit(result)
     sys.exit(result["exit_code"])
 except (Failure, OSError, ValueError, TypeError, KeyError) as error:
     code = getattr(error, "code", 7)
     print("[release-builds] " + str(error), file=sys.stderr)
-    print(canonical({"kind": "dsr-release-builds", "status": "error", "exit_code": code,
-                     "publishable": False, "error": str(error)}).decode(), end="")
+    emit({"kind": "dsr-release-builds", "status": "error", "exit_code": code,
+          "publishable": False, "error": str(error)})
     sys.exit(code)
 finally:
     # Only this invocation's owned process groups are signaled. Retain the

@@ -84,10 +84,10 @@ this command does not rewrite a repository's release contract to admit a subset.
 ```
 
 ```bash
-bash src/release_builds.sh --plan /srv/release-plan.json \
+dsr release build-plan --plan /srv/release-plan.json \
   --output-dir /srv/release-run --jobs 2 --dry-run
 
-bash src/release_builds.sh --plan /srv/release-plan.json \
+dsr release build-plan --plan /srv/release-plan.json \
   --output-dir /srv/release-run --jobs 2 > /srv/build-result.json
 ```
 

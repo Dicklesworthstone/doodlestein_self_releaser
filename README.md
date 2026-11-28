@@ -1092,6 +1092,13 @@ dsr release dispatch --outbox /absolute/path/state.json          # Recover unfin
 dsr --dry-run release --repo ntm --version v1.2.3   # Show the exact upload plan, change nothing
 ```
 
+To build a matrix across machines before publication, run
+`dsr release build-plan --plan /srv/release-plan.json --output-dir /srv/release-run --jobs 2`.
+The plan can combine native builds, pinned Windows cross-builds and existing
+manifests. Add `--dry-run` to inspect the matrix. Rerun the same command to
+reuse verified jobs and collect the complete bundle. See the
+[build-plan format and recovery examples](docs/RELEASE_BUILDS.md).
+
 New ordinary releases stay private until every selected artifact, checksum,
 and metadata sidecar matches the complete remote inventory. DSR then publishes
 the original release ID and verifies it again before running post-release

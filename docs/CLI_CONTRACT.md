@@ -2512,6 +2512,19 @@ concurrent privileged mutation.
 
 ---
 
+### `dsr release build-plan`
+
+`dsr release build-plan --plan FILE --output-dir DIR [--jobs N] [--admission-timeout SECONDS]`
+executes a reviewed multi-host matrix and collects its release bundle locally.
+Use absolute paths. `--dry-run` validates and normalizes the plan without
+starting jobs or creating the run directory. Repeating a live command with the
+same plan and directory revalidates retained jobs before retrying unfinished
+work. The default output is the build coordinator's JSON receipt. With
+`--json`, the `release-build-plan` envelope carries that receipt in `details`.
+An incomplete matrix returns exit 1, identifies failed jobs, and withholds
+the bundle. A verified result includes the collected manifest path and hash.
+See [release build plans](RELEASE_BUILDS.md) for driver configuration and limits.
+
 ### `dsr release formulas`
 
 `dsr release formulas TOOL VERSION` updates package recipes from a published

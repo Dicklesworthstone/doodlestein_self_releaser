@@ -230,6 +230,64 @@ print(json.dumps(response))
         value = json.loads(proc.stdout)
         check('one JSON envelope agrees with process exit', value['exit_code']==expected)
         return value
+    def public_cli_cases():
+        public_env = dict(fixture_env, HOME=str(work / "public-home"),
+                          DSR_STATE_DIR=str(work / "cli-state"), DSR_CACHE_DIR=str(work / "cli-cache"),
+                          DSR_CONFIG_DIR=str(work / "cli-config"), RCH_REQUIRE_REMOTE="1")
+        def cli(argv, code, status):
+            proc = subprocess.run([str(root / "dsr"), *argv], env=public_env, capture_output=True, timeout=45)
+            if proc.returncode != code:
+                raise AssertionError((argv, proc.returncode, proc.stderr.decode(), proc.stdout.decode()))
+            envelope = json.loads(proc.stdout)
+            check("public CLI returns one matching " + status + " envelope",
+                  envelope["command"] == "release-build-plan" and envelope["status"] == status and
+                  envelope["exit_code"] == envelope["details"]["exit_code"] == code)
+            return envelope["details"]
+
+        route = ["release", "build-plan"]
+        dest = work / "public-output"
+        args = ["--plan", str(planfile), "--output-dir", str(dest)]
+        events_before = trace.read_bytes() if trace.exists() else b""
+        check("help describes the installed command", "dsr release build-plan" in
+              cli(route + ["--help", "--json"], 0, "success")["help"])
+        before = cli(["--dry-run", "--json", *route, *args], 0, "success")
+        after = cli([*route, *args, "--dry-run", "--json"], 0, "success")
+        check("global and trailing dry runs describe the same three jobs without starting work",
+              before == after and len(before["plan"]["builds"]) == 3 and not before["publishable"] and
+              not dest.exists() and (trace.read_bytes() if trace.exists() else b"") == events_before)
+        check("required-remote refusal retains its diagnostic before starting workers",
+              cli([*route, *args, "--json"], 4, "error")["reason_code"] == "RCH_REQUIRED_NATIVE_UNAVAILABLE"
+              and not dest.exists())
+        cli([*route, *args, "--jobs", "0", "--json"], 4, "error")
+
+        # Use a successful driver fixture to produce an actual pinned manifest
+        # and payload. From here on the public CLI uses only the import driver.
+        producer = native("public-native", "linux/amd64")
+        single = dict(plan, required_targets=producer["targets"], builds=[producer])
+        source_plan = work / "public-source.json"
+        encode(source_plan, single)
+        built = run(work / "public-producer", selected=source_plan)
+        shard = read(Path(built["build_set"]))["builds"][0]
+        delivered = work / "public-delivery.json"
+        import_plan = work / "public-import.json"
+        encode(import_plan, dict(single, builds=[dict(shard, driver="import", manifest=str(delivered))]))
+        args = [*route, "--plan", str(import_plan), "--output-dir", str(dest), "--json"]
+        partial = cli(args, 1, "partial")
+        check("missing delivery withholds the bundle", partial["failed_builds"] == [producer["id"]] and
+              not partial["publishable"] and not (dest / "bundle/release").exists())
+        shutil.copyfile(shard["manifest"], delivered)
+        complete = cli(args, 0, "success")
+        check("delivering the selected manifest resumes through local bundle admission",
+              complete["publishable"] and sha(Path(complete["bundle"]["manifest"])) == complete["bundle"]["manifest_sha256"])
+        check("verified imports can be reused through the installed command",
+              cli(args, 0, "success")["bundle"] == complete["bundle"])
+
+    if os.environ.get("DSR_TEST_PUBLIC_BUILD_PLAN_ONLY") == "1":
+        public_cli_cases()
+        print(f"Public build-plan CLI: {passes} passed", flush=True)
+        shutil.rmtree(work)
+        sys.exit(0)
+
     def supervisor_signal_cases():
         # The native compiler remains the explicit driver fixture above. Inject
         # real process signals at named filesystem boundaries in the unmodified
@@ -882,6 +940,7 @@ os.open, os.link = observe_open, publish_link
     check('pre-pinned imported builds need no compiler execution',trace.read_bytes()==before_trace)
     supervisor_deadline_cases()
     supervisor_signal_cases()
+    public_cli_cases()
     print(f'\nRelease build-plan execution: {passes} passed, 0 failed',flush=True)
 except Exception:
     print('Retained failing fixtures: '+str(work),file=sys.stderr)
