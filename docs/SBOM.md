@@ -325,9 +325,12 @@ Publication performs these gates in order:
    identical assets are reused; conflicting bytes, incomplete starter assets, or
    orphan signatures are hard failures. A complete aggregate with missing SBOMs
    is not silently repaired underneath its existing completeness claim.
-4. Upload missing individual SBOM documents. Re-download and validate every remote
-   document, recheck local evidence and remote identities, then upload the aggregate
-   last. Proof IDs become fixed once their bytes have been verified.
+4. Before each missing document upload, read the bound release by ID and check its
+   visibility, repository identity and source tag again. If another publisher
+   promotes the draft or moves the tag between uploads, DSR stops with the files
+   already accepted. Re-download and validate every remote document, recheck local
+   evidence and remote identities, then upload the aggregate last. Proof IDs become
+   fixed once their bytes have been verified.
 5. Run the independent remote verifier against the frozen local manifest digest.
    Recheck local evidence and the final remote inventory before returning success.
 

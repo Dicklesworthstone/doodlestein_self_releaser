@@ -37,6 +37,8 @@ gh_upload_asset_named() (
     if [[ "$UPLOAD_MODE" == bad-receipt ]]; then printf '{}\n'; return; fi
     if [[ "$name" == a.tar.gz.sbom.* ]]; then
         case "$UPLOAD_MODE" in
+            published) jq '.draft = false' "$REMOTE/release.json" > "$REMOTE/promoted.json" &&
+                mv "$REMOTE/promoted.json" "$REMOTE/release.json" || return 8 ;;
             local-payload) printf changed >> "$ART/a.tar.gz" ;;
             local-proof) printf changed >> "$ART/b.tar.xz.sbom.spdx.json" ;;
             remote-payload) edit_inventory 'map(if .name == "a.tar.gz" then .digest = ("sha256:" + ("0"*64)) else . end)' ;;
@@ -205,13 +207,26 @@ check 'invalid receipt cannot publish aggregate' no_aggregate
 }
 
 publication_mutation_cases() {
-for mutation in local-payload local-proof remote-payload remote-extra tag; do
+for mutation in local-payload local-proof remote-payload remote-extra tag published; do
     new_publication "mutation-$mutation"
     UPLOAD_MODE="$mutation"
     capture publish
     check "$mutation during publication fails closed" nonzero "$status"
     check "$mutation blocks aggregate upload" no_aggregate
     check "$mutation emits no success JSON" no_success
+    if [[ "$mutation" == published || "$mutation" == tag ]]; then
+        check "$mutation withholds the second document after the first upload" \
+            test "$(cat "$CASE/uploads.log")" = a.tar.gz.sbom.spdx.json
+    fi
+    if [[ "$mutation" == published ]]; then
+        capture publish
+        check 'a now-public partial release requires consent on retry' test "$status" -eq 4
+        check 'unapproved retry preserves the completed upload' test "$(wc -l < "$CASE/uploads.log")" -eq 1
+        capture publish --allow-published
+        check 'explicit public-release consent permits the retry' test "$status" -eq 0
+        check 'approved retry reuses the first document and finishes publication' jq -e \
+            '.status == "verified" and .sbom_upload_attempts == 1 and .manifest_upload_attempted' "$CASE/stdout"
+    fi
 done
 new_publication replaced-proof
 LATE_MODE=proof-id

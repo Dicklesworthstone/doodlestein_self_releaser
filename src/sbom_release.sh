@@ -122,9 +122,15 @@ _sbr_release_for_tag() {
 # Freeze numeric repository/release identities, release mode, and the resolved
 # tag commit. Existing tags are required; this command never creates a tag.
 _sbr_context() {
-    local repo="$1" tag="$2" workdir="$3" repository release release_id commit status
+    local repo="$1" tag="$2" workdir="$3" release_id="${4:-}" repository release commit status
     repository=$(_sbr_api "repos/$repo") || return $?
-    release_id=$(_sbr_release_for_tag "$repo" "$tag" "$workdir") || return $?
+    if [[ -z "$release_id" ]]; then
+        release_id=$(_sbr_release_for_tag "$repo" "$tag" "$workdir") || return $?
+    else
+        # Per-document refreshes use the already resolved release ID. Re-listing
+        # the repository's release history for every file would add no ID proof.
+        [[ "$release_id" =~ ^[1-9][0-9]*$ ]] || return 4
+    fi
     release=$(_sbr_api "repos/$repo/releases/$release_id") || return $?
     if commit=$(_sbr_run gh_resolve_tag_sha "$repo" "$tag"); then :; else
         status=$?
@@ -649,6 +655,10 @@ sbom_publish_artifacts() (
         if [[ -n "$entries" ]]; then
             while IFS= read -r entry; do
                 name=$(jq -r '.name' <<< "$entry") || return 1
+                observed=$(_sbr_context "$repo" "$tag" "$workdir" "$release_id") || return $?
+                [[ "$observed" == "$context" ]] || {
+                    _sbom_log error "Release or tag changed before SBOM upload: $name"; return 7;
+                }
                 _sbom_selection_gate "$selection" "$selection_hash" || return $?
                 _sbr_upload_document "$upload_url" "$workdir/proofs/$name" "$entry" || return $?
                 upload_attempts=$((upload_attempts + 1))
