@@ -1463,8 +1463,8 @@ _rf_execute_locked() {
 # Exactly one result even on failure, preserving the process exit. No live API
 # response body or token is included in diagnostics.
 _rf_result() {
-    local _rf_result_stage="$1" _rf_result_grace="$2"
-    shift 2
+    local _rf_result_stage="$1" _rf_result_grace="$2" _rf_result_writer="$3"
+    shift 3
     local _rf_result_work _rf_result_rc=0 _rf_result_error='' _rf_result_start=$SECONDS
     local _rf_result_traps _rf_result_cancelled=false _rf_result_emit=0
     command -v jq >/dev/null || return 3
@@ -1495,14 +1495,24 @@ _rf_result() {
             '{kind:"dsr-release-finalization-result",status:"error",exit_code:$rc,error:$error,duration_seconds:$duration} |
              if $stage=="" then . else .+{stage:$stage} end' > "$_rf_result_work/envelope" || _rf_result_emit=$?
     fi
+    # Formatting the public receipt may take more than one subprocess. Keep
+    # its bytes private until signals observed during formatting are resolved.
+    if ! $_rf_result_cancelled && ((_rf_result_rc != 5 && _rf_result_emit == 0)); then
+        "$_rf_result_writer" "$_rf_result_work/envelope" > "$_rf_result_work/response" || _rf_result_emit=$?
+    fi
+    trap '' HUP INT TERM PIPE
     if $_rf_result_cancelled || ((_rf_result_rc == 5)); then
         _rf_result_rc=5
+        _rf_result_emit=0
         jq -nc --argjson duration "$((SECONDS-_rf_result_start))" --arg stage "$_rf_result_stage" \
             '{kind:"dsr-release-finalization-result",status:"error",exit_code:5,error:"Release finalization interrupted",duration_seconds:$duration} |
              if $stage=="" then . else .+{stage:$stage} end' > "$_rf_result_work/envelope" || _rf_result_emit=$?
+        if ((_rf_result_emit == 0)); then
+            "$_rf_result_writer" "$_rf_result_work/envelope" > "$_rf_result_work/response" || _rf_result_emit=$?
+        fi
     fi
     if ((_rf_result_emit == 0)); then
-        cat "$_rf_result_work/envelope" || _rf_result_emit=$?
+        cat "$_rf_result_work/response" || _rf_result_emit=$?
     fi
     rm -rf -- "$_rf_result_work"
     trap - HUP INT TERM PIPE
@@ -1511,7 +1521,7 @@ _rf_result() {
     return "$_rf_result_rc"
 }
 
-release_finalize() { _rf_result '' 8 _rf_execute "$@"; }
+release_finalize() { _rf_result '' 8 cat _rf_execute "$@"; }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     case "${1:-}" in

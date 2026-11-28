@@ -515,7 +515,7 @@ The existing finalizer can execute the input plan before collecting and publishi
 the selected outputs. Supply `--build-plan` as the first option:
 
 ```bash
-bash src/release_finalize.sh --build-plan /srv/release-plan.json \
+dsr release finalize --build-plan /srv/release-plan.json \
   --build-dir /srv/release-run --build-jobs 2 \
   --create-draft --require-signatures \
   --public-key /srv/keys/release.pub --secret-key /srv/keys/release.key

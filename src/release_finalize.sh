@@ -328,11 +328,13 @@ _rf_build_set_execute() {
 # The longer outer grace allows the build controller or the locked publication
 # phase to finish draining their own groups before this wrapper can exit.
 _rf_build_set_result() {
-    _rf_result build-set 11 _rf_build_set_execute "$@"
+    local writer="$1"
+    shift
+    _rf_result build-set 11 "$writer" _rf_build_set_execute "$@"
 }
 
-release_finalize_build_set() { _rf_build_set_result "$@"; }
-release_finalize_build_plan() { _rf_build_set_result "$@"; }
+release_finalize_build_set() { _rf_build_set_result cat "$@"; }
+release_finalize_build_plan() { _rf_build_set_result cat "$@"; }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     case "${1:-}" in
@@ -346,7 +348,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
                 'Companion Git objects are checked before builders start; completed packages can reverify offline.'
             printf '\n%s\n' 'Build plan: --build-plan PLAN.json --build-dir DIR [--build-jobs N] [finalizer policy options]' \
                 'Execute native/xwin jobs, retain completed checkpoints, assemble every target, then finalize.' ;;
-        --build-set|--build-plan) _rf_build_set_result "$@"; exit $? ;;
+        --build-set|--build-plan) _rf_build_set_result cat "$@"; exit $? ;;
         *) release_finalize "$@"; exit $? ;;
     esac
 fi

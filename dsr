@@ -9180,7 +9180,37 @@ _release_finalize_observe() {
     printf '%s\n' "$observed"
 }
 
+_release_finalize_plan_envelope() {
+    local details code status
+    details=$(<"$1") || return 1
+    code=$(jq -er '.exit_code' "$1") || return 1
+    status=error
+    if ((code == 0)); then
+        status=success
+    elif ((code == 1)) && jq -e '.status == "waiting_for_builds" or .status == "builds_incomplete"' "$1" >/dev/null; then
+        status=partial
+    fi
+    json_envelope release-finalize "$status" "$code" "$details" true
+}
+
 cmd_release_finalize() {
+    case "${1:-}" in
+        --build-plan|--build-set)
+            if ! _dsr_require release_finalize || ! declare -F _rf_build_set_result _rf_result >/dev/null; then
+                log_error "Matrix finalization requires the release finalizer modules"
+                if $JSON_MODE; then
+                    json_envelope release-finalize error 3 '{"error":"Release finalizer modules unavailable"}'
+                fi
+                return 3
+            fi
+            local writer=cat
+            $JSON_MODE && writer=_release_finalize_plan_envelope
+            # The matrix engine owns cancellation and result admission at the
+            # public PID. Format only the single receipt it emits after drain.
+            _rf_build_set_result "$writer" "$@"
+            return $?
+            ;;
+    esac
     # Stay in the public calling shell: a signal addressed to the CLI must
     # close the worker's lifetime lease and wait for every owned descendant.
     # Buffer output until that drain so cancellation cannot leak a partial or
@@ -9271,6 +9301,11 @@ dsr release finalize - Publish a verified strict draft from its creation respons
 
 USAGE:
     dsr release finalize <tool> <version> [--artifacts <dir>] --create-response <path> --no-dispatch
+    dsr release finalize --build-plan PLAN --build-dir DIR [--build-jobs N] [--dry-run]
+    dsr release finalize --build-set SET --bundle-dir DIR [--dry-run]
+
+Matrix modes accept the packaging and signing options in docs/RELEASE_BUILDS.md.
+Use --create-draft to create a draft and --promote to publish after verification.
 
 OPTIONS:
     --create-response <path>  Absolute path of the preserved private

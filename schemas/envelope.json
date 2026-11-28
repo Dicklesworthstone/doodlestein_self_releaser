@@ -26,6 +26,7 @@
         "build",
         "release",
         "release-build-plan",
+        "release-finalize",
         "release-verify",
         "release-checksums",
         "slsa-publish-release",

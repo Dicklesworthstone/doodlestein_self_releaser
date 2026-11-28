@@ -152,6 +152,89 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then printf 'Original finalizer help\n'; f
         result=json.loads(proc.stdout)
         check('one finalization envelope matches exit status',result['kind']=='dsr-release-finalization-result' and result['exit_code']==expected)
         return result
+    def public_cases():
+        # Install the real dispatcher beside the existing driver fixtures.
+        # The two external boundaries are native compilation and publication.
+        cli = repo / 'public-dsr'
+        shutil.copy2(root / 'dsr', cli)
+        for module in (root / 'src').glob('*.sh'):
+            dest = repo / 'src' / module.name
+            if not dest.exists():
+                dest.symlink_to(module)
+        build_log, publish_log = work / 'public-build.calls', work / 'public-publish.calls'
+        cli_env = dict(env, HOME=str(work/'cli-home'), DSR_STATE_DIR=str(work/'cli-state'),
+                       FIXTURE_BUILD_CALLS=str(build_log), FIXTURE_FINALIZE_CALLS=str(publish_log))
+        def invoke(arguments, code, status):
+            result = subprocess.run([str(cli), 'release', 'finalize', *arguments, '--json'],
+                                    env=cli_env, capture_output=True, timeout=90)
+            if result.returncode != code:
+                raise AssertionError((result.returncode, result.stderr.decode(), result.stdout.decode()))
+            envelope = json.loads(result.stdout)
+            check('installed finalizer returns one ' + status + ' envelope', envelope['command'] == 'release-finalize'
+                  and envelope['exit_code'] == code and envelope['status'] == status
+                  and envelope['details']['exit_code'] == code)
+            return envelope['details']
+
+        output = work/'public-matrix'
+        args = ['--build-plan', str(planfile), '--build-dir', str(output), '--build-jobs', '2', '--create-draft']
+        preview = invoke([*args, '--dry-run'], 0, 'success')
+        check('public preview plans both targets without creating state or dispatching drivers',
+              preview['stage'] == 'build-plan' and preview['policy_verified'] is False and
+              len(preview['builds']['plan']['builds']) == 2 and
+              not output.exists() and not build_log.exists() and not publish_log.exists())
+
+        # Interrupt the public PID during final JSON formatting, after the
+        # build supervisor drained. Let the real parser complete successfully.
+        signal_bin = work/'signal-bin'
+        signal_bin.mkdir()
+        probe = signal_bin/'jq'
+        probe.write_text(r'''#!/usr/bin/env bash
+if [[ "$1" == -er && "$2" == .exit_code && "$3" == */dsr-finalize-result.*/envelope &&
+      ! -e "$MATRIX_SIGNAL_PID.sent" ]]; then
+    kill -TERM "$(cat "$MATRIX_SIGNAL_PID")" || exit 90
+    : > "$MATRIX_SIGNAL_PID.sent"
+fi
+exec "$MATRIX_REAL_JQ" "$@"
+''')
+        probe.chmod(0o755)
+        pid_file = work/'matrix-signal.pid'
+        signal_env = dict(cli_env, PATH=str(signal_bin)+os.pathsep+cli_env['PATH'],
+                          MATRIX_REAL_JQ=shutil.which('jq'), MATRIX_SIGNAL_PID=str(pid_file))
+        proc = subprocess.Popen([str(cli), '--dry-run', '--json', 'release', 'finalize', *args],
+                                env=signal_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        pid_file.write_text(str(proc.pid))
+        stdout, stderr = proc.communicate(timeout=90)
+        interrupted = json.loads(stdout)
+        check('signal during public formatting emits only an interruption receipt',
+              Path(str(pid_file)+'.sent').exists() and proc.returncode == 5 and
+              interrupted['command'] == 'release-finalize' and interrupted['status'] == 'error' and
+              interrupted['exit_code'] == interrupted['details']['exit_code'] == 5 and
+              not output.exists() and not build_log.exists() and not publish_log.exists())
+        invoke([*args, '--repo', 'another/repo'], 4, 'error')
+        controls['linux'].write_text('good')
+        controls['darwin'].write_text('fail')
+        mode.write_text('good')
+        partial = invoke(args, 1, 'partial')
+        check('failed matrix job withholds all publication', partial['status'] == 'builds_incomplete' and
+              partial['builds']['failed_builds'] == ['darwin'] and not publish_log.exists())
+        controls['darwin'].write_text('good')
+        ready = invoke(args, 0, 'success')
+        check('retry builds only missing target and stages the complete bundle',
+              ready['status'] == 'ready' and ready['bundle']['publishable'] and
+              build_log.read_text().splitlines().count('linux/amd64') == 1 and
+              build_log.read_text().splitlines().count('darwin/arm64') == 2 and
+              ready['promotion_attempted'] is False and len(publish_log.read_text().splitlines()) == 1)
+        set_args = ['--build-set', str(output/'build-set.json'), '--bundle-dir', str(output/'bundle')]
+        promoted = invoke([*set_args, '--promote'], 0, 'success')
+        check('explicit build-set promotion reuses the verified bundle', promoted['status'] == 'published'
+              and promoted['promotion_attempted'] and len(build_log.read_text().splitlines()) == 3)
+
+    if os.environ.get('DSR_TEST_PUBLIC_MATRIX_ONLY') == '1':
+        public_cases()
+        print(f'Public matrix finalization: {passed} passed', flush=True)
+        shutil.rmtree(work)
+        sys.exit(0)
+
     result=run(['--build-jobs','2','--create-draft','--dry-run'])
     check('combined dry run neither builds nor invokes publication',not output.exists() and not calls.exists() and not finalcalls.exists())
     check('dry-run policy is explicitly unverified',result['stage']=='build-plan' and result['policy_verified'] is False and not result['builds']['publishable'])
@@ -270,6 +353,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then printf 'Original finalizer help\n'; f
     check('cancellation never entered finalization',finalcalls.read_bytes()==before_final)
     text=subprocess.check_output(['bash',str(entry),'--help'],env=env).decode()
     check('help exposes all supported entry points','Original finalizer help' in text and '--build-set' in text and '--build-plan' in text)
+    public_cases()
     print(f'\nBuild-plan finalization: {passed} passed, 0 failed',flush=True)
 except Exception:
     print('Retained failing fixtures: '+str(work),file=sys.stderr)

@@ -2540,6 +2540,17 @@ An incomplete matrix returns exit 1, identifies failed jobs, and withholds
 the bundle. A verified result includes the collected manifest path and hash.
 See [release build plans](RELEASE_BUILDS.md) for driver configuration and limits.
 
+To continue through packaging, signing and release verification, use
+`dsr release finalize --build-plan FILE --build-dir DIR`. For independently
+produced manifests, use `dsr release finalize --build-set FILE --bundle-dir DIR`.
+Place the selection immediately after `finalize`. Both commands accept the
+finalizer's policy options, including explicit `--create-draft` and `--promote`.
+A dry run describes the build and publication selection. If inputs are missing,
+the live command returns exit 1 and retains verified work for the next invocation.
+In JSON mode the finalization receipt is in `details` of the `release-finalize`
+envelope. The positional strict-draft recovery command still requires its
+original creation response.
+
 ### `dsr release formulas`
 
 `dsr release formulas TOOL VERSION` updates package recipes from a published
