@@ -4095,6 +4095,76 @@ error with `phase: "discovery"`, the supervisor's `discovery_exit_code`, and
 a null updater exit code. Other tools can still be checked after a per-tool
 deadline. Explicit `upgrade_check_args` bypasses discovery.
 
+
+#### Host and platform selection
+
+`dsr verify upgrade TOOL` remains local unless a host selector is supplied:
+
+```bash
+dsr verify upgrade TOOL --host linux-builder,mac-builder --version 1.2.3
+dsr verify upgrade TOOL --platform linux/amd64 --platform darwin/arm64
+dsr verify upgrade TOOL --all-hosts --build-from-source
+dsr verify upgrade --all-tools --host mac-builder --json
+```
+
+`--host` and `--platform` accept comma-separated lists and may be repeated.
+`--host=...` and `--platform=...` are equivalent. Host names resolve through
+the same typed `hosts.yaml` admission used by native builds; SSH destinations
+come from each host's `ssh_host` field. `--platform` filters an explicit
+host selection, or selects all enabled hosts matching those platforms.
+`--all-hosts` selects all enabled hosts and cannot be combined with
+`--host`. Every requested platform must have a matching selected host.
+Unknown or disabled explicit hosts, invalid recipes and empty selections fail
+before any transport starts. Duplicate host selections execute once.
+
+`--all` and `--all-tools` select configured tools independently of the host
+dimension. Combining a named tool with `--all-tools` in host mode is invalid.
+For all-tools checks, capability discovery runs on the selected worker;
+the controller's PATH cannot stand in for a remote installation.
+Explicit `upgrade_check_args` bypasses discovery.
+
+Linux/macOS workers receive the reviewed runtime and the selected recipe on
+stdin through a bounded SSH invocation. DSR need not be installed remotely.
+Bash 4+, jq, mikefarah yq v4, ps and standard shell utilities are required.
+The runner observes its OS, architecture and hostname before checking tools,
+and refuses a mismatch with the configured platform before compilation or
+updater execution. A failed connection never permits local fallback.
+Native Windows requires a separate PowerShell runtime; absent that runtime,
+the selected check explicitly reports a dependency failure.
+
+The selected recipe carries only the primary binary name, literal updater
+argument array and supported source-build fields. Optional
+`upgrade_source_paths: {HOST: ABSOLUTE_PATH}` overrides `local_path` for a
+particular host. An unmapped `local_path` is interpreted on that host.
+Source trees are not copied or fetched. Builds use the existing Go, Rust or
+Bun/TypeScript primary-executable logic and the host's installed compiler,
+with a fresh temporary output directory. No installed executable is replaced.
+These are checkout-based updater checks, not source attestations for a release.
+
+`UPGRADE_VERIFY_TIMEOUT` defaults to 30 seconds for updater execution and
+capability discovery. `DSR_BUILD_TIMEOUT` defaults to 3600 seconds per source
+operation. `DSR_UPGRADE_HOST_TIMEOUT` bounds one complete tool/host invocation,
+including transport; its default is three build deadlines plus two updater
+deadlines plus 30 seconds. The first two values must be canonical positive
+integers of at most five digits, and the host deadline at most six digits.
+An SSH connection attempt also has a 10-second connection timeout.
+
+Host-mode JSON uses `details.mode: "hosts"`, a `checks` array and a summary
+counting passed, planned, failed, skipped and interrupted checks. Each check
+binds `host`, `connection`, `expected_platform`, observed `platform`,
+`observed_hostname`, expected/latest versions, updater `exit_code`,
+`verification_exit_code` and captured output. Unobserved platform/hostname
+and an unexecuted updater's exit code are null. A zero updater exit status
+does not override a version mismatch, missing-asset error or transport failure.
+Admission failures have an empty checks array and an admission error.
+
+The aggregate succeeds only when at least one check passes or is planned and
+none fails. A failed host retains its result and permits independent later
+checks. Interruption returns 5 and stops the matrix with earlier results
+retained. Dry runs report planned host/source/argument selections without
+starting SSH, compilation or updater execution.
+
+
 ---
 
 ### `dsr doctor`

@@ -42,6 +42,8 @@ on:
       - scripts/tests/test_install_source_family.sh
       - scripts/tests/test_toolchain_detect.sh
       - scripts/tests/test_upgrade_verify.sh
+      - scripts/tests/test_upgrade_verify_remote.sh
+      - src/upgrade_verify_remote.sh
       - scripts/tests/test_generated_installer_source.sh
       - scripts/tests/test_generated_installer_workspace_bootstrap.sh
       - dsr
@@ -633,5 +635,54 @@ jobs:
         with:
           name: native-artifact-evidence-${{ matrix.os }}-${{ matrix.targets }}
           path: ${{ runner.temp }}/collector-evidence
+          retention-days: 7
+          if-no-files-found: error
+  upgrade-hosts:
+    if: github.repository == 'Dicklesworthstone/doodlestein_self_releaser' && github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare real host-verification dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends jq golang-go python3 shellcheck
+          else
+            for tool in jq go shellcheck bash coreutils; do
+              brew list "$tool" >/dev/null 2>&1 || brew install "$tool"
+            done
+            echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+          fi
+          mkdir -p "$RUNNER_TEMP/dsr-upgrade-bin" "$RUNNER_TEMP/upgrade-host-evidence"
+          GOBIN="$RUNNER_TEMP/dsr-upgrade-bin" go install github.com/mikefarah/yq/v4@v4.47.1
+          echo "$RUNNER_TEMP/dsr-upgrade-bin" >> "$GITHUB_PATH"
+      - name: Verify the bundled runner and public host matrix
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n dsr
+          bash -n src/upgrade_verify.sh
+          bash -n src/upgrade_verify_remote.sh
+          bash -n scripts/tests/test_upgrade_verify_remote.sh
+          shellcheck -S warning src/upgrade_verify_remote.sh scripts/tests/test_upgrade_verify_remote.sh
+          deadline=$(command -v timeout || command -v gtimeout)
+          "$deadline" 120 bash scripts/tests/test_upgrade_verify_remote.sh \
+            2>&1 | tee "$RUNNER_TEMP/upgrade-host-evidence/host-verification.log"
+          test -z "$(git status --porcelain)"
+      - name: Retain host-verification results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: upgrade-host-evidence-${{ matrix.os }}
+          path: ${{ runner.temp }}/upgrade-host-evidence
           retention-days: 7
           if-no-files-found: error

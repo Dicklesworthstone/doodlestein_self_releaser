@@ -20321,7 +20321,10 @@ OPTIONS:
     --version <ver>        Require the update check to resolve this exact version
     --build-from-source   Build tool from source before testing
     --dry-run             Show what would be tested
-    --all                 Verify all tools
+    --all, --all-tools     Verify all configured tools
+    --host <name,...>      Verify on selected configured hosts (repeatable)
+    --platform <os/arch>   Verify on hosts for selected platforms (repeatable)
+    --all-hosts            Verify on every enabled configured host
 
 DESCRIPTION:
     After releasing binaries, verify that each tool's configured update-check
@@ -20333,11 +20336,17 @@ EXAMPLES:
     dsr verify upgrade ntm                    Verify ntm's upgrade command
     dsr verify upgrade --all                  Verify all tools
     dsr verify upgrade ntm --build-from-source  Build and verify
+    dsr verify upgrade ntm --all-hosts --version 1.2.3
+    dsr verify upgrade ntm --host mac-builder --build-from-source
+    dsr verify upgrade --all-tools --platform linux/amd64
 
 EXIT CODES:
     0  - All verifications passed
     1  - Some verifications failed
+    3  - Missing verification dependency
     4  - Invalid arguments
+    5  - Verification interrupted
+    8  - Host transport failed or timed out
 EOF
             return 0
             ;;
@@ -20355,11 +20364,36 @@ _verify_upgrade() {
     local build_from_source=false
     local dry_run_flag="${DRY_RUN:-false}"
     local version=""
+    local host_mode=false
+    local -a host_args=()
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --all)
+            --all|--all-tools)
                 all_tools=true
+                shift
+                ;;
+            --host|--platform)
+                if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
+                    log_error "$1 requires a value"
+                    return 4
+                fi
+                host_mode=true
+                host_args+=("$1" "$2")
+                shift 2
+                ;;
+            --host=*|--platform=*)
+                if [[ -z "${1#*=}" || "${1#*=}" == -* ]]; then
+                    log_error "${1%%=*} requires a value"
+                    return 4
+                fi
+                host_mode=true
+                host_args+=("${1%%=*}" "${1#*=}")
+                shift
+                ;;
+            --all-hosts)
+                host_mode=true
+                host_args+=("--all-hosts")
                 shift
                 ;;
             --build-from-source)
@@ -20367,6 +20401,10 @@ _verify_upgrade() {
                 shift
                 ;;
             --version|-V)
+                if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
+                    log_error "$1 requires a version"
+                    return 4
+                fi
                 version="$2"
                 shift 2
                 ;;
@@ -20374,11 +20412,19 @@ _verify_upgrade() {
                 dry_run_flag=true
                 shift
                 ;;
+            --help|-h)
+                cmd_verify --help
+                return 0
+                ;;
             -*)
                 log_error "Unknown option: $1"
                 return 4
                 ;;
             *)
+                if [[ -n "$tool_name" ]]; then
+                    log_error "Select one tool, or use --all-tools"
+                    return 4
+                fi
                 tool_name="$1"
                 shift
                 ;;
@@ -20392,6 +20438,41 @@ _verify_upgrade() {
     $build_from_source && args+=("--build-from-source")
     $dry_run_flag && args+=("--dry-run")
     [[ -n "$version" ]] && args+=("--version" "$version")
+
+    if $host_mode; then
+        if { $all_tools && [[ -n "$tool_name" ]]; } ||
+           { ! $all_tools && [[ -z "$tool_name" ]]; }; then
+            log_error "Select one tool or --all-tools for host verification"
+            return 4
+        fi
+        _dsr_require upgrade_verify_remote || return 3
+        local selection="$tool_name" host_status=0 host_details="" host_duration
+        $all_tools && selection=--all
+        if $JSON_MODE; then
+            host_details=$(upgrade_verify_hosts "$selection" "${host_args[@]}" --json ${args[@]+"${args[@]}"}) || host_status=$?
+        else
+            upgrade_verify_hosts "$selection" "${host_args[@]}" ${args[@]+"${args[@]}"} || host_status=$?
+        fi
+        case "$host_status" in
+            0|1|3|4|5|8) ;;
+            *) host_status=1 ;;
+        esac
+        if $JSON_MODE; then
+            host_duration=$(($(date +%s) - start_time))
+            if ! host_details=$(jq -ces --argjson duration "$host_duration" '
+                select(length == 1) | .[0] |
+                select(type == "object" and .mode == "hosts") |
+                .duration_seconds = $duration' <<< "$host_details"); then
+                [[ "$host_status" != 0 ]] || host_status=1
+                host_details=$(jq -nc --argjson dry_run "$dry_run_flag" --argjson duration "$host_duration" \
+                    '{mode:"hosts",dry_run:$dry_run,duration_seconds:$duration,
+                      error:"Could not assemble host verification results"}')
+            fi
+            json_envelope "verify-upgrade" "$([[ "$host_status" == 0 ]] && echo success || echo error)" \
+                "$host_status" "$host_details"
+        fi
+        return "$host_status"
+    fi
 
     if $all_tools; then
         local all_status=0 all_outcome=success all_details="" duration

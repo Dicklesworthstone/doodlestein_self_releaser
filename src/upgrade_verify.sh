@@ -29,7 +29,7 @@ source "$_DSR_UPGRADE_VERIFY_DIR/guardrails.sh" || { return 3 2>/dev/null || exi
 # ============================================================================
 
 # Default timeout for upgrade check (seconds)
-UPGRADE_VERIFY_TIMEOUT=30
+UPGRADE_VERIFY_TIMEOUT=${UPGRADE_VERIFY_TIMEOUT:-30}
 
 # ============================================================================
 # Verification Functions

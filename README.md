@@ -2432,6 +2432,52 @@ receipt for immutable `refs/tags/v*` governance. A changed history version,
 weakened rule, bypass actor, repository mismatch, or redacted field invalidates
 the frozen receipt and blocks publication or verification.
 
+
+### Check the updater on release hosts
+
+Verify the release from the machines that will run its binaries:
+
+```bash
+dsr verify upgrade ntm --host linux-builder,mac-builder --version 1.2.3
+dsr verify upgrade ntm --all-hosts --version 1.2.3 --dry-run
+dsr --json verify upgrade --all-tools --platform linux/amd64
+```
+
+`--host` selects configured names from `hosts.yaml`; repeat it or pass a
+comma-separated list. `--platform` selects enabled hosts for that platform
+and filters an explicit host list when both are present. `--all-hosts`
+selects every enabled host. The existing `--all` option, also spelled
+`--all-tools`, still selects tools; it can be combined with host selection.
+
+DSR sends a self-contained verification runner over SSH and uses the host's
+installed updater by default. The host does not need DSR installed. Linux and
+macOS workers need Bash 4+, jq, mikefarah yq v4, and standard process utilities.
+The runner checks the observed OS/architecture against the selected host before
+running the updater. An unavailable host never falls back to checking locally.
+
+With `--build-from-source`, the worker compiles the configured primary
+executable in a temporary output directory. It uses that host's checkout and
+compiler, including the configured source subdirectory, entry, Cargo package
+and features. Map different checkout locations in the tool recipe:
+
+```yaml
+upgrade_source_paths:
+  linux-builder: /data/projects/ntm
+  mac-builder: /Users/builder/projects/ntm
+```
+
+Without a mapping, `local_path` is interpreted on the selected host. Paths
+must be absolute. This command does not transfer source trees, install
+compilers, or replace installed tools. It checks the updater in the selected
+checkout; it does not attest that checkout as the source of a published asset.
+
+JSON reports each selected host, its observed platform and hostname, the
+expected and reported release versions, updater output and exit status.
+`--version` requires an exact reported latest version. Dry runs describe
+the matrix without contacting hosts. Ordinary host failures retain the
+remaining results; interruption stops before the next tool or host.
+
+
 ---
 
 ## Further Reading
