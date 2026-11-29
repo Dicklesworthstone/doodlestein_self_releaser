@@ -98,7 +98,14 @@ seed_manifest() {
 
     mkdir -p "$artifacts_dir"
 
-    # Create a manifest with expected artifacts
+    # Derive metadata from real fixture bytes. The transport fixture may omit
+    # API digests, but it must still serve the selected payload sizes honestly.
+    printf 'binary content for linux\n' > "$artifacts_dir/${tool}-linux-amd64"
+    printf 'binary content for darwin\n' > "$artifacts_dir/${tool}-darwin-arm64"
+    printf '%s  %s\n' "$(test_sha256 "$artifacts_dir/${tool}-linux-amd64")" "${tool}-linux-amd64" \
+        "$(test_sha256 "$artifacts_dir/${tool}-darwin-arm64")" "${tool}-darwin-arm64" > "$artifacts_dir/SHA256SUMS"
+
+    # Create a manifest with expected artifacts.
     cat > "$artifacts_dir/${tool}-${version}-manifest.json" << EOF
 {
   "schema_version": "1.0.0",
@@ -108,18 +115,12 @@ seed_manifest() {
   "git_sha": "abc123def456",
   "built_at": "2026-01-30T12:00:00Z",
   "artifacts": [
-    {"filename": "${tool}-linux-amd64", "target": "linux/amd64", "sha256": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2", "size_bytes": 1000},
-    {"filename": "${tool}-darwin-arm64", "target": "darwin/arm64", "sha256": "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5", "size_bytes": 1000},
-    {"filename": "SHA256SUMS", "target": "checksums", "sha256": "1112223334441112223334441112223334441112223334441112223334441112", "size_bytes": 200}
+    {"filename": "${tool}-linux-amd64", "target": "linux/amd64", "sha256": "$(test_sha256 "$artifacts_dir/${tool}-linux-amd64")", "size_bytes": $(test_file_size "$artifacts_dir/${tool}-linux-amd64")},
+    {"filename": "${tool}-darwin-arm64", "target": "darwin/arm64", "sha256": "$(test_sha256 "$artifacts_dir/${tool}-darwin-arm64")", "size_bytes": $(test_file_size "$artifacts_dir/${tool}-darwin-arm64")},
+    {"filename": "SHA256SUMS", "target": "checksums", "sha256": "$(test_sha256 "$artifacts_dir/SHA256SUMS")", "size_bytes": $(test_file_size "$artifacts_dir/SHA256SUMS")}
   ]
 }
 EOF
-
-    # Create dummy artifacts for --fix tests
-    echo "binary content for linux" > "$artifacts_dir/${tool}-linux-amd64"
-    echo "binary content for darwin" > "$artifacts_dir/${tool}-darwin-arm64"
-    # shellcheck disable=SC2086
-    (cd "$artifacts_dir" && sha256sum ${tool}-* > SHA256SUMS 2>/dev/null || shasum -a 256 ${tool}-* > SHA256SUMS 2>/dev/null || echo "dummy checksums" > SHA256SUMS)
 
     export DSR_STATE_DIR="$state_dir"
 }
@@ -133,10 +134,16 @@ remove_release_verify_mock_gh() {
 create_mock_gh() {
     VERIFY_MOCK_RELEASE_JSON="${1:-}"
     if [[ -n "$VERIFY_MOCK_RELEASE_JSON" ]]; then
-        VERIFY_MOCK_RELEASE_JSON=$(jq -c '
+        local fixture_sizes='{}' fixture_manifest="$DSR_STATE_DIR/artifacts/test-tool-v1.0.0/test-tool-v1.0.0-manifest.json"
+        if [[ -f "$fixture_manifest" ]]; then
+            fixture_sizes=$(jq -c '[.artifacts[]? | select(.size_bytes | numbers) |
+                {key:(.name // .filename),value:.size_bytes}] | from_entries' "$fixture_manifest") || return 1
+        fi
+        VERIFY_MOCK_RELEASE_JSON=$(jq -c --argjson sizes "$fixture_sizes" '
             .tag_name //= "v1.0.0" |
             .assets |= ((. // []) | to_entries | map(.key as $i | .value |
-                .id //= ($i + 1) | .state //= "uploaded" | .size //= 1))
+                .id //= ($i + 1) | .state //= "uploaded" |
+                .size //= ($sizes[.name] // 1)))
         ' <<< "$VERIFY_MOCK_RELEASE_JSON") || return 1
     fi
     VERIFY_MOCK_API_STATUS="${2:-0}"
@@ -2909,6 +2916,9 @@ create_ordinary_verify_repair_mock() {
                               -s "$ORDINARY_REPAIR_ROOT/uploads" ]]; then
                             printf '%040d\n' 3 > "$ORDINARY_REPAIR_ROOT/source-sha"
                         fi
+                        if [[ "$ORDINARY_REPAIR_MODE" == verify_source_after_inventory ]]; then
+                            cp "$ORDINARY_REPAIR_ROOT/next-source-sha" "$ORDINARY_REPAIR_ROOT/source-sha" || return 9
+                        fi
                         if [[ "$ORDINARY_REPAIR_MODE" == inventory_coherence && "$inventory_gets" -eq 4 ]]; then
                             # A later complete response contradicts an earlier
                             # Linux row while still reporting valid Darwin.
@@ -3019,6 +3029,158 @@ remove_ordinary_verify_repair_mock() {
     unset -f gh curl _ordinary_repair_release_json _ordinary_repair_stop_boundary
     unset ORDINARY_REPAIR_ROOT ORDINARY_REPAIR_MODE ORDINARY_REPAIR_MANIFEST
     unset ORDINARY_REPAIR_STOP_CASE ORDINARY_REPAIR_STOP_AFTER ORDINARY_REPAIR_STOP_STATUS
+}
+
+# These checks run the public CLI against real manifest bytes and Git commits.
+# Only the GitHub transport is replaced; names, sizes, hashes, tag peeling,
+# argument parsing and final result classification use the production code.
+_verify_ordinary_metadata_case() {
+    local mode="$1" expected_status="$2" report_filter="$3" option="${4:-}"
+    ((TESTS_RUN++))
+    if [[ "$HAS_YQ" != true ]]; then skip "yq required for manifest verification"; return 0; fi
+    harness_setup
+    seed_repos_config
+    seed_ordinary_verify_repair already_present || return 1
+    local source="$TEST_TMPDIR/source" original="$ORDINARY_REPAIR_ROOT/original-manifest.json"
+    local manifest_sha evidence_sha observed_sha source_sha mutation="" output status
+    local -a problems=() options=() global_options=()
+    git init -q "$source" && git -C "$source" config user.name 'Release fixture' &&
+        git -C "$source" config user.email 'release@example.invalid' || return 1
+    printf 'version one\n' > "$source/version.txt"
+    git -C "$source" add version.txt && git -C "$source" commit -qm first &&
+        git -C "$source" tag -a v1.0.0 -m release || return 1
+    source_sha=$(git -C "$source" rev-parse 'v1.0.0^{commit}') || return 1
+    printf 'version two\n' > "$source/version.txt"
+    git -C "$source" commit -qam second || return 1
+    observed_sha=$(git -C "$source" rev-parse HEAD) || return 1
+    printf '%s\n' "$source_sha" > "$ORDINARY_REPAIR_ROOT/source-sha"
+    jq --arg sha "$source_sha" '.source = {git_sha:$sha}' "$ORDINARY_REPAIR_MANIFEST" > "$original" || return 1
+    cp "$original" "$ORDINARY_REPAIR_MANIFEST" || return 1
+    case "$mode" in
+        valid) ORDINARY_REPAIR_MODE=source_annotated ;;
+        size) mutation='.[0].size += 1' ;;
+        digest) mutation='.[0].digest = ("sha256:" + ("f" * 64))' ;;
+        unsupported_digest) mutation='.[0].digest = ("sha512:" + ("f" * 128))' ;;
+        no_digest) mutation='map(del(.digest))' ;;
+        missing_and_mismatched) mutation='[.[0] | .digest = ("sha256:" + ("f" * 64))]' ;;
+        wrong_source) printf '%s\n' "$observed_sha" > "$ORDINARY_REPAIR_ROOT/source-sha" ;;
+        missing_source) ORDINARY_REPAIR_MODE=source_unavailable ;;
+        source_changed)
+            ORDINARY_REPAIR_MODE=verify_source_after_inventory
+            printf '%s\n' "$observed_sha" > "$ORDINARY_REPAIR_ROOT/next-source-sha"
+            ;;
+        manifest_changed) ORDINARY_REPAIR_MODE=source_manifest_after_discovery ;;
+        interrupted_source)
+            export ORDINARY_REPAIR_STOP_CASE=source ORDINARY_REPAIR_STOP_AFTER=1 ORDINARY_REPAIR_STOP_STATUS=130
+            ;;
+        invalid_size) jq '.artifacts[0].size_bytes = "22"' "$original" > "$ORDINARY_REPAIR_MANIFEST" ;;
+        invalid_digest) jq '.artifacts[0].sha256 = "malformed"' "$original" > "$ORDINARY_REPAIR_MANIFEST" ;;
+        legacy)
+            jq 'del(.source) | .artifacts |= map({name})' "$original" > "$ORDINARY_REPAIR_MANIFEST"
+            ;;
+    esac
+    if [[ -n "$mutation" ]]; then
+        jq "$mutation" "$ORDINARY_REPAIR_ROOT/assets.json" > "$ORDINARY_REPAIR_ROOT/assets.changed" || return 1
+        cp "$ORDINARY_REPAIR_ROOT/assets.changed" "$ORDINARY_REPAIR_ROOT/assets.json" || return 1
+    fi
+    export ORDINARY_REPAIR_MODE
+    manifest_sha=$(test_sha256 "$ORDINARY_REPAIR_MANIFEST") || return 1
+    evidence_sha=$(test_sha256 "$ORDINARY_REPAIR_ROOT/assets.json") || return 1
+    create_ordinary_verify_repair_mock
+    if [[ "$option" == --fix-dry-run ]]; then
+        global_options+=(--dry-run); options+=(--fix)
+    elif [[ -n "$option" ]]; then options+=("$option"); fi
+    DSR_GH_TOKEN=release-fixture-token GITHUB_TOKEN=ci-fixture-token \
+        GH_TOKEN=ambient-fixture-token GH_HOST=enterprise.fixture.invalid \
+        GH_MAX_RETRIES=1 GH_RETRY_DELAY=0 \
+        PATH="$TEST_TMPDIR/bin:$PATH" exec_run \
+        "$DSR_CMD" --json ${global_options[@]+"${global_options[@]}"} release verify test-tool v1.0.0 ${options[@]+"${options[@]}"}
+    status=$(exec_status); output=$(exec_stdout)
+    [[ "$status" == "$expected_status" ]] || problems+=("exit=$status expected=$expected_status")
+    jq -e --arg sha "$source_sha" "$report_filter" <<< "$output" >/dev/null || problems+=("incorrect verification result")
+    [[ ! -s "$ORDINARY_REPAIR_ROOT/uploads" && "$evidence_sha" == "$(test_sha256 "$ORDINARY_REPAIR_ROOT/assets.json")" ]] ||
+        problems+=("verification or refusal modified release assets")
+    if [[ "$mode" != manifest_changed && "$manifest_sha" != "$(test_sha256 "$ORDINARY_REPAIR_MANIFEST")" ]]; then
+        problems+=("verification modified local manifest")
+    fi
+    if [[ -z "$option" ]]; then
+        [[ ! -d "$DSR_STATE_DIR/builds" ]] || problems+=("read-only verification acquired build custody")
+        if grep -q '/releases/assets/' "$ORDINARY_REPAIR_ROOT/api-calls"; then
+            problems+=("metadata-only verification downloaded a payload")
+        fi
+    fi
+    if [[ "$mode" == interrupted_source ]]; then
+        [[ "$(wc -l < "$ORDINARY_REPAIR_ROOT/network")" == "$(cat "$ORDINARY_REPAIR_ROOT/stopped-count")" ]] ||
+            problems+=("network continued after cancellation")
+    fi
+    if ((${#problems[@]} == 0)); then pass "ordinary verification $mode ${option:-read-only}"
+    else
+        fail "ordinary verification $mode ${option:-read-only}: ${problems[*]}"
+        printf '%s\n' "$output"
+        exec_stderr | tail -12
+    fi
+    remove_ordinary_verify_repair_mock
+    unset ORDINARY_REPAIR_STOP_CASE ORDINARY_REPAIR_STOP_AFTER ORDINARY_REPAIR_STOP_STATUS
+    harness_teardown
+}
+
+test_verify_ordinary_metadata_valid() {
+    _verify_ordinary_metadata_case valid 0 '.status == "success" and .details.verification.present == 2 and
+        .details.verification.source.status == "verified" and .details.verification.source.expected_sha == $sha and
+        .details.assets.digest_unverified == [] and .details.assets.size_unverified == []'
+}
+test_verify_ordinary_metadata_wrong_size() {
+    _verify_ordinary_metadata_case size 1 '.details.assets.size_mismatches == ["test-tool-linux-amd64"] and
+        .details.assets.present == ["test-tool-darwin-arm64"]'
+}
+test_verify_ordinary_metadata_wrong_digest() {
+    _verify_ordinary_metadata_case digest 1 '.details.assets.digest_mismatches == ["test-tool-linux-amd64"] and
+        .details.assets.present == ["test-tool-darwin-arm64"]'
+}
+test_verify_ordinary_metadata_unsupported_digest() {
+    _verify_ordinary_metadata_case unsupported_digest 1 '.details.assets.digest_mismatches == ["test-tool-linux-amd64"]'
+}
+test_verify_ordinary_metadata_without_digest() {
+    _verify_ordinary_metadata_case no_digest 0 '.status == "success" and
+        (.details.assets.digest_unverified | sort) == ["test-tool-darwin-arm64","test-tool-linux-amd64"] and
+        .details.assets.size_unverified == []'
+}
+test_verify_ordinary_metadata_legacy() {
+    _verify_ordinary_metadata_case legacy 0 '.status == "success" and
+        (.details.assets.digest_unverified | length) == 2 and (.details.assets.size_unverified | length) == 2 and
+        .details.verification.source.status == "not_declared"'
+}
+test_verify_ordinary_metadata_invalid_size() {
+    _verify_ordinary_metadata_case invalid_size 4 '.status == "error" and .details.error == "Invalid ordinary release manifest inventory"'
+}
+test_verify_ordinary_metadata_invalid_digest() {
+    _verify_ordinary_metadata_case invalid_digest 4 '.status == "error" and .details.error == "Invalid ordinary release manifest inventory"'
+}
+test_verify_ordinary_metadata_wrong_source() {
+    _verify_ordinary_metadata_case wrong_source 1 '.details.verification.source.status == "mismatch" and
+        .details.verification.source.expected_sha == $sha and .details.verification.source.observed_sha != $sha'
+}
+test_verify_ordinary_metadata_missing_source() {
+    _verify_ordinary_metadata_case missing_source 1 '.details.verification.source.status == "unavailable" and
+        .details.verification.source.observed_sha == null'
+}
+test_verify_ordinary_metadata_source_changed() {
+    _verify_ordinary_metadata_case source_changed 1 '.details.verification.source.status == "mismatch"'
+}
+test_verify_ordinary_metadata_manifest_changed() {
+    _verify_ordinary_metadata_case manifest_changed 1 '(.details.verification.errors | length) > 0'
+}
+test_verify_ordinary_metadata_source_interrupted() {
+    _verify_ordinary_metadata_case interrupted_source 5 '.exit_code == 5 and .details.interruption.exit_code == 130'
+}
+test_verify_ordinary_metadata_fix_refuses_mismatch() {
+    _verify_ordinary_metadata_case missing_and_mismatched 1 '.details.assets.digest_mismatches == ["test-tool-linux-amd64"] and
+        .details.assets.missing == ["test-tool-darwin-arm64"] and .details.repair.uploads == [] and
+        (.details.repair.errors | length) > 0' --fix
+}
+test_verify_ordinary_metadata_preview_refuses_mismatch() {
+    _verify_ordinary_metadata_case missing_and_mismatched 1 '.details.assets.digest_mismatches == ["test-tool-linux-amd64"] and
+        .details.repair.dry_run == true and .details.repair.uploads == []' --fix-dry-run
 }
 
 test_verify_refuses_replacement_before_checksum_repair() {
@@ -4185,6 +4347,21 @@ echo "Asset Comparison Tests (mocked gh):"
 test_verify_all_assets_present
 test_verify_detects_missing_assets
 test_verify_ordinary_manifest_inventory
+test_verify_ordinary_metadata_valid
+test_verify_ordinary_metadata_wrong_size
+test_verify_ordinary_metadata_wrong_digest
+test_verify_ordinary_metadata_unsupported_digest
+test_verify_ordinary_metadata_without_digest
+test_verify_ordinary_metadata_legacy
+test_verify_ordinary_metadata_invalid_size
+test_verify_ordinary_metadata_invalid_digest
+test_verify_ordinary_metadata_wrong_source
+test_verify_ordinary_metadata_missing_source
+test_verify_ordinary_metadata_source_changed
+test_verify_ordinary_metadata_manifest_changed
+test_verify_ordinary_metadata_source_interrupted
+test_verify_ordinary_metadata_fix_refuses_mismatch
+test_verify_ordinary_metadata_preview_refuses_mismatch
 test_verify_paginated_ordinary_inventory
 test_verify_detects_extra_assets
 test_verify_refuses_diagnostic_purpose_before_remote_access

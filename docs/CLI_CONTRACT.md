@@ -1587,6 +1587,25 @@ payload. Declared tool/version identity and successful-build fields must not
 contradict the selected release. Omitting `--artifacts` retains the existing
 default directory and legacy sidecar-manifest lookup.
 
+Ordinary manifest verification compares declared byte counts and SHA256 hashes
+against GitHub's complete release asset inventory. A conflicting size or
+advertised digest makes the release incomplete (exit `1`), even when the name
+matches. Present manifest sizes must be nonnegative safe integers, and present
+hashes must be 64 lowercase hexadecimal characters; malformed evidence returns
+`4`. Legacy omitted fields and absent API digests are reported separately in
+`details.assets.size_unverified` and `digest_unverified`. Metadata verification
+does not download payloads or authenticate signatures; `--verify-checksums`
+performs the complete byte audit.
+
+When an ordinary manifest declares `source.git_sha`, read-only verification and
+`--fix --dry-run` resolve the actual remote tag to that commit before and after
+the asset read. Annotated tags are peeled to their commits. Missing, changed or
+unavailable source evidence prevents success; the result records expected and
+observed commits in `details.verification.source`. The selected manifest must
+also retain its original hash through the final source observation. Known asset
+size or digest conflicts prevent repair uploads and produce no planned upload
+in a repair preview.
+
 For interrupted publication from custom output, use the same directory in
 creation, repair, and finalization:
 

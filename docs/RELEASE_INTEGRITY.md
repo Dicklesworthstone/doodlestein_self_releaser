@@ -12,6 +12,31 @@ file through a no-follow descriptor, compare its SHA256 and size, and recheck
 file and directory identities. Symlinks, special files and changes during a
 read are rejected before the next publication stage.
 
+## Check an ordinary release against its build manifest
+
+`dsr release verify TOOL VERSION` compares every ordinary manifest payload with
+the complete, release-ID-bound GitHub asset inventory. Declared `size_bytes`
+values must be nonnegative safe integers, and declared `sha256` values must be
+64 lowercase hexadecimal characters. An existing asset with a different size
+or advertised digest produces exit `1` and appears in `assets.size_mismatches`
+or `assets.digest_mismatches`; matching its filename alone cannot qualify it.
+Malformed manifest evidence produces exit `4`. Legacy rows without these
+fields remain readable, and a missing GitHub digest does not invent a mismatch.
+JSON explicitly lists `assets.size_unverified` and `assets.digest_unverified`.
+This metadata check does not download payloads or authenticate a signing key;
+use `--verify-checksums` for the complete byte audit or the signed-bundle
+verification command below for authenticated release verification.
+
+When the manifest declares `source.git_sha`, read-only verification resolves the
+actual remote tag, including annotated tags, to that exact commit. It checks
+again after reading the asset inventory and rechecks the frozen manifest before
+reporting success. A missing, moved or unresolvable tag fails verification, and
+terminal cancellation stops subsequent network reads. JSON reports the expected
+and observed commits in `verification.source`. No local checkout is required.
+`--fix --dry-run` applies the same source checks. Both repair and its preview
+refuse existing artifacts with contradictory size or digest evidence before
+uploading another missing artifact; no conflicting asset is replaced.
+
 ## Prepare a complete signed set
 
 ```bash
