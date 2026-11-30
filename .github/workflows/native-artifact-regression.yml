@@ -363,6 +363,8 @@ jobs:
           DSR_TEST_DISK_ROOT: /var/tmp
         run: |
           set -euo pipefail
+          timeout 120 bash scripts/tests/test_act_runner_native.sh --strict-bun-inputs-only \
+            2>&1 | tee "$RUNNER_TEMP/collector-evidence/strict-bun-inputs.log"
           timeout 120 bash scripts/tests/test_native_source_sync.sh --strict-bun-siblings-only \
             2>&1 | tee "$RUNNER_TEMP/collector-evidence/strict-bun-siblings.log"
           timeout 120 bash scripts/tests/test_native_source_sync.sh --bun-siblings-only \

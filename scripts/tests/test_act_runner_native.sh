@@ -184,6 +184,309 @@ if [[ "${1:-}" == --readiness-interruption-only ]]; then
     exit $?
 fi
 
+# Pinned direct Bun inputs through the actual native backend and retained
+# release validators. Only host readiness is adapted to the test machine.
+# Git archives, private stages, Bun compilation and executable bytes are real.
+test_strict_bun_source_inputs() {
+    local dependency
+    for dependency in bash python3 jq yq git bun tar; do
+        command -v "$dependency" >/dev/null || {
+            printf 'Missing strict Bun source test dependency: %s\n' "$dependency" >&2
+            return 3
+        }
+    done
+    python3 -I - "$PROJECT_ROOT" <<'PY'
+import copy, hashlib, json, os, pathlib, shlex, shutil, signal, subprocess, sys, tempfile
+
+root = pathlib.Path(sys.argv[1])
+work = pathlib.Path(tempfile.mkdtemp(prefix='dsr-bun-inputs-', dir='/var/tmp'))
+print('Retained strict Bun source evidence: ' + str(work), flush=True)
+environment = {key: value for key, value in os.environ.items()
+               if not key.startswith(('BASH_FUNC_', 'GIT_'))}
+environment.update(RCH_REQUIRE_REMOTE='0', NO_COLOR='1', DSR_TEST_ACT_RUNNER=environment.get('DSR_TEST_ACT_RUNNER', ''),
+                   GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull)
+if environment['DSR_TEST_ACT_RUNNER']:
+    baseline = work / 'baseline-module'
+    baseline.mkdir()
+    for module in (root / 'src').iterdir():
+        if module.name == 'act_runner.sh':
+            shutil.copy2(environment['DSR_TEST_ACT_RUNNER'], baseline / module.name)
+        else:
+            (baseline / module.name).symlink_to(module.resolve(), target_is_directory=module.is_dir())
+    environment['DSR_TEST_ACT_RUNNER'] = str(baseline / 'act_runner.sh')
+host = subprocess.check_output(['bun', '-e', 'console.log(process.platform + "/" + process.arch)'],
+                               env=environment, text=True, timeout=10).strip()
+platform = {'linux/x64': 'linux/amd64', 'linux/arm64': 'linux/arm64',
+            'darwin/x64': 'darwin/amd64', 'darwin/arm64': 'darwin/arm64'}.get(host)
+if platform is None:
+    print('Strict Bun source test requires a supported Unix host', file=sys.stderr)
+    sys.exit(3)
+print('Real Bun version: ' + subprocess.check_output(['bun', '--version'], text=True).strip(), flush=True)
+checks = failures = 0
+
+def check(label, condition):
+    global checks, failures
+    checks += 1
+    failures += not condition
+    print(('PASS: ' if condition else 'FAIL: ') + label, flush=True)
+
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+def git(directory, *arguments):
+    return subprocess.check_output(['git', '-C', str(directory), *arguments],
+                                   env=environment, stderr=subprocess.PIPE, timeout=20).decode().strip()
+
+def commit(directory):
+    git(directory, 'add', '.')
+    git(directory, '-c', 'user.name=DSR Test', '-c', 'user.email=dsr-test@example.invalid',
+        'commit', '-qm', 'pinned Bun source fixture')
+    return git(directory, 'rev-parse', 'HEAD')
+
+source, sibling = work / 'source', work / 'sibling'
+for directory in (source, sibling):
+    directory.mkdir()
+    git(directory, 'init', '-q', '--template=')
+write(source / 'main.ts', 'import { message } from "fixture-choice"; console.log(message);\n')
+write(source / 'good.ts', 'export const message = "reviewed";\n')
+write(source / 'nested/tool.ts', 'console.log("nested-reviewed");\n')
+write(source / 'package.json', '{"name":"native-bun-source-fixture","private":true}\n')
+write(source / 'tsconfig.json', json.dumps({'compilerOptions': {
+    'baseUrl': '.', 'paths': {'fixture-choice': ['./good.ts']}}}))
+write(source / 'asset.txt', 'a reviewed data input\n')
+write(source / 'runtime.dat', 'a pinned direct runtime selector, not an executable fixture\n')
+(source / 'safe.ts').symlink_to('main.ts')
+(source / 'linked-dir').symlink_to('nested', target_is_directory=True)
+write(sibling / 'entry.ts', 'console.log("sibling-reviewed");\n')
+sibling_sha = commit(sibling)
+sha = commit(source)
+git(source, 'tag', 'v1.0.0')
+outside = work / 'outside'
+write(outside / 'entry.ts', 'console.log("outside-unpinned");\n')
+write(outside / 'evil.ts', 'export const message = "outside-unpinned";\n')
+write(outside / 'tsconfig.json', json.dumps({'compilerOptions': {
+    'baseUrl': '.', 'paths': {'fixture-choice': [str(outside / 'evil.ts')]}}}))
+config = work / 'config'
+recipe_path = config / 'repos.d/inputs.yaml'
+recipe = dict(tool_name='inputs', repo='fixture/inputs', language='typescript', binary_name='tool',
+              local_path=str(source), targets=[platform], hosts={platform: 'localnative'},
+              act_job_map={platform: None}, env={'PATH': environment['PATH']},
+              build_cmd='bun build --compile ./main.ts --tsconfig-override ./tsconfig.json --outfile tool',
+              sibling_crates=[dict(local_path=str(sibling), relative_path='sibling', revision=sibling_sha)],
+              archive_format={'linux': 'tar.gz', 'darwin': 'tar.gz'}, include_files=[],
+              include_extra_files=False, flat_archive=True)
+write(recipe_path, json.dumps(recipe))
+write(config / 'hosts.yaml', json.dumps(dict(schema_version='1.0.0', hosts={
+    'localnative': dict(platform=platform, connection='local', concurrency=1, build_root=str(work / 'stages'))})))
+write(config / 'repos.yaml', json.dumps(dict(schema_version='1.0.0', tools={})))
+driver = r'''
+set -uo pipefail
+root=$1; work=$2; sha=$3; platform=$4; mode=$5; selected=$6
+export DSR_CONFIG_DIR="$work/config" DSR_REPOS_FILE="$work/config/repos.yaml" DSR_HOSTS_FILE="$work/config/hosts.yaml"
+export DSR_STATE_DIR="$work/state" DSR_CACHE_DIR="$work/cache" ACT_REPOS_DIR="$work/config/repos.d"
+export ACT_ARTIFACTS_DIR="$work/artifacts" ACT_LOGS_DIR="$work/logs" DSR_BUILD_TIMEOUT=30
+source "$root/src/config.sh" || exit 90
+source "$root/src/artifact_naming.sh" || exit 91
+runner="$root/src/act_runner.sh"
+if [[ -n "$DSR_TEST_ACT_RUNNER" ]]; then runner="$DSR_TEST_ACT_RUNNER"; fi
+source "$runner" || exit 92
+host_health_is_ready() { return 0; }
+case "$mode" in
+  prepare)
+    mkdir -p "$work/snapshot/source" "$work/snapshot/sibling" || exit 93
+    _act_stream_git_archive "$work/source" "$sha" > "$work/snapshot/.source.tar" || exit 94
+    _act_write_tracked_manifest "$work/source" "$sha" "$work/snapshot/.source.manifest" || exit 95
+    tar -xf "$work/snapshot/.source.tar" -C "$work/snapshot/source" || exit 96
+    sibling_sha=$(git -C "$work/sibling" rev-parse HEAD) || exit 97
+    _act_stream_git_archive "$work/sibling" "$sibling_sha" > "$work/snapshot/.dependency-sibling.tar" || exit 94
+    _act_write_tracked_manifest "$work/sibling" "$sibling_sha" "$work/snapshot/.dependency-sibling.manifest" || exit 95
+    tar -xf "$work/snapshot/.dependency-sibling.tar" -C "$work/snapshot/sibling"
+    ;;
+  native)
+    act_run_native_build inputs "$platform" v1.0.0 strict-bun-inputs "$work/snapshot/source" "$sha" v1.0.0 localnative
+    ;;
+  policy|windows-policy)
+    shell_kind=unix; stage="$work/synthetic/source"; target="$platform"
+    if [[ "$mode" == windows-policy ]]; then shell_kind=windows; stage=C:/dsr/source; target=windows/amd64; fi
+    command_plan=$(_act_command_output_plan "$stage" "" "$selected" "$shell_kind" bun "$target") || exit $?
+    _act_strict_bun_source_policy_json inputs "$sha" v1.0.0 "$command_plan"
+    ;;
+  reuse)
+    _act_validate_strict_native_result inputs "$(cat "$selected")" "$sha" v1.0.0 "$platform" v1.0.0
+    ;;
+  publication)
+    contract=$(jq -nc --arg platform "$platform" '{exact_primary_assets:{($platform):"tool"}}') || exit 98
+    _act_validate_contract_variant_inventory inputs "$(cat "$selected")" "$contract"
+    ;;
+esac
+'''
+
+def run(mode, selected='', extra_environment=None):
+    result = subprocess.run(['bash', '-c', driver, '_', str(root), str(work), sha, platform, mode, selected],
+                            env=dict(environment, **(extra_environment or {})),
+                            capture_output=True, text=True, timeout=60)
+    write(work / ('last-' + mode + '.stdout'), result.stdout)
+    write(work / ('last-' + mode + '.stderr'), result.stderr)
+    return result
+
+def parsed(result):
+    try:
+        return json.loads(result.stdout)
+    except ValueError:
+        return {}
+
+prepared = run('prepare')
+check('production Git archives and source manifests are prepared', prepared.returncode == 0)
+if prepared.returncode:
+    print(prepared.stderr, file=sys.stderr)
+    sys.exit(1)
+
+saved_recipe = copy.deepcopy(recipe)
+saved_receipt = None
+for label, command, language, expected in [
+    ('tracked-main-config', saved_recipe['build_cmd'], 'typescript', 'reviewed'),
+    ('tracked-sibling', 'bun build --compile ../sibling/entry.ts --outfile tool', 'bun', 'sibling-reviewed'),
+    ('tracked-monorepo-entry', 'bun build --compile nested/tool.ts --outfile tool', 'typescript', 'nested-reviewed'),
+]:
+    recipe.update(build_cmd=command, language=language)
+    write(recipe_path, json.dumps(recipe))
+    result = run('native')
+    receipt = parsed(result)
+    check(label + ': actual strict native build succeeds', result.returncode == 0 and receipt.get('status') == 'success')
+    artifact = pathlib.Path(receipt.get('artifact_path') or '/not-produced')
+    execution = subprocess.run([str(artifact)], capture_output=True, text=True, timeout=5) if artifact.is_file() else None
+    check(label + ': collected executable contains reviewed source behavior',
+          execution is not None and execution.returncode == 0 and execution.stdout.strip() == expected)
+    check(label + ': source receipt is retained with the pinned release identity',
+          receipt.get('build_influence_env', {}).get('DSR_BUN_SOURCE_POLICY') == '1' and
+          receipt.get('build_influence_env', {}).get('DSR_RELEASE_GIT_SHA') == sha and
+          receipt.get('build_influence_env', {}).get('DSR_BUN_SOURCE_SCOPE') == 'direct')
+    if label == 'tracked-main-config' and result.returncode == 0:
+        saved_receipt = receipt
+recipe = copy.deepcopy(saved_recipe)
+for label, command in [
+    ('absolute-entry', 'bun build --compile ' + shlex.quote(str(outside / 'entry.ts')) + ' --outfile tool'),
+    ('external-config', 'bun build --compile main.ts --tsconfig-override ' +
+     shlex.quote(str(outside / 'tsconfig.json')) + ' --outfile tool'),
+]:
+    marker = work / (label + '.compiler-dispatched')
+    recipe['build_cmd'] = 'printf dispatched > ' + shlex.quote(str(marker)) + '; ' + command
+    write(recipe_path, json.dumps(recipe))
+    result = run('native')
+    receipt = parsed(result)
+    check(label + ': strict backend rejects the unpinned direct input',
+          result.returncode == 4 and receipt.get('stage') == 'bun_source_selection')
+    check(label + ': no recipe execution or artifact authority',
+          not marker.exists() and not receipt.get('artifact_path') and not receipt.get('artifact_paths'))
+recipe = copy.deepcopy(saved_recipe)
+write(recipe_path, json.dumps(recipe))
+
+for label, command in [
+    ('safe-file-link', 'bun build --compile safe.ts --outfile tool'),
+    ('nested-file', 'bun build --compile nested/tool.ts --outfile /absolute/output/tool'),
+    ('pinned-sibling', 'bun build --compile ../sibling/entry.ts --outfile tool'),
+    ('pinned-asset', 'bun build --compile main.ts --asset asset.txt --outfile tool'),
+    ('pinned-runtime-selection', 'bun build --compile main.ts --compile-executable-path runtime.dat --outfile tool'),
+]:
+    result = run('policy', command)
+    check(label + ': admits the committed input identity', result.returncode == 0 and
+          parsed(result).get('DSR_BUN_SOURCE_SCOPE') == 'direct')
+for label, command in [
+    ('unregistered-sibling', 'bun build --compile ../outside/entry.ts --outfile tool'),
+    ('missing-entry', 'bun build --compile missing.ts --outfile tool'),
+    ('linked-directory', 'bun build --compile linked-dir/tool.ts --outfile tool'),
+    ('missing-traversal', 'bun build --compile missing/../main.ts --outfile tool'),
+    ('Git-metadata', 'bun build --compile .git/config --outfile tool'),
+    ('URI-entry', 'bun build --compile https://example.invalid/entry.ts --outfile tool'),
+    ('external-asset', 'bun build --compile main.ts --asset /outside/asset.txt --outfile tool'),
+    ('external-runtime', 'bun build --compile main.ts --compile-executable-path /outside/bun --outfile tool'),
+    ('cwd-remains-explicitly-unsupported', 'cd nested && bun build --compile tool.ts --outfile tool'),
+]:
+    result = run('policy', command)
+    check(label + ': refuses before any compiler', result.returncode == 4)
+windows = run('windows-policy', 'bun build --compile NESTED/TOOL.TS --outfile tool')
+check('CMD spelling resolves the committed case-insensitive file identity', windows.returncode == 0)
+opaque = run('policy', 'bun run reviewed-build-script')
+check('opaque reviewed scripts are distinguished from direct input proof',
+      opaque.returncode == 0 and parsed(opaque).get('DSR_BUN_SOURCE_SCOPE') == 'opaque')
+
+if saved_receipt is not None:
+    record = work / 'retained.json'
+    write(record, json.dumps(saved_receipt))
+    check('unchanged completed native receipt is reusable', run('reuse', str(record)).returncode == 0)
+    manifest = dict(version='v1.0.0', source=dict(git_sha=sha, git_ref='v1.0.0'),
+                    artifacts=[dict(name='tool', target=platform)],
+                    requested_targets=[platform], build_environments=[dict(
+                        target=platform, method='native', host='localnative',
+                        build_influence_env=saved_receipt.get('build_influence_env', {}), cargo_isolation=None)])
+    manifest_file = work / 'manifest.json'
+    write(manifest_file, json.dumps(manifest))
+    check('unchanged native manifest retains source policy at publication', run('publication', str(manifest_file)).returncode == 0)
+    for label, evidence in [('missing', {}), ('tampered', dict(saved_receipt.get('build_influence_env', {}),
+                            DSR_BUN_SOURCE_INPUTS_SHA256='0' * 64))]:
+        altered = copy.deepcopy(saved_receipt)
+        altered['build_influence_env'] = evidence
+        write(record, json.dumps(altered))
+        check(label + ' source receipt cannot authorize retained output reuse', run('reuse', str(record)).returncode == 4)
+        changed_manifest = copy.deepcopy(manifest)
+        changed_manifest['build_environments'][0]['build_influence_env'] = evidence
+        write(manifest_file, json.dumps(changed_manifest))
+        check(label + ' source receipt cannot authorize publication', run('publication', str(manifest_file)).returncode == 4)
+    empty_manifest = copy.deepcopy(manifest)
+    empty_manifest['build_environments'] = []
+    write(manifest_file, json.dumps(empty_manifest))
+    check('removing native environment rows cannot evade publication policy', run('publication', str(manifest_file)).returncode == 4)
+    write(record, json.dumps(saved_receipt))
+    write(manifest_file, json.dumps(manifest))
+    recipe['build_cmd'] = 'bun build --compile nested/tool.ts --outfile tool'
+    write(recipe_path, json.dumps(recipe))
+    check('changed reviewed entrypoint invalidates retained output reuse', run('reuse', str(record)).returncode == 4)
+    check('changed reviewed entrypoint invalidates publication', run('publication', str(manifest_file)).returncode == 4)
+    recipe = copy.deepcopy(saved_recipe)
+    write(recipe_path, json.dumps(recipe))
+
+module = work / 'module'
+module.mkdir()
+git(module, 'init', '-q', '--template=')
+write(module / 'module.ts', 'console.log("submodule-reviewed");\n')
+commit(module)
+git(source, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', str(module), 'vendor')
+sha = commit(source)
+submodule = run('policy', 'bun build --compile vendor/module.ts --outfile tool')
+check('recursive pinned Gitlink input is admitted from its committed module', submodule.returncode == 0)
+
+real_git = shutil.which('git')
+fault_bin = work / 'signal-bin'
+fault_bin.mkdir()
+write(fault_bin / 'git', '#!/usr/bin/env python3\nimport os,signal,sys\n'
+      'if "ls-tree" in sys.argv:\n'
+      '    open(os.environ["DSR_BUN_SIGNAL_MARKER"], "w").write("SIGTERM")\n'
+      '    os.kill(os.getpid(), signal.SIGTERM)\n'
+      'os.execv(' + repr(real_git) + ', [' + repr(real_git) + '] + sys.argv[1:])\n')
+(fault_bin / 'git').chmod(0o755)
+signal_marker = work / 'actual-Git-TERM'
+interrupted = run('policy', 'bun build --compile main.ts --outfile tool',
+                  {'PATH': str(fault_bin) + os.pathsep + environment['PATH'],
+                   'DSR_BUN_SIGNAL_MARKER': str(signal_marker)})
+check('genuine interrupted Git observation preserves terminal status',
+      interrupted.returncode == 128 + signal.SIGTERM and signal_marker.is_file())
+check('source checkout remains intact after refusal and interrupted observation',
+      git(source, 'status', '--porcelain') == '' and
+      git(sibling, 'status', '--porcelain') == '' and
+      (outside / 'entry.ts').read_text() == 'console.log("outside-unpinned");\n')
+print('Strict Bun source checks: %d passed, %d failed' % (checks - failures, failures), flush=True)
+sys.exit(1 if failures else 0)
+PY
+}
+
+if [[ "$#" -gt 0 ]]; then
+    if [[ "$1" == --strict-bun-inputs-only ]]; then
+        test_strict_bun_source_inputs
+        exit $?
+    fi
+fi
+
 # Real Bun compilation through the native backend and collector. The only
 # runtime adapter is local host readiness; no compiler or artifact bytes are
 # mocked. Planner cases also cover CMD paths without claiming a Windows run.

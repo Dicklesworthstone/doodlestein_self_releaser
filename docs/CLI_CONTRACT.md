@@ -1929,6 +1929,26 @@ its pinned archive and manifest before the build command runs. Missing or
 changed sibling inputs refuse compilation, and the final source check still
 requires the original snapshots to be unchanged before publication.
 
+Strict native Bun and TypeScript commands retain their recognized direct source
+selectors: the entrypoint, `--tsconfig-override`, `--asset`, and
+`--compile-executable-path`. Each must name a literal relative file in the pinned
+main, configured sibling, or recursive submodule Git trees before any recipe
+command executes. Committed nested files and confined terminal file links are
+supported. Absolute or external paths, missing or untracked entries, directory
+links and Git metadata paths are refused. Output paths are admitted separately;
+an absolute `--outfile` does not authorize an absolute source input. The existing
+restriction on changing the direct Bun command's working directory still applies.
+
+Successful native results bind these selections to
+`DSR_BUN_SOURCE_POLICY=1`, `DSR_BUN_SOURCE_SCOPE`,
+`DSR_BUN_SOURCE_INPUTS_SHA256`, and the release SHA/ref in `build_influence_env`.
+Resume and strict publication regenerate the source policy; missing or changed
+receipts, or removed native target rows, require a fresh build. Opaque reviewed
+scripts such as `bun run build` retain their existing behavior and carry
+`DSR_BUN_SOURCE_SCOPE=opaque`. This policy attests recognized direct file
+selectors; it does not establish complete transitive-import, dependency-cache,
+compiler-environment or build-command provenance.
+
 Strict native Go results retain `DSR_GO_ENV_POLICY=4` in `build_influence_env`,
 together with the effective reviewed Go selectors and release source identity.
 Workers clear inherited compiler, architecture, cgo and workspace selectors,

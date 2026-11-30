@@ -11927,12 +11927,194 @@ _act_validate_strict_rust_result() {
     fi
 }
 
+# Admit direct Bun entrypoints and file options against the committed graph
+# copied into the private native stage. Outputs are independent: absolute
+# --outfile paths remain valid. Opaque reviewed scripts retain their existing
+# scope; this does not interpret imports or authenticate dependency caches.
+_act_strict_bun_source_policy_json() {
+    local tool="$1" sha="$2" ref="$3" command_plan="$4"
+    local checkout dependencies sources
+    [[ "$sha" =~ ^[0-9a-f]{40}$ && ! "$sha" =~ ^0{40}$ && -n "$ref" ]] || return 4
+    checkout=$(act_get_local_path "$tool") || return 4
+    dependencies=$(_act_release_source_dependency_checkouts_json "$tool") || return 4
+    sources=$(jq -cn --arg path "$checkout" --arg sha "$sha" --argjson deps "$dependencies" \
+        '[{relative_path:"source",local_path:$path,git_sha:$sha}] + $deps') || return 4
+    python3 -I - "$sha" "$ref" 3<<< "$command_plan" 4<<< "$sources" <<'PY'
+import hashlib, json, ntpath, os, posixpath, re, subprocess, sys
+
+try:
+    sha, ref = sys.argv[1:]
+    plan = json.load(os.fdopen(3))
+    sources = json.load(os.fdopen(4))
+    roots = {row['relative_path']: row for row in sources}
+    if len(roots) != len(sources) or 'source' not in roots:
+        raise ValueError('invalid pinned source graph')
+    for name, row in roots.items():
+        if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+-]*', name) or '..' in name or
+                not re.fullmatch(r'[0-9a-f]{40}', row['git_sha']) or row['git_sha'] == '0' * 40):
+            raise ValueError('invalid pinned source root')
+    receipt = dict(schema='dsr.bun.source-inputs.v1', scope='opaque' if plan is None else 'direct',
+                   roots=[dict(name=name, git_sha=row['git_sha']) for name, row in sorted(roots.items())],
+                   operations=[])
+    if plan is not None:
+        if (not isinstance(plan, dict) or plan.get('compiler') != 'bun' or
+                plan.get('shell') not in ('unix', 'windows') or
+                not isinstance(plan.get('operations'), list) or not plan['operations']):
+            raise ValueError('invalid direct Bun command plan')
+        windows = plan['shell'] == 'windows'
+        paths = ntpath if windows else posixpath
+
+        def spelling(value):
+            return value.replace('\\', '/').lower() if windows else value
+
+        source_root = plan['source_root']
+        if not isinstance(source_root, str):
+            raise ValueError('invalid private Bun source root')
+        normalized_root = spelling(source_root)
+        if (not paths.isabs(source_root) or not normalized_root.endswith('/source') or
+                spelling(paths.normpath(source_root)) != normalized_root or
+                (windows and not re.match(r'^[a-z]:/', normalized_root))):
+            raise ValueError('invalid private Bun source root')
+        environment = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+        environment.update(GIT_NO_REPLACE_OBJECTS='1', GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull)
+
+        def git(checkout, *arguments):
+            return subprocess.check_output(['git', '-C', checkout, *arguments], env=environment, timeout=30)
+
+        entries, directories = {}, {spelling(name) for name in roots}
+        if len(directories) != len(roots):
+            raise ValueError('ambiguous pinned source root case')
+        pending_roots = [(name, row['local_path'], row['git_sha'], 0) for name, row in roots.items()]
+        while pending_roots:
+            prefix, checkout, revision, depth = pending_roots.pop()
+            if depth > 16:
+                raise ValueError('pinned submodule depth exceeded')
+            for record in git(checkout, 'ls-tree', '-r', '-t', '-z', revision).split(b'\0'):
+                if not record:
+                    continue
+                metadata, filename = record.split(b'\t', 1)
+                mode, kind, oid = metadata.decode('ascii').split(' ')
+                relative = filename.decode('utf-8')
+                name = prefix + '/' + relative
+                key = spelling(name)
+                if key in entries:
+                    raise ValueError('ambiguous pinned source path: ' + name)
+                entries[key] = (mode, kind, oid, checkout, name)
+                if kind == 'tree':
+                    directories.add(key)
+                elif mode == '160000' and kind == 'commit':
+                    directories.add(key)
+                    pending_roots.append((name, os.path.join(checkout, relative), oid, depth + 1))
+
+        def selected_file(value):
+            if (not isinstance(value, str) or not value or value.startswith(('~', '/', '\\')) or
+                    ntpath.splitdrive(value)[0] or ':' in value or
+                    (not windows and '\\' in value) or any(character in '*?[]{}#' for character in value) or
+                    any(ord(character) < 32 or ord(character) == 127 for character in value)):
+                raise ValueError('Bun source inputs must be literal relative file paths: ' + repr(value))
+            pending, components, links = ['source'] + spelling(value).split('/'), [], 0
+            while pending:
+                component = pending.pop(0)
+                if component in ('', '.'):
+                    continue
+                if component == '..':
+                    if not components:
+                        raise ValueError('Bun input escapes the pinned source graph: ' + value)
+                    components.pop()
+                    continue
+                if component.lower() == '.git':
+                    raise ValueError('Bun input enters Git metadata: ' + value)
+                components.append(component)
+                key = '/'.join(components)
+                if key in directories:
+                    continue
+                mode, kind, oid, checkout, _ = entries.get(key, ('', '', '', '', ''))
+                if mode == '120000' and kind == 'blob' and not pending:
+                    links += 1
+                    if links > 32:
+                        raise ValueError('cyclic Bun input link: ' + value)
+                    target = git(checkout, 'cat-file', 'blob', oid).decode('utf-8')
+                    if (not target or target.startswith('/') or '\\' in target or ':' in target or
+                            any(ord(character) < 32 or ord(character) == 127 for character in target)):
+                        raise ValueError('unsafe Bun input link: ' + value)
+                    resolved = posixpath.normpath(posixpath.join(posixpath.dirname(key), spelling(target)))
+                    if resolved.split('/')[0] != components[0]:
+                        raise ValueError('Bun input link leaves its pinned root: ' + value)
+                    components.pop()
+                    pending = spelling(target).split('/')
+                    continue
+                if pending or mode not in ('100644', '100755') or kind != 'blob':
+                    raise ValueError('Bun input is unpinned, missing or linked: ' + value)
+            key = '/'.join(components)
+            mode, kind, oid, _, name = entries.get(key, ('', '', '', '', ''))
+            if mode not in ('100644', '100755') or kind != 'blob':
+                raise ValueError('Bun input requires a committed regular file: ' + value)
+            return dict(path=name, mode=mode, git_blob=oid)
+
+        for operation in plan['operations']:
+            inputs = operation.get('source_inputs')
+            if (spelling(operation.get('cwd', '')) != normalized_root or operation.get('directories') or
+                    not isinstance(inputs, list) or not inputs or not all(isinstance(row, dict) for row in inputs) or
+                    sum(row.get('role') == 'entrypoint' for row in inputs) != 1):
+                raise ValueError('Bun command lacks its original direct source selectors')
+            admitted = []
+            for row in inputs:
+                if row.get('role') not in ('entrypoint', '--tsconfig-override', '--asset', '--compile-executable-path'):
+                    raise ValueError('unrecognized Bun source selector')
+                admitted.append(dict(role=row['role'], operand=row['path'], **selected_file(row['path'])))
+            receipt['operations'].append(dict(inputs=admitted))
+    encoded = json.dumps(receipt, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    print(json.dumps(dict(DSR_BUN_SOURCE_POLICY='1', DSR_BUN_SOURCE_SCOPE=receipt['scope'],
+                         DSR_BUN_SOURCE_INPUTS_SHA256=hashlib.sha256(encoded).hexdigest(),
+                         DSR_RELEASE_GIT_SHA=sha, DSR_RELEASE_GIT_REF=ref), sort_keys=True))
+except subprocess.CalledProcessError as error:
+    status = 128 - error.returncode if error.returncode < 0 else error.returncode
+    print('[act] Strict Bun source Git observation failed', file=sys.stderr)
+    raise SystemExit(status if 129 <= status <= 192 and status != 137 else 4)
+except (KeyError, TypeError, ValueError, OSError, subprocess.TimeoutExpired) as error:
+    print('[act] Strict Bun source inputs: ' + str(error), file=sys.stderr)
+    raise SystemExit(4)
+PY
+}
+
+_act_validate_strict_bun_result() {
+    local tool="$1" result="$2" sha="$3" ref="$4" platform="$5" version="${6:-}"
+    local actual expected host shell_kind=unix environment command binary_name language command_plan
+    jq -e '(.status // "") | IN("success","ok","passed")' <<< "$result" >/dev/null || return 0
+    if ! actual=$(jq -ce --arg platform "$platform" '
+        select(.method == "native" and (.platform // .target) == $platform) |
+        .build_influence_env | select(type == "object" and all(.[]; type == "string") and
+            .DSR_BUN_SOURCE_POLICY == "1")' <<< "$result"); then
+        _log_error 'Strict native Bun output lacks direct-source policy evidence; start a fresh release build'
+        return 4
+    fi
+    [[ -n "$version" ]] || return 4
+    host=$(jq -er '.host | strings | select(length > 0)' <<< "$result") || return 4
+    _act_is_windows_host "$host" && shell_kind=windows
+    environment=$(act_get_build_env "$tool" "$platform") || return 4
+    command=$(act_get_build_cmd "$tool" "$platform") || return 4
+    binary_name=$(yq -r '.binary_name // ""' "$ACT_REPOS_DIR/$tool.yaml") || return 4
+    language=$(yq -r '.language // ""' "$ACT_REPOS_DIR/$tool.yaml") || return 4
+    command=$(act_substitute_build_cmd_tokens "$command" "${binary_name:-$tool}" \
+        "$version" "${platform%%/*}" "${platform##*/}") || return 4
+    local stage_source='/.dsr-bun-receipt/source'
+    [[ "$shell_kind" == windows ]] && stage_source='C:/.dsr-bun-receipt/source'
+    command_plan=$(_act_command_output_plan "$stage_source" "$environment" "$command" \
+        "$shell_kind" "$language" "$platform") || return 4
+    expected=$(_act_strict_bun_source_policy_json "$tool" "$sha" "$ref" "$command_plan") || return $?
+    if [[ "$(jq -cS . <<< "$actual")" != "$(jq -cS . <<< "$expected")" ]]; then
+        _log_error 'Strict Bun output no longer matches its reviewed pinned source selectors; start a fresh release build'
+        return 4
+    fi
+}
+
 _act_validate_strict_native_result() {
     local language
     language=$(yq -r '.language // ""' "$ACT_REPOS_DIR/$1.yaml") || return 4
     case "$language" in
         go) _act_validate_strict_go_result "$@" ;;
         rust) _act_validate_strict_rust_result "$@" ;;
+        bun|typescript) _act_validate_strict_bun_result "$@" ;;
         *) return 0 ;;
     esac
 }
@@ -12209,6 +12391,7 @@ def bun_output(argv, cwd, traversals):
     }
     optional_equals = {'--sourcemap'}
     output, target, entries, compile_selected = None, None, [], False
+    source_inputs = []
     index = 1
     while index < len(argv):
         argument = argv[index]
@@ -12229,6 +12412,8 @@ def bun_output(argv, cwd, traversals):
                 if target is not None:
                     fail('multiple Bun target selectors are ambiguous')
                 target = value
+            elif option in ('--tsconfig-override', '--asset', '--compile-executable-path'):
+                source_inputs.append(dict(role=option, path=value))
         elif option in bool_options and (not equals or option in optional_equals):
             compile_selected = compile_selected or option == '--compile'
         elif argument.startswith('-'):
@@ -12272,7 +12457,8 @@ def bun_output(argv, cwd, traversals):
         # same exact file for the scheduler and collector, including app.EXE.exe.
         if not output.endswith('.exe'):
             output += '.exe'
-    return absolute(output, cwd), output
+    source_inputs.insert(0, dict(role='entrypoint', path=entries[0]))
+    return absolute(output, cwd), output, source_inputs
 
 try:
     environment = dict(line.rstrip('\n').split('=', 1) for line in os.fdopen(3) if '=' in line)
@@ -12477,12 +12663,12 @@ try:
                 if terminal_exec:
                     break
                 continue
-            output, operand = bun_output(argv, selected_cwd, selected_directories)
+            output, operand, source_inputs = bun_output(argv, selected_cwd, selected_directories)
             unsupported = unsupported or unproved_list(statement_group)
             operations.append(dict(program=program, cwd=selected_cwd, environment=effective,
                 directories=selected_directories, packages=[], unset=sorted(removed),
                 clear_environment=clear, kind='build', output=output,
-                output_operand=operand, arguments=[], files=False))
+                output_operand=operand, arguments=[], files=False, source_inputs=source_inputs))
             if terminal_exec:
                 break
             continue
@@ -16126,6 +16312,22 @@ act_run_native_build() {
                   stage:"go_source_selection",artifact_path:"",artifact_paths:[],
                   error:"Direct Go source selectors must stay relative to the pinned source graph"}'
             return 4
+        fi
+        if [[ "$language" == bun || "$language" == typescript ]] && $strict_native_build; then
+            local bun_source_status=0
+            build_influence_env_json=$(_act_strict_bun_source_policy_json \
+                "$tool_name" "$release_git_sha" "$release_git_ref" "$command_output_plan") || bun_source_status=$?
+            if _act_native_preparation_interrupted "$bun_source_status" "$tool_name" "$platform" \
+                    "$host" "$selected_triple" bun_source_selection null; then
+                return "$bun_source_status"
+            fi
+            if [[ "$bun_source_status" -ne 0 ]]; then
+                jq -nc --arg platform "$platform" --arg host "$host" \
+                    '{platform:$platform,method:"native",host:$host,status:"error",exit_code:4,
+                      stage:"bun_source_selection",artifact_path:"",artifact_paths:[],
+                      error:"Direct Bun source selectors must name committed files in the pinned source graph"}'
+                return 4
+            fi
         fi
     fi
 
@@ -21586,8 +21788,11 @@ _act_validate_native_manifest_inventory() {
             <<< "$manifest") || return 4
         while IFS= read -r platform; do
             [[ -n "$platform" ]] || continue
-            if [[ "$language" == go || "$language" == rust ]] && ! act_platform_uses_act "$tool" "$platform"; then
-                _log_error "Native ${language^} release manifest lacks a compiler environment policy receipt; rebuild the release"
+            if [[ "$language" == go || "$language" == rust || "$language" == bun || "$language" == typescript ]] && \
+               ! act_platform_uses_act "$tool" "$platform"; then
+                local policy_kind="compiler environment"
+                [[ "$language" == bun || "$language" == typescript ]] && policy_kind="direct-source"
+                _log_error "Native ${language^} release manifest lacks a $policy_kind policy receipt; rebuild the release"
                 return 4
             fi
             configured=$(config_get_target_triples_json "$tool" "$platform") || return 4
@@ -21638,7 +21843,7 @@ _act_validate_native_manifest_inventory() {
     while IFS= read -r row; do
         [[ -n "$row" ]] || continue
         _act_native_result_target_triple "$tool" "$row" >/dev/null || return 4
-        if [[ "$language" == go || "$language" == rust ]]; then
+        if [[ "$language" == go || "$language" == rust || "$language" == bun || "$language" == typescript ]]; then
             _act_validate_strict_native_result "$tool" "$row" \
                 "$(jq -r '.source.git_sha // ""' <<< "$manifest")" \
                 "$(jq -r '.source.git_ref // ""' <<< "$manifest")" \
@@ -21659,7 +21864,7 @@ _act_validate_contract_variant_inventory() {
     local require_native_policy=false
     language=$(yq -r '.language // ""' "$ACT_REPOS_DIR/$tool.yaml") || return 4
     identities=$(_act_contract_target_rows "$tool" "$contract") || return 4
-    if [[ "$language" == go ]]; then
+    if [[ "$language" == go || "$language" == bun || "$language" == typescript ]]; then
         # A retained manifest cannot choose whether its configured native
         # tasks need policy evidence by deleting or relabelling their rows.
         # Workflow rows keep their existing ability to describe multiple
@@ -21680,7 +21885,7 @@ _act_validate_contract_variant_inventory() {
             all($rows[] | select(.method=="native");
                 .target as $target | ($native|index($target))!=null)
         ' <<< "$manifest" >/dev/null; then
-            _log_error 'Strict Go release inventory requires exactly one native policy receipt for every configured native target'
+            _log_error "Strict ${language^} release inventory requires exactly one native policy receipt for every configured native target"
             return 4
         fi
         _act_validate_native_manifest_inventory "$tool" "$manifest" true
@@ -22813,6 +23018,7 @@ export -f _act_rust_native_build_env _act_rust_native_selectors_json
 export -f _act_validate_strict_rust_result _act_validate_strict_native_result
 export -f _act_strict_go_workfile_json _act_strict_go_build_env _act_validate_strict_go_result
 export -f _act_validate_strict_go_source_flags _act_validate_strict_go_command_sources
+export -f _act_strict_bun_source_policy_json _act_validate_strict_bun_result
 export -f act_run_native_build act_orchestrate_build act_generate_manifest
 export -f _act_result_artifact_receipts _act_target_result_available
 export -f _act_backend_result_json _act_artifact_transfer_interrupted _act_native_preparation_interrupted
