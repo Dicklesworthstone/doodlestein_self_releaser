@@ -3587,7 +3587,7 @@ Manage repository registry.
 
 ```bash
 dsr repos list [--format table|json]
-dsr repos add <owner/repo> [--name <tool>] [--local-path <path>] [--language <lang>] [--build-config <file>] [--dry-run]
+dsr repos add <owner/repo> [--name <tool>] [--local-path <path>] [--language <lang>] [--build-config <file> | --source-config <file>] [--dry-run]
 dsr repos remove <name> [--dry-run]
 dsr repos validate [--repo <name>]
 dsr repos discover [--org <name>] [--language <lang>]
@@ -3597,7 +3597,7 @@ dsr repos sync [--dry-run]
 | Subcommand | Description |
 |------------|-------------|
 | `list` | List all registered repositories |
-| `add` | Register a repository and optionally import its complete build recipe |
+| `add` | Register a repository and optionally import its build or source-only recipe |
 | `remove` | Remove its registry row and disable its retained recipe for automation |
 | `validate` | Validate repository configurations |
 | `discover` | Discover repositories that could benefit from dsr |
@@ -3628,6 +3628,40 @@ An existing different recipe is refused. A matching recipe is retained unchanged
 creating configuration, cache, state, locks or backups. Registry-only registration
 remains supported and reports when no build recipe exists.
 
+**Registering a source-only tool:**
+
+`repos add --source-config FILE` imports an explicit source publication recipe
+into `repos.d/TOOL.yaml`, without creating or changing `repos.yaml`. The mapping
+must contain exactly `tool_name`, `repo`, an absolute existing `local_path`, and
+`publication_mode: source-only`, with optional boolean `enabled`. Tool names must
+match the source-only publisher's letters, digits, underscores and hyphens
+(starting with a letter or digit). Binary settings, inheritance, language and
+targets are rejected. `--source-config` cannot be combined with `--build-config`
+or `--language`; explicit repository, name and local path selections must agree.
+
+```bash
+dsr repos add owner/project --source-config ./reviewed-source.yaml --dry-run --json
+dsr repos add owner/project --source-config ./reviewed-source.yaml
+dsr release source-only tool-name v1.2.3 --notes-file ./notes.md --no-dispatch
+```
+
+An existing same-tool legacy registry row is a conflict even if it has matching
+metadata or `enabled: false`. A present registry must have a `tools` mapping;
+unrelated entries are retained byte for byte. Registration leases the registry
+alongside the recipe and checks it before and after recipe publication, rolling
+back its own new recipe if a noncooperating registry change is observed. A
+matching retained recipe is checked under its lease without rewriting it or
+adding backups. A differing recipe, including an attempt to replace a retained
+`enabled: false`, is refused. Ordinary registration of an existing source-only
+recipe requires this explicit option so it cannot introduce incompatible legacy
+authority.
+
+The preview and success plan include `registration_mode: "source-only"`,
+`registry_action: "preserve"`, `registry_entry: null`, and the exact recipe and
+destination. No language or default targets are inferred from the source tree.
+Previews create no directories, files, locks or backups. This preserves the
+source-only publisher's existing binary-configuration and zero-asset restrictions.
+
 **Removing automatic release authority:**
 
 `repos remove TOOL` removes the registry row and sets `enabled: false` in an
@@ -3656,7 +3690,8 @@ GitHub `origin`. `--org` keeps checkouts whose GitHub owner matches
 each with its `owner/repo` and local path. `list --format json` is the JSON
 envelope; unknown options and formats exit 4.
 
-`add`, `remove` and `sync` write `repos.yaml`. With `--dry-run` (or the global
+Ordinary `add`, `remove` and `sync` can write `repos.yaml`; `add --source-config`
+preserves it. With `--dry-run` (or the global
 `-n`) they show the change and leave the file alone (`details.dry_run`). A
 failed write exits 1 rather than reporting success. `validate` exits 1 when
 any repository has errors (JSON mode included) and 4 when `--repo` names

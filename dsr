@@ -16948,11 +16948,12 @@ cmd_repos_add() {
     local language=""
     local name=""
     local build_config="" build_document=null selected_recipe=null
+    local source_config="" selected_config="" source_only=false
     local dry_run="${DRY_RUN:-false}"
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --local-path|-p|--language|-l|--name|-n|--build-config)
+            --local-path|-p|--language|-l|--name|-n|--build-config|--source-config)
                 [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || {
                     log_error "$1 requires a value"; return 4;
                 }
@@ -16961,6 +16962,7 @@ cmd_repos_add() {
                     --language|-l) language="$2" ;;
                     --name|-n) name="$2" ;;
                     --build-config) build_config="$2" ;;
+                    --source-config) source_config="$2" ;;
                 esac
                 shift 2 ;;
             --dry-run)
@@ -16969,11 +16971,12 @@ cmd_repos_add() {
                 ;;
             --help|-h)
                 cat <<'EOF'
-dsr repos add - Register a repository and an optional complete build recipe
+dsr repos add - Register a repository and an optional release recipe
 
 USAGE:
     dsr repos add <owner/repo|name> [--name <tool>] [--local-path <path>]
-                  [--language <lang>] [--build-config <file>] [--dry-run]
+                  [--language <lang>] [--build-config <file> | --source-config <file>]
+                  [--dry-run]
 
 --build-config imports a complete repos.d YAML mapping with tool_name, repo,
 local_path, language and targets. Explicit selections must agree with it.
@@ -16981,6 +16984,11 @@ The recipe and registry are staged together, preserving existing files and
 backups. A conflicting recipe is never overwritten; an existing enabled:false
 remains disabled. Without a selected recipe, registration alone does not make
 a tool buildable. --dry-run prints the exact selected recipe and writes nothing.
+
+--source-config imports a source-only recipe with tool_name, repo, local_path
+and publication_mode: source-only (plus optional boolean enabled). It writes
+only repos.d, preserving the absence of a same-tool repos.yaml entry required
+by 'release source-only'. It cannot be combined with --build-config or --language.
 EOF
                 return 0 ;;
             -*)
@@ -16996,20 +17004,29 @@ EOF
     done
 
     if [[ -z "$repo_input" ]]; then
-        log_error "Usage: dsr repos add <owner/repo|name> [--build-config <file>] [--local-path <path>] [--language <lang>]"
+        log_error "Usage: dsr repos add <owner/repo|name> [--build-config <file> | --source-config <file>] [--local-path <path>] [--language <lang>]"
         return 4
     fi
+
+    if [[ -n "$source_config" ]]; then
+        if [[ -n "$build_config" || -n "$language" ]]; then
+            log_error "--source-config cannot be combined with --build-config or --language"
+            return 4
+        fi
+        source_only=true
+    fi
+    selected_config="${source_config:-$build_config}"
 
     if ! command -v yq >/dev/null || ! command -v jq >/dev/null; then
         log_error "yq (mikefarah v4) and jq are required to register repositories"
         return 3
     fi
     _dsr_require guardrails || return 3
-    if [[ -n "$build_config" ]]; then
-        [[ -f "$build_config" && ! -L "$build_config" ]] || {
-            log_error "--build-config requires a regular non-symlink YAML file"; return 4;
+    if [[ -n "$selected_config" ]]; then
+        [[ -f "$selected_config" && ! -L "$selected_config" ]] || {
+            log_error "Recipe import requires a regular non-symlink YAML file"; return 4;
         }
-        build_document=$(_config_read_single_mapping_json "$build_config") || return $?
+        build_document=$(_config_read_single_mapping_json "$selected_config") || return $?
         if [[ -z "$name" && "$repo_input" == */* ]]; then
             name=$(jq -er '.tool_name | strings | select(length > 0)' <<< "$build_document") || return 4
         fi
@@ -17035,7 +17052,12 @@ EOF
         build_document=$(_config_read_single_mapping_json "$retained_recipe") || return $?
     fi
     if [[ "$build_document" != null ]]; then
-        if [[ -n "$build_config" ]]; then
+        if $source_only; then
+            _config_validate_source_recipe "$name" "$build_document" || return $?
+        elif jq -e '.publication_mode == "source-only"' <<< "$build_document" >/dev/null; then
+            log_error "Use --source-config to register a source-only recipe without legacy registry authority"
+            return 4
+        elif [[ -n "$build_config" ]]; then
             if ! jq -e --arg name "$name" '
                 .tool_name == $name and
                 (.repo | type == "string" and test("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")) and
@@ -17075,8 +17097,8 @@ EOF
                 log_error "Local source selection conflicts with the build recipe"; return 4;
             }
         fi
-        if [[ -n "$build_config" && ! -d "$recipe_path" ]]; then
-            log_error "Build recipe local_path is not an existing directory"; return 4
+        if [[ -n "$selected_config" && ! -d "$recipe_path" ]]; then
+            log_error "Recipe local_path is not an existing directory"; return 4
         fi
         [[ -z "$recipe_repo" ]] || repo="$recipe_repo"
         [[ -z "$recipe_path" ]] || local_path="$recipe_path"
@@ -17096,7 +17118,7 @@ EOF
         }
 
         # Auto-detect language if not specified
-        if [[ -z "$language" && -d "$local_path" ]]; then
+        if ! $source_only && [[ -z "$language" && -d "$local_path" ]]; then
             if [[ -f "$local_path/Cargo.toml" ]]; then
                 language="rust"
             elif [[ -f "$local_path/go.mod" ]]; then
@@ -17127,16 +17149,25 @@ EOF
     if [[ -n "$repo" && ! "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
         log_error "Could not resolve a GitHub owner/repository"; return 4
     fi
-    local entry plan write_status=0 targets='["linux/amd64","darwin/arm64","windows/amd64"]'
+    local entry plan write_status=0 registration_action=add recipe_label="Build recipe"
+    local targets='["linux/amd64","darwin/arm64","windows/amd64"]'
     if [[ "$build_document" != null ]]; then
         # Keep the selected spelling, including a symlinked source directory;
         # the recipe and registry must describe exactly the same local input.
         if [[ -n "$recipe_path" ]]; then local_path="$recipe_path"; fi
-        targets=$(jq -c --argjson defaults "$targets" '.targets // $defaults' <<< "$build_document") || return 4
+        if ! $source_only; then
+            targets=$(jq -c --argjson defaults "$targets" '.targets // $defaults' <<< "$build_document") || return 4
+        fi
     fi
-    entry=$(jq -nc --arg repo "$repo" --arg path "$local_path" --arg language "$language" --argjson targets "$targets" '
-        {repo:$repo,local_path:$path,language:$language,targets:$targets} | with_entries(select(.value != ""))') || return 4
-    plan=$(config_repos_change add "$name" "$entry" "$selected_recipe" "$dry_run") || write_status=$?
+    if $source_only; then
+        registration_action=add-source
+        recipe_label="Source-only recipe"
+        entry=$(jq -c 'del(.tool_name)' <<< "$build_document") || return 4
+    else
+        entry=$(jq -nc --arg repo "$repo" --arg path "$local_path" --arg language "$language" --argjson targets "$targets" '
+            {repo:$repo,local_path:$path,language:$language,targets:$targets} | with_entries(select(.value != ""))') || return 4
+    fi
+    plan=$(config_repos_change "$registration_action" "$name" "$entry" "$selected_recipe" "$dry_run") || write_status=$?
     if [[ $write_status -ne 0 ]]; then
         log_error "Repository registration did not complete; '$name' was not added"
         if $JSON_MODE; then
@@ -17156,14 +17187,14 @@ EOF
         [[ -n "$repo" ]] && log_info "  repo: $repo"
         [[ -n "$local_path" ]] && log_info "  local_path: $local_path"
         [[ -n "$language" ]] && log_info "  language: $language"
-        log_info "Build recipe: $(jq -r '.build_config_action + " " + .build_config_file' <<< "$plan")"
+        log_info "$recipe_label: $(jq -r '.build_config_action + " " + .build_config_file' <<< "$plan")"
         return 0
     else
         log_ok "Added repository: $name"
         [[ -n "$repo" ]] && log_info "  repo: $repo"
         [[ -n "$local_path" ]] && log_info "  local_path: $local_path"
         [[ -n "$language" ]] && log_info "  language: $language"
-        [[ "$build_document" == null ]] || log_info "Build recipe: $(jq -r '.build_config_action + " " + .build_config_file' <<< "$plan")"
+        [[ "$build_document" == null ]] || log_info "$recipe_label: $(jq -r '.build_config_action + " " + .build_config_file' <<< "$plan")"
     fi
 
     # `repos add` writes the registry, but the build runner reads only

@@ -955,6 +955,249 @@ PY
     harness_teardown
 }
 
+test_repos_source_recipe_lifecycle() {
+    ((TESTS_RUN++))
+    if [[ "$HAS_YQ" != true ]]; then
+        skip "yq required for source-only recipe lifecycle"
+        return 0
+    fi
+    harness_setup
+    if python3 - "$DSR_CMD" "$TEST_TMPDIR" <<'PY'
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+command, work = map(Path, sys.argv[1:])
+base = work / 'source-recipe-lifecycle'
+base.mkdir()
+sequence = 0
+
+def check(label, condition):
+    if not condition:
+        raise AssertionError(label)
+    print('  PASS: ' + label, flush=True)
+
+def create_case(name):
+    case = base / name
+    (case / 'source').mkdir(parents=True)
+    # Native language discovery must not add build authority to this recipe.
+    (case / 'source/go.mod').write_text('module example.invalid/source-only\n')
+    env = dict(os.environ, DSR_CONFIG_DIR=str(case / 'config'),
+        DSR_CONFIG_FILE=str(case / 'config/config.yaml'),
+        DSR_REPOS_FILE=str(case / 'config/repos.yaml'),
+        DSR_HOSTS_FILE=str(case / 'config/hosts.yaml'),
+        DSR_STATE_DIR=str(case / 'state'), DSR_CACHE_DIR=str(case / 'cache'),
+        DSR_LOG_FILE=str(case / 'state/run.log'),
+        ACT_REPOS_DIR=str(case / 'config/repos.d'), NO_COLOR='1')
+    recipe = dict(tool_name='picked', repo='owner/source-repository',
+        local_path=str(case / 'source'), publication_mode='source-only')
+    source = case / 'selected.yaml'
+    source.write_text(json.dumps(recipe) + '\n')
+    return case, env, recipe, source
+
+def run(env, *args, expected=0):
+    global sequence
+    sequence += 1
+    proc = subprocess.run([str(command), '--json', 'repos', *map(str, args)],
+        env=env, text=True, capture_output=True, timeout=20)
+    (base / ('call-' + str(sequence) + '.stdout')).write_text(proc.stdout)
+    (base / ('call-' + str(sequence) + '.stderr')).write_text(proc.stderr)
+    check('public command status: ' + ' '.join(map(str, args)), proc.returncode == expected)
+    if not proc.stdout.strip():
+        return None
+    result = json.loads(proc.stdout)
+    check('one truthful public command result', result['exit_code'] == proc.returncode)
+    return result
+
+def read(path):
+    return json.loads(subprocess.check_output(['yq', '-o=json', '.', str(path)], text=True))
+
+case, env, recipe, source = create_case('import-remove-reimport')
+preview = run(env, 'add', 'owner/source-repository', '--source-config', source, '--dry-run')
+plan = preview['details']['plan']
+check('source-only preview exposes the exact recipe and absence of registry writes',
+    plan['build_config'] == recipe and plan['build_config_action'] == 'create' and
+    plan['registry_entry'] is None and plan['registry_action'] == 'preserve' and
+    plan['registration_mode'] == 'source-only' and
+    'language' not in preview['details']['added'][0] and
+    'targets' not in preview['details']['added'][0])
+check('source-only first-use preview creates no configuration, cache or state',
+    not any((case / name).exists() for name in ('config', 'state', 'cache')))
+run(env, 'add', 'owner/source-repository', '--source-config', source)
+installed, registry = case / 'config/repos.d/picked.yaml', case / 'config/repos.yaml'
+check('source-only import installs exactly the recipe without a legacy registry',
+    read(installed) == recipe and not registry.exists())
+listed = run(env, 'list')
+check('the effective repository inventory includes the imported source-only tool',
+    listed['details']['repos'][0]['name'] == 'picked' and
+    listed['details']['repos'][0]['repo'] == recipe['repo'])
+original = installed.read_bytes()
+run(env, 'remove', 'picked', '--dry-run')
+check('source-only removal preview preserves every recipe byte and registry absence',
+    installed.read_bytes() == original and not registry.exists())
+run(env, 'remove', 'picked')
+disabled = dict(recipe, enabled=False)
+check('removal retains source publication settings and the explicit automation opt-out',
+    read(installed) == disabled and not registry.exists())
+disabled_bytes = installed.read_bytes()
+backups = list(installed.parent.glob('picked.yaml.bak.*'))
+run(env, 'add', 'owner/source-repository', '--source-config', source, expected=2)
+check('reimport cannot replace a disabled source recipe with an enabled selection',
+    installed.read_bytes() == disabled_bytes and not registry.exists())
+source.write_text(json.dumps(disabled) + '\n')
+reimported = run(env, 'add', 'picked', '--source-config', source)
+check('matching source-only reimport preserves opt-out bytes without new backups',
+    reimported['details']['plan']['build_config_action'] == 'preserve' and
+    installed.read_bytes() == disabled_bytes and not registry.exists() and
+    list(installed.parent.glob('picked.yaml.bak.*')) == backups)
+run(env, 'add', 'picked', expected=4)
+run(env, 'add', 'picked', '--build-config', source, expected=4)
+check('other registration paths cannot give a source-only recipe legacy authority',
+    not registry.exists() and installed.read_bytes() == disabled_bytes)
+
+for label, fields in [
+    ('native-command', {'build_cmd': 'go build'}), ('native-language', {'language': 'go'}),
+    ('native-targets', {'targets': ['linux/amd64']}), ('inheritance', {'extends': 'other.yaml'}),
+    ('binary-contract', {'release_contract': {}}), ('binary-name', {'binary_name': 'picked'}),
+    ('null-enabled', {'enabled': None}), ('string-enabled', {'enabled': 'false'}),
+    ('wrong-mode', {'publication_mode': 'binary'}), ('publisher-name', {'tool_name': 'picked.tool'}),
+    ('repository-control', {'repo': 'owner/source-repository\n'}),
+]:
+    case, env, recipe, source = create_case('reject-' + label)
+    recipe.update(fields)
+    source.write_text(json.dumps(recipe))
+    run(env, 'add', 'owner/source-repository', '--source-config', source, expected=4)
+    check(label + ' is rejected before configuration or recovery files are created',
+        not (case / 'config').exists())
+
+for label in ('missing-name', 'missing-checkout', 'duplicate-key', 'source-symlink',
+              'explicit-language', 'both-recipes', 'explicit-repository', 'explicit-path'):
+    case, env, recipe, source = create_case('reject-' + label)
+    args = ['add', 'owner/source-repository', '--source-config', source]
+    if label == 'missing-name':
+        del recipe['tool_name']; source.write_text(json.dumps(recipe))
+    elif label == 'missing-checkout':
+        recipe['local_path'] = str(case / 'unavailable'); source.write_text(json.dumps(recipe))
+    elif label == 'duplicate-key':
+        source.write_text('tool_name: picked\ntool_name: other\n')
+    elif label == 'source-symlink':
+        linked = case / 'linked.yaml'; linked.symlink_to(source); args[-1] = linked
+    elif label == 'explicit-language': args += ['--language', 'go']
+    elif label == 'both-recipes': args += ['--build-config', source]
+    elif label == 'explicit-repository': args[1] = 'owner/other'
+    else: args += ['--local-path', str(base)]
+    run(env, *args, expected=4)
+    check(label + ' leaves all configuration absent', not (case / 'config').exists())
+
+for label, document in [
+    ('selected-row', {'tools': {'picked': {'repo': 'owner/source-repository'}}}),
+    ('disabled-row', {'tools': {'picked': {'enabled': False}}}),
+    ('null-row', {'tools': {'picked': None}}), ('null-tools', {'tools': None}),
+    ('array-tools', {'tools': []}), ('missing-tools', {}),
+]:
+    case, env, recipe, source = create_case('registry-' + label)
+    registry = case / 'config/repos.yaml'
+    registry.parent.mkdir()
+    registry.write_text(json.dumps(document) + '\n')
+    original = registry.read_bytes()
+    run(env, 'add', 'picked', '--source-config', source, expected=4)
+    check(label + ' cannot be hidden by a source-only import',
+        registry.read_bytes() == original and list(registry.parent.iterdir()) == [registry])
+
+for label in ('symlink', 'directory'):
+    case, env, recipe, source = create_case('registry-' + label)
+    registry = case / 'config/repos.yaml'
+    registry.parent.mkdir()
+    if label == 'symlink': registry.symlink_to(source)
+    else: registry.mkdir()
+    run(env, 'add', 'picked', '--source-config', source, expected=4)
+    check(label + ' registry destinations are refused before recipe publication',
+        not (case / 'config/repos.d').exists() and source.read_text() == json.dumps(recipe) + '\n')
+
+for present in (False, True):
+    case, env, recipe, source = create_case('registry-lease-' + str(present))
+    installed, registry = case / 'config/repos.d/picked.yaml', case / 'config/repos.yaml'
+    if present:
+        registry.parent.mkdir()
+        registry.write_text('# Retain this unrelated registry exactly.\ntools:\n  unrelated:\n    repo: owner/unrelated\n')
+    original = registry.read_bytes() if present else None
+    original_stat = registry.stat() if present else None
+    binary = case / 'bin'; binary.mkdir()
+    marker = case / 'lease-observed'
+    shim = binary / 'ln'
+    shim.write_text('#!/usr/bin/env bash\n'
+        'if [[ "${@: -1}" == "$DSR_TEST_RECIPE" ]]; then\n'
+        '  [[ -s "$DSR_REPOS_FILE.init.lock/owner" ]] || exit 91\n'
+        '  "$DSR_TEST_COMMAND" --json repos add competing --local-path "$DSR_TEST_SOURCE" '
+        '> "$DSR_TEST_MARKER.stdout" 2> "$DSR_TEST_MARKER.stderr"\n'
+        '  [[ $? == 2 ]] || exit 92\n'
+        '  printf "held\\n" > "$DSR_TEST_MARKER"\n'
+        'fi\nexec ' + shutil.which('ln') + ' "$@"\n')
+    shim.chmod(0o755)
+    env.update(PATH=str(binary) + os.pathsep + env['PATH'], DSR_TEST_COMMAND=str(command),
+        DSR_TEST_RECIPE=str(installed), DSR_TEST_SOURCE=str(case / 'source'), DSR_TEST_MARKER=str(marker))
+    run(env, 'add', 'picked', '--source-config', source)
+    check('registry lease blocks a competing real registrar through recipe publication: ' + str(present),
+        marker.read_text() == 'held\n' and
+        (registry.read_bytes() if registry.exists() else None) == original and
+        (not present or (registry.stat().st_ino, registry.stat().st_mode) ==
+                        (original_stat.st_ino, original_stat.st_mode)) and
+        not list((case / 'config').rglob('repos.yaml.bak.*')) and
+        not list((case / 'config').rglob('*.init.lock')))
+
+case, env, recipe, source = create_case('late-registry-conflict')
+installed, registry = case / 'config/repos.d/picked.yaml', case / 'config/repos.yaml'
+binary = case / 'bin'; binary.mkdir()
+conflict = {'tools': {'picked': {'repo': 'owner/competing'}}}
+injected = case / 'injected.json'; injected.write_text(json.dumps(conflict) + '\n')
+shim = binary / 'ln'
+shim.write_text('#!/usr/bin/env bash\n' + shutil.which('ln') + ' "$@" || exit $?\n'
+    'if [[ "${@: -1}" == "$DSR_TEST_RECIPE" ]]; then\n'
+    '  ' + shutil.which('cp') + ' "$DSR_TEST_INJECTED" "$DSR_REPOS_FILE" || exit $?\nfi\n')
+shim.chmod(0o755)
+env.update(PATH=str(binary) + os.pathsep + env['PATH'], DSR_TEST_RECIPE=str(installed),
+           DSR_TEST_INJECTED=str(injected))
+run(env, 'add', 'picked', '--source-config', source, expected=2)
+check('registry conflict after recipe link rolls back only the newly published recipe',
+    not installed.exists() and registry.read_bytes() == injected.read_bytes() and
+    not list((case / 'config').rglob('*.init.lock')))
+
+for changed in ('registry', 'recipe'):
+    case, env, recipe, source = create_case('preserved-dependency-drift-' + changed)
+    installed, registry = case / 'config/repos.d/picked.yaml', case / 'config/repos.yaml'
+    installed.parent.mkdir(parents=True)
+    installed.write_bytes(source.read_bytes())
+    original = installed.read_bytes()
+    binary = case / 'bin'; binary.mkdir()
+    injected = case / 'injected.json'
+    injected.write_text(json.dumps({'tools': {'picked': {}}} if changed == 'registry'
+                                  else dict(recipe, enabled=False)) + '\n')
+    shim = binary / 'mkdir'
+    shim.write_text('#!/usr/bin/env bash\n' + shutil.which('mkdir') + ' "$@" || exit $?\n'
+        'if [[ "${@: -1}" == "$DSR_REPOS_FILE.init.lock" ]]; then\n'
+        '  ' + shutil.which('cp') + ' "$DSR_TEST_INJECTED" "$DSR_TEST_CHANGED" || exit $?\nfi\n')
+    shim.chmod(0o755)
+    env.update(PATH=str(binary) + os.pathsep + env['PATH'], DSR_TEST_INJECTED=str(injected),
+               DSR_TEST_CHANGED=str(registry if changed == 'registry' else installed))
+    run(env, 'add', 'picked', '--source-config', source, expected=2)
+    check('a no-write reimport still checks its changed ' + changed + ' dependency under the leases',
+        (registry if changed == 'registry' else installed).read_bytes() == injected.read_bytes() and
+        (changed != 'registry' or installed.read_bytes() == original) and
+        not list((case / 'config').rglob('*.bak.*')) and
+        not list((case / 'config').rglob('*.init.lock')))
+print('Source-only recipe lifecycle evidence: ' + str(base), flush=True)
+PY
+    then
+        pass "source-only recipe registration, opt-out and registry dependency custody"
+    else
+        fail "source-only recipe registration, opt-out and registry dependency custody"
+    fi
+    harness_teardown
+}
+
 # ============================================================================
 # Cleanup
 # ============================================================================
@@ -971,6 +1214,10 @@ trap cleanup EXIT
 # Focused invocations keep the same assertions and subprocess deadlines as the
 # complete suite, including for a paired run against an older CLI checkout.
 case "${1:-}" in
+    --source-recipe-only)
+        test_repos_source_recipe_lifecycle
+        [[ "$TESTS_FAILED" -eq 0 ]]
+        exit $? ;;
     --build-recipe-only)
         test_repos_build_recipe_lifecycle
         [[ "$TESTS_FAILED" -eq 0 ]]
@@ -1017,6 +1264,7 @@ echo ""
 echo "Dry runs and exit codes:"
 test_repos_add_remove_dry_run_change_nothing
 test_repos_build_recipe_lifecycle
+test_repos_source_recipe_lifecycle
 test_repos_validate_exit_codes
 test_repos_sync_dry_run_and_partial_failure
 

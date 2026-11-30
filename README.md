@@ -1739,6 +1739,7 @@ Manage repository registry.
 ```bash
 dsr repos list                                  # List registered repos
 dsr repos add owner/repo --local-path /path     # Add a repo
+dsr repos add owner/repo --source-config ./source.yaml  # Import a source-only recipe
 dsr repos remove repo-name                      # Remove a repo
 dsr repos validate                              # Validate all configs
 ```
@@ -1747,6 +1748,16 @@ Repository commands keep progress and errors on stderr and suppress persistent
 session logging. A `DSR_LOG_FILE` path that points at `repos.yaml` or a per-tool
 configuration therefore cannot corrupt it during reads, previews, edits or
 argument errors.
+
+For a source-only release, `--source-config FILE` imports the reviewed
+`tool_name`, `repo`, absolute existing `local_path`, and
+`publication_mode: source-only` mapping into `repos.d`. An optional `enabled`
+value must be a boolean. The importer adds no language, binary targets or
+legacy `repos.yaml` row; an existing same-tool registry row is a conflict.
+Use `--dry-run --json` to inspect the exact recipe and paths before writing.
+Removal retains the recipe with `enabled: false`, and an explicit
+`dsr release source-only` remains available. Matching reimports preserve that
+opt-out; a different recipe is refused.
 
 ### `dsr config`
 

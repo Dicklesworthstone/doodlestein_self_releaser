@@ -254,6 +254,13 @@ def test_removed_source_only_release():
             '--notes-file', str(case / 'notes.md'), '--no-dispatch']
 
     case, repo, config = setup('removed-source-only-cli')
+    selected = case / 'selected-source.yaml'
+    (case / 'repos.d' / 'app.yaml').rename(selected)
+    registered = run(case, 'register', ['repos', 'add', 'owner/app', '--source-config', str(selected)])
+    assert_ok('real CLI registers a source-only recipe without native defaults or registry authority',
+              registered.returncode == 0 and not (case / 'repos.yaml').exists() and
+              json.loads(subprocess.check_output(['yq', '-o=json', '.',
+                         str(case / 'repos.d' / 'app.yaml')], text=True)) == config)
     removed = run(case, 'remove', ['repos', 'remove', 'app'])
     assert_ok('real CLI removes source-only automation with no legacy registry',
               removed.returncode == 0 and not (case / 'repos.yaml').exists())

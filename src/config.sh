@@ -299,6 +299,8 @@ _config_init_apply() {
         [[ -n "$generation" ]] || generation="${init_stages[index]##*/}"
     done
 
+    "${init_dependency_check:-:}" || return $?
+
     for ((index = 0; index < ${#canonical_paths[@]}; index++)); do
         ${init_selected[index]} || continue
         path="${canonical_paths[index]}"
@@ -393,12 +395,14 @@ _config_init_apply() {
 
     # Recheck the entire set after preparation, then each leaf immediately
     # before publication. Cooperating initializers hold the same leaf locks.
+    "${init_dependency_check:-:}" || return $?
     for ((index = 0; index < ${#canonical_paths[@]}; index++)); do
         ${init_selected[index]} || continue
         _config_init_original_unchanged "$index" || return $?
     done
     for ((index = 0; index < ${#canonical_paths[@]}; index++)); do
         ${init_selected[index]} || continue
+        "${init_dependency_check:-:}" || return $?
         _config_init_original_unchanged "$index" || return $?
         path="${canonical_paths[index]}"
         stage="${init_stages[index]}"
@@ -420,6 +424,7 @@ _config_init_apply() {
             return 1
         fi
     done
+    "${init_dependency_check:-:}" || return $?
 }
 
 _config_init_original_unchanged() {
@@ -513,7 +518,7 @@ _config_init_cleanup() {
 # Usage: config_init [--force] [--dry-run]
 config_init() {
     local force=false dry_run="${DRY_RUN:-false}" status=0 path previous parent index prior init_attempted_count=0
-    local init_renderer=_config_init_render_default
+    local init_renderer=_config_init_render_default init_dependency_check=:
     local -a init_paths=("$DSR_CONFIG_FILE" "$DSR_HOSTS_FILE" "$DSR_REPOS_FILE")
     local -a canonical_paths=("" "" "") backups=("" "" "")
     local -a init_locks=("" "" "") init_stages=("" "" "") init_before=("" "" "")
@@ -886,7 +891,7 @@ _config_value_render() {
 _config_persist_value() {
     local init_key="$1" init_value="$2" init_missing_schema="${3:-false}"
     local dry_run="${4:-${DRY_RUN:-false}}" force=true status=0 init_attempted_count=0
-    local init_renderer=_config_value_render path
+    local init_renderer=_config_value_render init_dependency_check=: path
     local -a canonical_paths=("") backups=("") init_locks=("") init_stages=("")
     local -a init_before=("") init_candidates=("") init_selected=(true) init_attempted=()
     _DSR_CONFIG_INIT_BACKUP_PATHS=()
@@ -974,16 +979,61 @@ _config_repos_render() {
     fi
 }
 
+# Source-only imports have no legacy registry row. Accept the publisher's
+# deliberately narrow configuration, with a complete explicit import identity.
+_config_validate_source_recipe() {
+    local name="$1" recipe="$2"
+    [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] &&
+        jq -e --arg name "$name" '
+            type == "object" and
+            ((keys - ["tool_name","repo","local_path","publication_mode","enabled"]) | length == 0) and
+            .tool_name == $name and .publication_mode == "source-only" and
+            (.repo | type == "string" and test("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$") and (test("[[:cntrl:]]") | not)) and
+            (.local_path | type == "string" and startswith("/") and (test("[[:cntrl:]]") | not)) and
+            ((has("enabled") | not) or (.enabled | type == "boolean"))
+        ' <<< "$recipe" >/dev/null || {
+            _config_init_error "Source-only recipe requires matching tool_name, repo, absolute local_path and publication_mode: source-only; only boolean enabled is optional"
+            return 4
+        }
+}
+
+# A source-only registration must not acquire legacy build authority while its
+# recipe is being published. The registry (and a matching retained recipe) is
+# leased without writing it. Recheck after acquiring leases, before publishing,
+# and after publication so a noncooperating writer causes guarded rollback.
+_config_repos_source_dependencies_unchanged() {
+    local index path observed
+    for index in 0 1; do
+        ${init_selected[index]} && continue
+        path="${canonical_paths[index]}"
+        observed=null
+        if [[ -e "$path" || -L "$path" ]]; then
+            if [[ -L "$path" || ! -f "$path" ]]; then
+                _config_init_error "Source-only registration dependency changed: $path"
+                return 2
+            fi
+            observed=$(_config_read_single_mapping_json "$path") || return 2
+        fi
+        if [[ "$observed" != "${repo_before[index]}" ]]; then
+            _config_init_error "Source-only registration dependency changed: $path"
+            return 2
+        fi
+    done
+}
+
 # Register a selected build recipe with the registry in one guarded edit, or remove a
 # registry entry while disabling its retained recipe. Removing a registry row
 # alone cannot revoke repos.d automation, whose configuration takes precedence.
+# add-source installs only the explicitly selected source-only recipe, preserving
+# the absence of legacy registry authority through a locked read dependency.
 # No recipe is deleted or silently re-enabled. Output is the exact admitted
 # plan for both previews and completed mutations.
-# Usage: config_repos_change <add|remove> <name> <entry-json> <recipe-json|null> [dry-run]
+# Usage: config_repos_change <add|add-source|remove> <name> <entry-json> <recipe-json|null> [dry-run]
 config_repos_change() {
     local repo_action="$1" repo_name="$2" repo_entry="$3" repo_recipe="$4"
     local dry_run="${5:-false}" force=true status=0 init_attempted_count=0
-    local init_renderer=_config_repos_render index path entry_exists=false recipe_action=none plan
+    local init_renderer=_config_repos_render init_dependency_check=:
+    local index path entry_exists=false recipe_action=none plan
     local -a canonical_paths=("" "") backups=("" "") init_locks=("" "") init_stages=("" "")
     local -a init_before=("" "") init_candidates=("" "") init_selected=(false false) init_attempted=()
     local -a init_lock_only=(true false)
@@ -992,7 +1042,7 @@ config_repos_change() {
     _DSR_CONFIG_INIT_ERROR=""
     _DSR_CONFIG_INIT_ROLLED_BACK=false
     _DSR_CONFIG_INIT_RECOVERY_REQUIRED=false
-    [[ "$repo_action" == add || "$repo_action" == remove ]] &&
+    [[ "$repo_action" == add || "$repo_action" == add-source || "$repo_action" == remove ]] &&
         [[ "$repo_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] &&
         [[ "$dry_run" == true || "$dry_run" == false ]] || return 4
     command -v yq >/dev/null && command -v jq >/dev/null || return 3
@@ -1030,12 +1080,28 @@ config_repos_change() {
             entry_exists=true
         fi
     fi
-    if [[ "$repo_action" == add ]]; then
+    if [[ "$repo_action" == add || "$repo_action" == add-source ]]; then
         if $entry_exists; then
-            _config_init_error "Repository '$repo_name' already exists"
+            if [[ "$repo_action" == add-source ]]; then
+                _config_init_error "Source-only registration refuses conflicting legacy registry configuration for '$repo_name'"
+            else
+                _config_init_error "Repository '$repo_name' already exists"
+            fi
             return 4
         fi
-        jq -e 'type == "object"' <<< "$repo_entry" >/dev/null || return 4
+        if [[ "$repo_action" == add-source ]]; then
+            _config_validate_source_recipe "$repo_name" "$repo_recipe" || return $?
+            if [[ "${repo_before[1]}" != null ]] && ! jq -e '.tools | type == "object"' \
+                <<< "${repo_before[1]}" >/dev/null; then
+                _config_init_error "Source-only registration requires a valid legacy registry with no selected tool entry"
+                return 4
+            fi
+            repo_entry=null
+            init_lock_only[1]=true
+            init_dependency_check=_config_repos_source_dependencies_unchanged
+        else
+            jq -e 'type == "object"' <<< "$repo_entry" >/dev/null || return 4
+        fi
         if [[ "$repo_recipe" != null ]]; then
             jq -e 'type == "object"' <<< "$repo_recipe" >/dev/null || return 4
             if [[ "${repo_before[0]}" == null ]]; then
@@ -1049,7 +1115,7 @@ config_repos_change() {
         elif [[ "${repo_before[0]}" != null ]]; then
             recipe_action=preserve; repo_recipe="${repo_before[0]}"
         fi
-        if [[ "$repo_recipe" != null ]] && ! printf '%s\n%s\n' "$repo_entry" "$repo_recipe" | jq -es '
+        if [[ "$repo_action" == add && "$repo_recipe" != null ]] && ! printf '%s\n%s\n' "$repo_entry" "$repo_recipe" | jq -es '
             .[0] as $entry | .[1] as $recipe |
             all(["repo","local_path","language","targets"][]; . as $key |
                 ($entry | has($key) | not) or $recipe[$key] == null or $entry[$key] == $recipe[$key])
@@ -1057,7 +1123,7 @@ config_repos_change() {
             _config_init_error "Registry selection differs from the retained build recipe"
             return 4
         fi
-        init_selected[1]=true
+        if [[ "$repo_action" == add ]]; then init_selected[1]=true; fi
     else
         if ! $entry_exists && [[ "${repo_before[0]}" == null ]]; then
             _config_init_error "Repository '$repo_name' not found"
@@ -1080,6 +1146,9 @@ config_repos_change() {
         '{registry_file:$registry,registry_entry:$entry[0],build_config_file:$recipe_path,
           build_config_action:$recipe_action,build_config:$recipe[0]}' \
         3<<< "$repo_entry" 4<<< "$repo_recipe") || return 4
+    if [[ "$repo_action" == add-source ]]; then
+        plan=$(jq -c '. + {registration_mode:"source-only",registry_action:"preserve"}' <<< "$plan") || return 4
+    fi
     if [[ "$dry_run" == true ]]; then printf '%s\n' "$plan"; return 0; fi
     # Disable first on removal; never expose a registry deletion while the
     # higher-precedence recipe still authorizes automatic releases.
