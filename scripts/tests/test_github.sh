@@ -2571,6 +2571,14 @@ test_release_upload_scenario() (
     fi
     result=$(gh_upload_asset_dual 'https://uploads.github.com/repos/owner/repo/releases/9/assets{?name,label}' \
       "$source" tool v1.2.3 linux amd64 tar.gz 2> "$fixture/stderr") || status=$?
+  elif [[ "$scenario" == pinned-* ]]; then
+    local pin="$digest"
+    case "$scenario" in
+      pinned-changed) printf 'RELEASE-payload\000\001\377\n' > "$source" ;;
+      pinned-invalid) pin='' ;;
+    esac
+    result=$(gh_upload_asset 'https://uploads.github.com/repos/owner/repo/releases/9/assets{?name,label}' \
+      "$source" application/gzip --sha256 "$pin" 2> "$fixture/stderr") || status=$?
   else
     result=$(gh_upload_asset 'https://uploads.github.com/repos/owner/repo/releases/9/assets{?name,label}' \
       "$source" application/gzip 2> "$fixture/stderr") || status=$?
@@ -2603,7 +2611,9 @@ test_release_upload_scenario() (
       grep -Fq '?name=asset%2Bbuild.tar.gz' "$calls" || return 1
     fi
   fi
-  if [[ "$scenario" != no-token ]]; then
+  if [[ "$scenario" == pinned-changed || "$scenario" == pinned-invalid ]]; then
+    [[ ! -s "$calls" ]] || return 1
+  elif [[ "$scenario" != no-token ]]; then
     grep -Fq 'Cache-Control: no-cache, no-store, max-age=0' "$calls" || return 1
   fi
   case "$scenario" in
@@ -2887,6 +2897,7 @@ gh() {
         'auth status') return 0 ;;
         'api repos/owner/repo/releases/9/assets?per_page=100&page=1')
             printf 'GET\n' >> "$case_dir/requests"
+            [[ " $* " != *' --include '* ]] || printf 'HTTP/2.0 200 OK\r\n\r\n'
             cat "$case_dir/remote.json"
             ;;
         *) return 90 ;;
@@ -3058,6 +3069,9 @@ run_upload_deadline_regressions() {
     run_test "upload_$scenario" test_release_upload_scenario "$scenario" "$status" "$posts" "$downloads"
   done <<'UPLOAD_DEADLINE_COMPATIBILITY'
 fresh 0 1 0
+pinned-fresh 0 1 0
+pinned-changed 4 0 0
+pinned-invalid 4 0 0
 existing 0 0 0
 legacy 0 0 1
 lost-response 0 1 0
@@ -3932,6 +3946,9 @@ API_SCENARIOS
       "$scenario" "$expected_status" "$expected_posts" "$expected_downloads"
   done <<'UPLOAD_SCENARIOS'
 fresh 0 1 0
+pinned-fresh 0 1 0
+pinned-changed 4 0 0
+pinned-invalid 4 0 0
 existing 0 0 0
 paginated 0 0 0
 legacy 0 0 1

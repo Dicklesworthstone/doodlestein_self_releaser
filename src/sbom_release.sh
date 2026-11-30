@@ -536,7 +536,7 @@ _sbr_upload_document() {
     sha=$(jq -r '.sha256' <<< "$entry") || return 1
     size=$(jq -r '.size' <<< "$entry") || return 1
     [[ "$(_sbom_hash "$file")" == "$sha" ]] || return 7
-    if receipt=$(_sbr_run gh_upload_asset_named "$upload_url" "$file" "$name" application/json); then :; else
+    if receipt=$(_sbr_run gh_upload_asset_named "$upload_url" "$file" "$name" application/json --sha256 "$sha"); then :; else
         status=$?
         _sbom_log error "SBOM upload failed; completed assets remain available for retry: $name"
         return "$status"

@@ -181,7 +181,7 @@ _rup_upload() {
     sha=$(jq -r '.sha256' <<< "$entry") || return 1
     size=$(jq -r '.size' <<< "$entry") || return 1
     [[ "$(_slsa_sha256 "$source")" == "$sha" ]] || return 7
-    receipt=$(_sbr_run gh_upload_asset_named "$url" "$source" "$name" application/octet-stream) || rc=$?
+    receipt=$(_sbr_run gh_upload_asset_named "$url" "$source" "$name" application/octet-stream --sha256 "$sha") || rc=$?
     if ((rc != 0)); then
         _rup_log "Payload upload failed; retry reconciles retained remote bytes: $name"
         return "$rc"

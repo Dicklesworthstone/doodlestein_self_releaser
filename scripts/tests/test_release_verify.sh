@@ -2759,6 +2759,9 @@ seed_ordinary_verify_repair() {
         yq -i '.local_path = ""' "$DSR_CONFIG_DIR/repos.d/test-tool.yaml" || return 1
     fi
     case "$ORDINARY_REPAIR_MODE" in
+        separate_manifest|separate_manifest_drift)
+            mv "$ORDINARY_REPAIR_MANIFEST" "$DSR_STATE_DIR/artifacts/" || return 1
+            ;;
         source_wrong|source_complete_wrong)
             printf '%040d\n' 3 > "$ORDINARY_REPAIR_ROOT/source-sha"
             ;;
@@ -2883,6 +2886,11 @@ create_ordinary_verify_repair_mock() {
                         return $?
                         ;;
                     repos/testuser/test-tool/releases/12345|repos/TestUser/Test-Tool/releases/12345)
+                        if [[ "$ORDINARY_REPAIR_MODE" == separate_manifest_drift ]]; then
+                            # Change local bytes after complete manifest admission but
+                            # before the missing asset reaches the upload adapter.
+                            printf 'ORDINARY darwin payload\n' > "${ORDINARY_REPAIR_MANIFEST%/*}/test-tool-darwin-arm64" || return 9
+                        fi
                         if [[ "$ORDINARY_REPAIR_MODE" == postcheck_flip ]]; then
                             # The final release observation occurs after a
                             # successful POST. Its latest asset bytes must
@@ -3722,7 +3730,7 @@ _verify_ordinary_repair_case() {
     local status expected_posts=1 report_filter='true'
     status=$(exec_status)
     case "$mode" in
-        complete|lost_ack|already_present|source_valid|source_annotated|source_legacy_metadata)
+        complete|lost_ack|already_present|separate_manifest|source_valid|source_annotated|source_legacy_metadata)
             report_filter='.status == "success" and .details.verification.missing == 0 and
                 (.details.assets.present | sort) == ["test-tool-darwin-arm64","test-tool-linux-amd64"] and
                 (.details.repair.errors // []) == []'
@@ -3732,7 +3740,7 @@ _verify_ordinary_repair_case() {
                 (.details.assets.present | sort) == ["test-tool-darwin-arm64","test-tool-linux-amd64"] and
                 (.details.repair.errors // []) == []'
             ;;
-        foreign_upload_repo|empty_manifest)
+        foreign_upload_repo|empty_manifest|separate_manifest_drift)
             expected_posts=0
             report_filter='.status == "incomplete" and
                 (.details.repair.errors | length) > 0 and
@@ -3956,6 +3964,14 @@ test_verify_fix_requires_remote_asset_after_upload() {
 test_verify_fix_rejects_changed_remote_bytes() {
     _verify_ordinary_repair_case changed_bytes 1 \
         "ordinary repair rejects changed bytes observed after an initially matching POST receipt"
+}
+
+test_verify_fix_binds_separate_manifest() {
+    _verify_ordinary_repair_case separate_manifest 0 "repair uploads from a separately retained build manifest"
+}
+
+test_verify_fix_binds_separate_manifest_after_payload_change() {
+    _verify_ordinary_repair_case separate_manifest_drift 1 "repair refuses changed payload before POST with a separately retained manifest"
 }
 
 test_verify_fix_rejects_replaced_asset_id() {
@@ -4427,6 +4443,8 @@ test_verify_fix_uses_custom_artifacts
 test_verify_custom_manifest_identity
 test_verify_fix_requires_remote_asset_after_upload
 test_verify_fix_rejects_changed_remote_bytes
+test_verify_fix_binds_separate_manifest
+test_verify_fix_binds_separate_manifest_after_payload_change
 test_verify_fix_rejects_replaced_asset_id
 test_verify_fix_rejects_release_retag_after_upload
 test_verify_fix_stops_before_upload_after_release_retag

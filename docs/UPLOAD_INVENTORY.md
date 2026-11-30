@@ -27,8 +27,14 @@ This is per-upload admission, not a transaction over an entire release. A late
 failure may leave an uploaded asset in place; the code neither deletes it nor
 claims rollback. Callers still own their original selected manifest/root,
 release/tag identity, whole-release remote inventory and publication visibility.
-A generic upload without adjacent manifests remains supported. Explicit strict
-plans and separately staged payloads retain their caller-side checks.
+A generic upload without adjacent manifests remains supported. Strict release,
+repair and fallback recovery pass the selected SHA256 to the upload adapter.
+The manifest-bound payload, SBOM, integrity and provenance publishers also use
+this digest for their staged files. The adapter checks the selected digest
+before authentication and uses the matching private copy for every POST.
+Ordinary repair passes its selected manifest, artifact root and frozen manifest
+digest through the same checks as ordinary publication, including when the
+manifest is stored separately from its payloads.
 
 Signature/SBOM/provenance membership is not cryptographic verification. The
 existing signing and proof verification APIs retain that responsibility. In

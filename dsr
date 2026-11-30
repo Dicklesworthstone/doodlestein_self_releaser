@@ -12535,7 +12535,7 @@ EOF
 
             log_info "[$idx/$total_files] Uploading exact contract asset: $filename"
             local strict_upload_result=""
-            if strict_upload_result=$(gh_upload_asset "$upload_url" "$file" "$content_type" 2>&1); then
+            if strict_upload_result=$(gh_upload_asset "$upload_url" "$file" "$content_type" --sha256 "$planned_sha" 2>&1); then
                 log_ok "  Uploaded: $filename ($size_bytes bytes)"
                 _release_record_uploaded "$filename" "uploaded" "$size_bytes" "$content_type"
                 uploaded_name_set["$filename"]=1
@@ -14554,7 +14554,7 @@ EOF
                         break
                     fi
                     if upload_result=$(gh_upload_asset "$bound_upload_url" "$file_path" \
-                        "$upload_content_type" 2>&1); then
+                        "$upload_content_type" --sha256 "${expected_asset_shas[$missing]}" 2>&1); then
                         log_ok "    Uploaded to ID-bound draft"
                     else
                         if _release_contract_report_interruption "$?" release-verify upload "$repo" "$tag"; then return 5; fi
@@ -14770,7 +14770,8 @@ EOF
                     fi
                     local file_path="$artifacts_dir/$missing"
                     log_info "  Uploading by release ID: $missing"
-                    if repair_result=$(gh_upload_asset "$repair_upload_url" "$file_path" application/octet-stream); then
+                    if repair_result=$(gh_upload_asset "$repair_upload_url" "$file_path" application/octet-stream \
+                            "$manifest_file" "$artifacts_dir" "$repair_manifest_sha"); then
                         repair_remote_ids["$missing"]=$(jq -er '.id' <<< "$repair_result") || {
                             ordinary_repair_errors+=("Invalid upload receipt: $missing")
                             continue
@@ -16511,7 +16512,8 @@ EOF
             content_type=application/octet-stream
             [[ "$name" != *.sha256 && "$name" != *.minisig ]] || content_type=text/plain
             upload_rc=0
-            gh_upload_asset "$(jq -r '.upload_url' <<< "$strict_observed")" "$file" "$content_type" >&2 || upload_rc=$?
+            gh_upload_asset "$(jq -r '.upload_url' <<< "$strict_observed")" "$file" "$content_type" \
+                --sha256 "$(jq -r '.sha256' <<< "$asset")" >&2 || upload_rc=$?
             if _gh_operation_interrupted "$upload_rc"; then
                 log_error "Strict repair upload stopped (exit $upload_rc); original publication custody is retained"
                 _fallback_record_interruption upload "$upload_rc" || return 5

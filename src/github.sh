@@ -1977,9 +1977,15 @@ gh_upload_asset_named() (
         return 3
     fi
     _gh_require_upload_inventory || return $?
-    local upload_inventory anchor="$file_path" selected="${5:-}" directory="${6:-}" expected="${7:-}" first file_dir root_dir
+    local upload_inventory anchor="$file_path" selected='' directory='' expected='' payload_pin='' first file_dir root_dir
     local -a inventory_args
-    if (( $# > 4 )); then
+    if [[ ${5:-} == --sha256 ]]; then
+        # Contracts can cover proofs and sidecars absent from a build manifest.
+        # Bind their private upload snapshot to the digest selected by the caller.
+        [[ $# == 6 && ${6:-} =~ ^[0-9a-f]{64}$ ]] || return 4
+        payload_pin=$6
+    elif (( $# > 4 )); then
+        selected=$5 directory=${6:-} expected=${7:-}
         # The ordinary release command can retain its build manifest in state,
         # separately from the release directory. Its state siblings describe
         # different releases. Observe adjacent manifests beside the payloads.
@@ -2000,6 +2006,10 @@ gh_upload_asset_named() (
     fi
     upload_inventory=$(_signing_release_manifest_snapshot "$anchor") || return $?
     sha=$(_gh_asset_sha256 "$file_path") || return $?
+    if [[ -n "$payload_pin" && "$sha" != "$payload_pin" ]]; then
+        _gh_log_error "Asset differs from the frozen publication plan: $upload_name"
+        return 4
+    fi
     inventory_args=("$upload_inventory" "$file_path" "$upload_name" "$sha" "$anchor" "$selected" "$directory" "$expected")
     _gh_validate_upload_inventory "${inventory_args[@]}" || return $?
     status=0

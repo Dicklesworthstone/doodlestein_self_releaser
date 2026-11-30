@@ -731,7 +731,8 @@ _slr_publish() {
         # acknowledgement returns failure; repeating the command reads and
         # verifies occupied names rather than deleting or clobbering them.
         receipt=$(_sbr_run gh_upload_asset_named "$(jq -r .release.upload_url <<< "$context")" \
-            "$work/$file" "$(jq -r .name <<< "$row")" application/octet-stream) || return $?
+            "$work/$file" "$(jq -r .name <<< "$row")" application/octet-stream \
+            --sha256 "$(jq -r .sha256 <<< "$row")") || return $?
         uploaded=$((uploaded+1))
         jq -es --argjson row "$row" 'length==1 and (.[0]|.name==$row.name and .size==$row.size and
             .state=="uploaded" and (.id|type=="number" and .>0 and .==floor) and

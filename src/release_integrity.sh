@@ -514,7 +514,7 @@ _ri_remote_publish() (
         before="$current"
         _ri_check_record "$staged/$name" "$row" || return $?
         upload_receipt=$(_sbr_run gh_upload_asset_named "$(jq -r '.release.upload_url' <<< "$context")" \
-            "$staged/$name" "$name" application/octet-stream) || return $?
+            "$staged/$name" "$name" application/octet-stream --sha256 "$(jq -r .sha256 <<< "$row")") || return $?
         _ri_check_record "$staged/$name" "$row" || return $?
         current=$(_sbr_publication_gate "$repo" "$tag" "$context" "$before" "$names" "$work") || return $?
         observed=$(_sbr_named_asset "$current" "$name") || return $?
