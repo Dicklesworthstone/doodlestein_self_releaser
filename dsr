@@ -17330,7 +17330,7 @@ cmd_repos_info() {
     local recipe_file="$DSR_CONFIG_DIR/repos.d/$name.yaml" recipe_json=null
     local tool_json="" registry_json="" info_error="" info_status=4
     if [[ -e "$recipe_file" || -L "$recipe_file" ]]; then
-        if [[ -L "$recipe_file" || ! -f "$recipe_file" ]] ||
+        if [[ ! -f "$recipe_file" ]] ||
            ! recipe_json=$(_config_read_single_mapping_json "$recipe_file"); then
             info_error="Cannot read repository recipe: $name"
         fi
@@ -17346,7 +17346,7 @@ cmd_repos_info() {
             fi
         elif [[ ! -e "$DSR_REPOS_FILE" && ! -L "$DSR_REPOS_FILE" ]]; then
             info_error="Repository '$name' not found"
-        elif [[ -L "$DSR_REPOS_FILE" || ! -f "$DSR_REPOS_FILE" ]] ||
+        elif [[ ! -f "$DSR_REPOS_FILE" ]] ||
              ! registry_json=$(_config_read_single_mapping_json "$DSR_REPOS_FILE"); then
             info_error="Cannot read repository registry"
         elif ! tool_json=$(jq -ce --arg name "$name" '
@@ -17751,8 +17751,8 @@ EOF
 
     local tools_json='{}' registry_document registry_present=false
     if [[ -e "$DSR_REPOS_FILE" || -L "$DSR_REPOS_FILE" ]]; then
-        if [[ -L "$DSR_REPOS_FILE" || ! -f "$DSR_REPOS_FILE" ]]; then
-            log_error "Repository registry must be a regular non-symlink file"
+        if [[ ! -f "$DSR_REPOS_FILE" ]]; then
+            log_error "Repository registry must be a regular file"
             return 4
         fi
         registry_document=$(_config_read_single_mapping_json "$DSR_REPOS_FILE") || return $?
@@ -17793,16 +17793,15 @@ EOF
         [[ -e "$source_file" || -L "$source_file" ]] || continue
         source_name="${source_file##*/}"; source_name="${source_name%.yaml}"
         [[ -n "$repo_filter" && "$source_name" != "$repo_filter" ]] && continue
-        if [[ -L "$source_file" || ! -f "$source_file" ]] ||
-           ! source_document=$(_config_read_single_mapping_json "$source_file" 2>/dev/null); then
-            source_only_tools["$source_name"]=1
-            source_count=$((source_count + 1))
-            errors=$((errors + 1))
-            source_message="Cannot read repository recipe as one regular YAML mapping: $source_file"
-            results+=("$(jq -nc --arg repo "$source_name" --arg message "$source_message" \
-                '{repo:$repo,status:"error",message:$message,naming:{}}')")
-            if ! $JSON_MODE; then log_error "$source_name: $source_message"; fi
-            continue
+        if [[ ! -f "$source_file" ]] ||
+           ! source_document=$(_config_read_single_mapping_json "$source_file"); then
+            log_error "Cannot read repository configuration: $source_file"
+            if $JSON_MODE; then
+                json_envelope repos error 4 "$(jq -nc --arg name "$source_name" \
+                    '{action:"validate",repo:$name,validated:[],errors:[{code:"E052",
+                      message:"invalid repository recipe",repo:$name}]}')" || return 4
+            fi
+            return 4
         fi
         jq -e '.publication_mode == "source-only"' <<< "$source_document" >/dev/null || continue
         source_only_tools["$source_name"]=1
