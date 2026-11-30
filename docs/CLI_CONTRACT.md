@@ -1948,18 +1948,38 @@ main, configured sibling, or recursive submodule Git trees before any recipe
 command executes. Committed nested files and confined terminal file links are
 supported. Absolute or external paths, missing or untracked entries, directory
 links and Git metadata paths are refused. Output paths are admitted separately;
-an absolute `--outfile` does not authorize an absolute source input. The existing
-restriction on changing the direct Bun command's working directory still applies.
+an absolute `--outfile` does not authorize an absolute source input.
 
-Successful native results bind these selections to
-`DSR_BUN_SOURCE_POLICY=1`, `DSR_BUN_SOURCE_SCOPE`,
-`DSR_BUN_SOURCE_INPUTS_SHA256`, and the release SHA/ref in `build_influence_env`.
-Resume and strict publication regenerate the source policy; missing or changed
-receipts, or removed native target rows, require a fresh build. Opaque reviewed
-scripts such as `bun run build` retain their existing behavior and carry
-`DSR_BUN_SOURCE_SCOPE=opaque`. This policy attests recognized direct file
-selectors; it does not establish complete transitive-import, dependency-cache,
-compiler-environment or build-command provenance.
+Direct commands may select a committed project directory with literal shell
+`cd`/`command cd` or `env -C`, including a configured sibling project. For example:
+
+```bash
+cd packages/cli && bun build --compile main.ts --outfile tool
+env -C packages/cli bun build --compile main.ts
+```
+
+Every original directory traversal is checked against the pinned Git graph,
+before `..` is simplified. Missing, untracked or linked directories, Git metadata
+and traversal outside that graph are refused before the recipe executes. File
+selectors and relative output paths resolve from the admitted final directory.
+Inherited `CDPATH`/`cdpath` is cleared before direct Bun execution; an explicit
+nonempty recipe selector is refused. Repeated `-C` options in one `env` wrapper,
+`env`- or `exec`-wrapped `cd`, and Bun's global `--cwd` remain unsupported because
+they do not establish the shell context described by this direct-command plan.
+Ordinary native builds use the same literal directory/output planner without
+claiming a pinned Git source policy.
+
+Successful strict native results bind the source selections, final directory
+and original directory traversals to `DSR_BUN_SOURCE_POLICY=2`,
+`DSR_BUN_SOURCE_SCOPE`, `DSR_BUN_SOURCE_INPUTS_SHA256`, and the release SHA/ref in
+`build_influence_env`. Resume and strict publication regenerate the source
+policy; missing, changed or older v1 evidence, or removed native target rows,
+require a fresh build. Moving the private build stage does not change the
+receipt's logical source identity. Opaque reviewed scripts such as
+`bun run build` retain their existing behavior and carry
+`DSR_BUN_SOURCE_SCOPE=opaque`. This policy attests recognized direct file and
+directory selectors; it does not establish complete transitive-import,
+dependency-cache, compiler-environment or build-command provenance.
 
 Strict native Go results retain `DSR_GO_ENV_POLICY=4` in `build_influence_env`,
 together with the effective reviewed Go selectors and release source identity.

@@ -199,7 +199,7 @@ test_strict_bun_source_inputs() {
 import copy, hashlib, json, os, pathlib, shlex, shutil, signal, subprocess, sys, tempfile
 
 root = pathlib.Path(sys.argv[1])
-work = pathlib.Path(tempfile.mkdtemp(prefix='dsr-bun-inputs-', dir='/var/tmp'))
+work = pathlib.Path(tempfile.mkdtemp(prefix='dsr-bun-inputs-', dir=os.environ.get('DSR_TEST_BUN_ROOT', '/var/tmp')))
 print('Retained strict Bun source evidence: ' + str(work), flush=True)
 environment = {key: value for key, value in os.environ.items()
                if not key.startswith(('BASH_FUNC_', 'GIT_'))}
@@ -264,6 +264,7 @@ sha = commit(source)
 git(source, 'tag', 'v1.0.0')
 outside = work / 'outside'
 write(outside / 'entry.ts', 'console.log("outside-unpinned");\n')
+write(outside / 'nested/tool.ts', 'console.log("outside-unpinned");\n')
 write(outside / 'evil.ts', 'export const message = "outside-unpinned";\n')
 write(outside / 'tsconfig.json', json.dumps({'compilerOptions': {
     'baseUrl': '.', 'paths': {'fixture-choice': [str(outside / 'evil.ts')]}}}))
@@ -322,12 +323,17 @@ case "$mode" in
 esac
 '''
 
+observations = 0
+
 def run(mode, selected='', extra_environment=None):
+    global observations
     result = subprocess.run(['bash', '-c', driver, '_', str(root), str(work), sha, platform, mode, selected],
                             env=dict(environment, **(extra_environment or {})),
                             capture_output=True, text=True, timeout=60)
-    write(work / ('last-' + mode + '.stdout'), result.stdout)
-    write(work / ('last-' + mode + '.stderr'), result.stderr)
+    observations += 1
+    prefix = '%03d-%s' % (observations, mode)
+    write(work / 'observations' / (prefix + '.stdout'), result.stdout)
+    write(work / 'observations' / (prefix + '.stderr'), result.stderr)
     return result
 
 def parsed(result):
@@ -344,31 +350,52 @@ if prepared.returncode:
 
 saved_recipe = copy.deepcopy(recipe)
 saved_receipt = None
+cdpath_control = subprocess.run(['bash', '-c', 'cd nested && pwd'], cwd=source,
+                               env=dict(environment, CDPATH=str(outside)), capture_output=True, text=True, timeout=5)
+check('ambient CDPATH decoy would redirect an unisolated shell cd',
+      cdpath_control.returncode == 0 and cdpath_control.stdout.splitlines()[-1] == str(outside / 'nested'))
 for label, command, language, expected in [
     ('tracked-main-config', saved_recipe['build_cmd'], 'typescript', 'reviewed'),
     ('tracked-sibling', 'bun build --compile ../sibling/entry.ts --outfile tool', 'bun', 'sibling-reviewed'),
     ('tracked-monorepo-entry', 'bun build --compile nested/tool.ts --outfile tool', 'typescript', 'nested-reviewed'),
+    ('monorepo-cd', 'cd nested && bun build --compile tool.ts --tsconfig-override ../tsconfig.json --outfile tool',
+     'typescript', 'nested-reviewed'),
+    ('monorepo-env-cwd', 'env -C nested bun build --compile tool.ts', 'bun', 'nested-reviewed'),
+    ('sibling-cd', 'cd ../sibling && bun build --compile entry.ts --outfile tool', 'bun', 'sibling-reviewed'),
 ]:
     recipe.update(build_cmd=command, language=language)
     write(recipe_path, json.dumps(recipe))
-    result = run('native')
+    result = run('native', extra_environment={'CDPATH': str(outside)})
     receipt = parsed(result)
-    check(label + ': actual strict native build succeeds', result.returncode == 0 and receipt.get('status') == 'success')
+    ok = result.returncode == 0 and receipt.get('status') == 'success'
+    check(label + ': actual strict native build succeeds', ok)
+    if not ok:
+        print(label + ': native exit ' + str(result.returncode) + '\n' + result.stdout + result.stderr,
+              file=sys.stderr, flush=True)
+        build_log = pathlib.Path(receipt.get('log_file') or '/not-produced')
+        if build_log.is_file():
+            print(build_log.read_text(errors='replace')[-12000:], file=sys.stderr, flush=True)
     artifact = pathlib.Path(receipt.get('artifact_path') or '/not-produced')
     execution = subprocess.run([str(artifact)], capture_output=True, text=True, timeout=5) if artifact.is_file() else None
     check(label + ': collected executable contains reviewed source behavior',
           execution is not None and execution.returncode == 0 and execution.stdout.strip() == expected)
     check(label + ': source receipt is retained with the pinned release identity',
-          receipt.get('build_influence_env', {}).get('DSR_BUN_SOURCE_POLICY') == '1' and
+          receipt.get('build_influence_env', {}).get('DSR_BUN_SOURCE_POLICY') == '2' and
           receipt.get('build_influence_env', {}).get('DSR_RELEASE_GIT_SHA') == sha and
           receipt.get('build_influence_env', {}).get('DSR_BUN_SOURCE_SCOPE') == 'direct')
-    if label == 'tracked-main-config' and result.returncode == 0:
+    if label == 'tracked-main-config' and ok:
         saved_receipt = receipt
 recipe = copy.deepcopy(saved_recipe)
+write(source / 'untracked/entry.ts', 'console.log("untracked-cwd");\n')
 for label, command in [
     ('absolute-entry', 'bun build --compile ' + shlex.quote(str(outside / 'entry.ts')) + ' --outfile tool'),
     ('external-config', 'bun build --compile main.ts --tsconfig-override ' +
      shlex.quote(str(outside / 'tsconfig.json')) + ' --outfile tool'),
+    ('external-cwd', 'cd ' + shlex.quote(str(outside)) + ' && bun build --compile entry.ts --outfile tool'),
+    ('linked-cwd', 'cd linked-dir && bun build --compile tool.ts --outfile tool'),
+    ('untracked-cwd', 'cd untracked && bun build --compile entry.ts --outfile tool'),
+    ('missing-cwd-traversal', 'cd missing/../nested && bun build --compile tool.ts --outfile tool'),
+    ('metadata-cwd-traversal', 'cd .git/../nested && bun build --compile tool.ts --outfile tool'),
 ]:
     marker = work / (label + '.compiler-dispatched')
     recipe['build_cmd'] = 'printf dispatched > ' + shlex.quote(str(marker)) + '; ' + command
@@ -388,6 +415,15 @@ for label, command in [
     ('pinned-sibling', 'bun build --compile ../sibling/entry.ts --outfile tool'),
     ('pinned-asset', 'bun build --compile main.ts --asset asset.txt --outfile tool'),
     ('pinned-runtime-selection', 'bun build --compile main.ts --compile-executable-path runtime.dat --outfile tool'),
+    ('nested-cwd', 'cd nested && bun build --compile tool.ts --outfile tool'),
+    ('command-cwd', 'command cd nested && bun build --compile tool.ts --outfile tool'),
+    ('nested-env-cwd', 'env -C nested bun build --compile tool.ts'),
+    ('nested-wrappers', 'env -C nested env -C ../../sibling bun build --compile entry.ts --outfile tool'),
+    ('sibling-cwd', 'cd ../sibling && bun build --compile entry.ts --outfile tool'),
+    ('parent-traversal-cwd', 'cd nested/../nested && bun build --compile tool.ts --outfile tool'),
+    ('sequential-cwd', 'cd nested && cd .. && bun build --compile main.ts --outfile tool'),
+    ('relative-cwd-selectors', 'cd nested && bun build --compile tool.ts --asset ../asset.txt ' +
+     '--tsconfig-override ../tsconfig.json --compile-executable-path ../runtime.dat --outfile tool'),
 ]:
     result = run('policy', command)
     check(label + ': admits the committed input identity', result.returncode == 0 and
@@ -401,12 +437,27 @@ for label, command in [
     ('URI-entry', 'bun build --compile https://example.invalid/entry.ts --outfile tool'),
     ('external-asset', 'bun build --compile main.ts --asset /outside/asset.txt --outfile tool'),
     ('external-runtime', 'bun build --compile main.ts --compile-executable-path /outside/bun --outfile tool'),
-    ('cwd-remains-explicitly-unsupported', 'cd nested && bun build --compile tool.ts --outfile tool'),
+    ('external-cwd', 'cd /outside && bun build --compile entry.ts --outfile tool'),
+    ('unregistered-sibling-cwd', 'cd ../outside && bun build --compile entry.ts --outfile tool'),
+    ('untracked-cwd', 'cd untracked && bun build --compile entry.ts --outfile tool'),
+    ('linked-cwd', 'cd linked-dir && bun build --compile tool.ts --outfile tool'),
+    ('linked-parent-cwd', 'cd linked-dir/../nested && bun build --compile tool.ts --outfile tool'),
+    ('missing-parent-cwd', 'env -C missing/../nested bun build --compile tool.ts --outfile tool'),
+    ('metadata-parent-cwd', 'cd .git/../nested && bun build --compile tool.ts --outfile tool'),
+    ('explicit-cdpath', 'export CDPATH=..; cd nested && bun build --compile tool.ts --outfile tool'),
+    ('earlier-cdpath', 'export CDPATH=..; cd nested; unset CDPATH; bun build --compile tool.ts --outfile tool'),
+    ('repeated-env-cwd', 'env -C nested -C ../sibling bun build --compile entry.ts --outfile tool'),
+    ('child-cd', 'env cd nested; bun build --compile tool.ts --outfile tool'),
+    ('replacement-cd', 'exec cd nested; bun build --compile tool.ts --outfile tool'),
+    ('nested-child-cd', 'env -C nested cd ..; bun build --compile main.ts --outfile tool'),
+    ('global-bun-cwd', 'bun --cwd nested build --compile tool.ts --outfile tool'),
 ]:
     result = run('policy', command)
     check(label + ': refuses before any compiler', result.returncode == 4)
 windows = run('windows-policy', 'bun build --compile NESTED/TOOL.TS --outfile tool')
 check('CMD spelling resolves the committed case-insensitive file identity', windows.returncode == 0)
+windows_cwd = run('windows-policy', 'cd /d NESTED && bun build --compile TOOL.TS --outfile tool')
+check('CMD cwd resolves the committed directory and input case without a worker claim', windows_cwd.returncode == 0)
 opaque = run('policy', 'bun run reviewed-build-script')
 check('opaque reviewed scripts are distinguished from direct input proof',
       opaque.returncode == 0 and parsed(opaque).get('DSR_BUN_SOURCE_SCOPE') == 'opaque')
@@ -424,7 +475,8 @@ if saved_receipt is not None:
     write(manifest_file, json.dumps(manifest))
     check('unchanged native manifest retains source policy at publication', run('publication', str(manifest_file)).returncode == 0)
     for label, evidence in [('missing', {}), ('tampered', dict(saved_receipt.get('build_influence_env', {}),
-                            DSR_BUN_SOURCE_INPUTS_SHA256='0' * 64))]:
+                            DSR_BUN_SOURCE_INPUTS_SHA256='0' * 64)),
+                            ('legacy-v1', dict(saved_receipt.get('build_influence_env', {}), DSR_BUN_SOURCE_POLICY='1'))]:
         altered = copy.deepcopy(saved_receipt)
         altered['build_influence_env'] = evidence
         write(record, json.dumps(altered))
@@ -443,8 +495,19 @@ if saved_receipt is not None:
     write(recipe_path, json.dumps(recipe))
     check('changed reviewed entrypoint invalidates retained output reuse', run('reuse', str(record)).returncode == 4)
     check('changed reviewed entrypoint invalidates publication', run('publication', str(manifest_file)).returncode == 4)
+    for label, command in [
+        ('cwd with the same source files', 'cd nested && bun build --compile ../main.ts ' +
+         '--tsconfig-override ../tsconfig.json --outfile tool'),
+        ('traversal with the same final cwd', 'cd . && ' + saved_recipe['build_cmd']),
+    ]:
+        recipe['build_cmd'] = command
+        write(recipe_path, json.dumps(recipe))
+        check('changed ' + label + ' invalidates retained output reuse', run('reuse', str(record)).returncode == 4)
+        check('changed ' + label + ' invalidates publication', run('publication', str(manifest_file)).returncode == 4)
     recipe = copy.deepcopy(saved_recipe)
     write(recipe_path, json.dumps(recipe))
+else:
+    check('retained reuse and publication controls require a successful genuine native build', False)
 
 module = work / 'module'
 module.mkdir()
@@ -455,6 +518,8 @@ git(source, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', str(mo
 sha = commit(source)
 submodule = run('policy', 'bun build --compile vendor/module.ts --outfile tool')
 check('recursive pinned Gitlink input is admitted from its committed module', submodule.returncode == 0)
+submodule_cwd = run('policy', 'cd vendor && bun build --compile module.ts --outfile tool')
+check('recursive pinned Gitlink cwd is admitted from its committed module', submodule_cwd.returncode == 0)
 
 real_git = shutil.which('git')
 fault_bin = work / 'signal-bin'
@@ -502,7 +567,7 @@ test_bun_native_output_selection() {
 import hashlib, json, os, pathlib, shlex, shutil, subprocess, sys, tarfile, tempfile
 
 root = pathlib.Path(sys.argv[1])
-work = pathlib.Path(tempfile.mkdtemp(prefix='dsr-bun-outputs-'))
+work = pathlib.Path(tempfile.mkdtemp(prefix='dsr-bun-outputs-', dir=os.environ.get('DSR_TEST_BUN_ROOT')))
 print('Retained native Bun output evidence: ' + str(work), flush=True)
 environment = {key: value for key, value in os.environ.items() if not key.startswith('BASH_FUNC_')}
 environment.update(RCH_REQUIRE_REMOTE='0', NO_COLOR='1',
@@ -544,6 +609,13 @@ def digest(path):
         return result.hexdigest()
 
 write(work / 'stale.c', '#include <stdio.h>\nint main(void) { puts("stale-output"); return 0; }\n')
+write(work / 'ambient/nested/tool.cli.ts', 'console.log("ambient-cwd-decoy");\n')
+# A real external cd can succeed without changing its parent shell. Compiler
+# planning must not mistake that child for the shell builtin, or let exec skip
+# the supposed later producer. Bun itself remains the genuine installed CLI.
+write(work / 'commands/cd', '#!/bin/sh\nexit 0\n')
+(work / 'commands/cd').chmod(0o755)
+environment['PATH'] = str(work / 'commands') + os.pathsep + environment['PATH']
 subprocess.run(['cc', str(work / 'stale.c'), '-o', str(work / 'stale')],
                env=environment, check=True, capture_output=True, timeout=20)
 stale_hash = digest(work / 'stale')
@@ -609,11 +681,11 @@ def invoke(case, target=platform, mode='build', extra_environment=None):
     return result
 
 def run_case(name, command, *, family=None, language='bun', companion=False,
-             expected=True, predispatch=False, selected='dist/emitted'):
+             expected=True, predispatch=False, selected='dist/emitted', inherited=None):
     case, source, marker = setup(name, command, family=family, language=language, companion=companion)
     controls = {path.name: path.read_bytes() for path in
                 (source / 'main.ts', source / 'worker.ts', source / 'package.json')}
-    result = invoke(case)
+    result = invoke(case, extra_environment=inherited)
     try:
         receipt = json.loads(result.stdout)
     except ValueError:
@@ -661,10 +733,21 @@ def run_case(name, command, *, family=None, language='bun', companion=False,
           all((source / name).read_bytes() == contents for name, contents in controls.items()))
 
 if sys.argv[2] != 'plans':
+    child_cd = subprocess.run(['bash', '-c', 'env cd nested; pwd'], cwd=work, env=environment,
+                              capture_output=True, text=True, timeout=5)
+    check('external cd can succeed while its parent cwd stays unchanged',
+          child_cd.returncode == 0 and child_cd.stdout.strip() == str(work))
+    replacement_cd = subprocess.run(['bash', '-c', 'exec cd nested; printf unreachable'], cwd=work,
+                                    env=environment, capture_output=True, text=True, timeout=5)
+    check('exec cd can succeed while skipping the later producer',
+          replacement_cd.returncode == 0 and replacement_cd.stdout == '')
     run_case('conventional-control', 'bun build --compile ./main.ts --outfile tool', selected='tool')
     run_case('implicit-entrypoint-alias', 'bun build --compile ./nested/tool.cli.ts',
              language='typescript', selected='tool.cli')
     run_case('nested-explicit-alias', 'bun build --compile ./main.ts --outfile=dist/emitted', language='typescript')
+    run_case('monorepo-cd', 'cd nested && bun build --compile tool.cli.ts --outfile emitted',
+             language='typescript', selected='nested/emitted', inherited={'CDPATH': str(work / 'ambient')})
+    run_case('monorepo-env-cwd', 'env -C nested bun build --compile tool.cli.ts', selected='nested/tool.cli')
     run_case('complete-family',
              'bun build --compile ./main.ts --outfile dist/tool && '
              'bun build --compile ./worker.ts --outfile dist/worker',
@@ -683,9 +766,12 @@ if sys.argv[2] != 'plans':
         ('implicit-help', 'bun build --compile ./main.ts --help'),
         ('implicit-hidden-global-cwd', 'bun --cwd nested build --compile ./tool.cli.ts'),
         ('parent-traversal', 'bun build --compile ./main.ts --outfile dist/../tool'),
-        ('cwd-context', 'cd nested && bun build --compile ../main.ts --outfile dist/tool'),
+        ('explicit-cdpath', 'export CDPATH=..; cd nested && bun build --compile tool.cli.ts --outfile emitted'),
         ('quoted-global-cwd', 'bun --cwd . "build" --compile ./main.ts "--outfile" dist/tool'),
-        ('env-cwd-context', 'env -C nested bun build --compile ../main.ts --outfile dist/tool'),
+        ('repeated-env-cwd', 'env -C nested -C .. bun build --compile main.ts --outfile dist/tool'),
+        ('child-cd', 'env cd nested; bun build --compile main.ts --outfile dist/tool'),
+        ('replacement-cd', 'exec cd nested; bun build --compile main.ts --outfile dist/tool'),
+        ('nested-child-cd', 'env -C nested cd ..; bun build --compile main.ts --outfile dist/tool'),
     ]:
         run_case(name, command, expected=False, predispatch=True)
 
@@ -698,6 +784,12 @@ for name, command, target, shell, expected in [
      'windows/amd64', 'unix', 'in-tree\t@SOURCE@/tool.cli.exe'),
     ('relative-namespace', 'bun build --compile ./main.ts --outfile dist/tool',
      platform, 'unix', 'in-tree\t@SOURCE@/dist/tool'),
+    ('nested-cwd-namespace', 'cd nested && bun build --compile tool.cli.ts --outfile emitted',
+     platform, 'unix', 'in-tree\t@SOURCE@/nested/emitted'),
+    ('command-cwd-namespace', 'command cd nested && bun build --compile tool.cli.ts --outfile emitted',
+     platform, 'unix', 'in-tree\t@SOURCE@/nested/emitted'),
+    ('nested-env-cwd-namespace', 'env -C nested bun build --compile tool.cli.ts',
+     platform, 'unix', 'in-tree\t@SOURCE@/nested/tool.cli'),
     ('absolute-namespace', 'bun build --compile ./main.ts --outfile /shared/tool',
      platform, 'unix', 'external\t/shared/tool'),
     ('family-namespaces',
@@ -729,6 +821,7 @@ for label, compiler, command, shell, target, expected_path in [
     ('Go Windows explicit file keeps exact operand', 'go', 'go build -o tool .', 'windows', 'windows/amd64', 'C:/source/tool'),
     ('CMD Bun suffix', 'bun', 'bun build --compile ./main.ts --outfile dist/tool', 'windows', 'windows/amd64', 'C:/source/dist/tool.exe'),
     ('CMD Bun quoted filename', 'bun', 'bun build --compile ./main.ts --outfile "dist/my tool.exe"', 'windows', 'windows/amd64', 'C:/source/dist/my tool.exe'),
+    ('CMD Bun nested cwd', 'bun', 'cd /d nested && bun build --compile tool.ts --outfile tool', 'windows', 'windows/amd64', 'C:/source/nested/tool.exe'),
 ]:
     source = 'C:/source' if shell == 'windows' else '/source'
     result = subprocess.run(['bash', '-c', planner_driver, 'native-plan-test', str(root),

@@ -11953,7 +11953,7 @@ try:
         if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+-]*', name) or '..' in name or
                 not re.fullmatch(r'[0-9a-f]{40}', row['git_sha']) or row['git_sha'] == '0' * 40):
             raise ValueError('invalid pinned source root')
-    receipt = dict(schema='dsr.bun.source-inputs.v1', scope='opaque' if plan is None else 'direct',
+    receipt = dict(schema='dsr.bun.source-inputs.v2', scope='opaque' if plan is None else 'direct',
                    roots=[dict(name=name, git_sha=row['git_sha']) for name, row in sorted(roots.items())],
                    operations=[])
     if plan is not None:
@@ -11981,7 +11981,7 @@ try:
         def git(checkout, *arguments):
             return subprocess.check_output(['git', '-C', checkout, *arguments], env=environment, timeout=30)
 
-        entries, directories = {}, {spelling(name) for name in roots}
+        entries, directories = {}, {spelling(name): name for name in roots}
         if len(directories) != len(roots):
             raise ValueError('ambiguous pinned source root case')
         pending_roots = [(name, row['local_path'], row['git_sha'], 0) for name, row in roots.items()]
@@ -12001,18 +12001,18 @@ try:
                     raise ValueError('ambiguous pinned source path: ' + name)
                 entries[key] = (mode, kind, oid, checkout, name)
                 if kind == 'tree':
-                    directories.add(key)
+                    directories[key] = name
                 elif mode == '160000' and kind == 'commit':
-                    directories.add(key)
+                    directories[key] = name
                     pending_roots.append((name, os.path.join(checkout, relative), oid, depth + 1))
 
-        def selected_file(value):
+        def selected_path(value, cwd, directory=False):
             if (not isinstance(value, str) or not value or value.startswith(('~', '/', '\\')) or
                     ntpath.splitdrive(value)[0] or ':' in value or
                     (not windows and '\\' in value) or any(character in '*?[]{}#' for character in value) or
                     any(ord(character) < 32 or ord(character) == 127 for character in value)):
-                raise ValueError('Bun source inputs must be literal relative file paths: ' + repr(value))
-            pending, components, links = ['source'] + spelling(value).split('/'), [], 0
+                raise ValueError('Bun source selectors must be literal relative paths: ' + repr(value))
+            pending, components, links = spelling(cwd).split('/') + spelling(value).split('/'), [], 0
             while pending:
                 component = pending.pop(0)
                 if component in ('', '.'):
@@ -12029,7 +12029,7 @@ try:
                 if key in directories:
                     continue
                 mode, kind, oid, checkout, _ = entries.get(key, ('', '', '', '', ''))
-                if mode == '120000' and kind == 'blob' and not pending:
+                if mode == '120000' and kind == 'blob' and not pending and not directory:
                     links += 1
                     if links > 32:
                         raise ValueError('cyclic Bun input link: ' + value)
@@ -12046,25 +12046,53 @@ try:
                 if pending or mode not in ('100644', '100755') or kind != 'blob':
                     raise ValueError('Bun input is unpinned, missing or linked: ' + value)
             key = '/'.join(components)
+            if directory:
+                if key not in directories:
+                    raise ValueError('Bun cwd requires a committed plain directory: ' + value)
+                return directories[key]
             mode, kind, oid, _, name = entries.get(key, ('', '', '', '', ''))
             if mode not in ('100644', '100755') or kind != 'blob':
                 raise ValueError('Bun input requires a committed regular file: ' + value)
             return dict(path=name, mode=mode, git_blob=oid)
 
+        def planned_directory(value):
+            # The attempt path changes on every build and at publication.
+            # Remove only the exact private namespace, then admit the retained
+            # graph path. An absolute recipe operand is still refused below.
+            prefix = normalized_root.rsplit('/', 1)[0] + '/'
+            if (not isinstance(value, str) or not spelling(value).startswith(prefix) or
+                    spelling(paths.normpath(value)) != spelling(value)):
+                raise ValueError('Bun cwd leaves the private source namespace')
+            return selected_path(spelling(value)[len(prefix):], '', directory=True)
+
         for operation in plan['operations']:
-            inputs = operation.get('source_inputs')
-            if (spelling(operation.get('cwd', '')) != normalized_root or operation.get('directories') or
+            if not isinstance(operation, dict):
+                raise ValueError('invalid direct Bun operation')
+            inputs, traversals = operation.get('source_inputs'), operation.get('directories')
+            if (not isinstance(traversals, list) or
                     not isinstance(inputs, list) or not inputs or not all(isinstance(row, dict) for row in inputs) or
                     sum(row.get('role') == 'entrypoint' for row in inputs) != 1):
                 raise ValueError('Bun command lacks its original direct source selectors')
+            cwd, admitted_traversals = 'source', []
+            for traversal in traversals:
+                if (not isinstance(traversal, dict) or traversal.get('cdpath') not in (None, '') or
+                        type(traversal.get('logical')) is not bool or
+                        spelling(planned_directory(traversal.get('cwd'))) != spelling(cwd)):
+                    raise ValueError('Bun cwd traversal has unproved shell context')
+                destination = selected_path(traversal['path'], cwd, directory=True)
+                admitted_traversals.append(dict(operand=traversal['path'], cwd=cwd, path=destination,
+                                               logical=traversal['logical']))
+                cwd = destination
+            if spelling(planned_directory(operation.get('cwd'))) != spelling(cwd):
+                raise ValueError('Bun cwd does not match its original directory traversals')
             admitted = []
             for row in inputs:
                 if row.get('role') not in ('entrypoint', '--tsconfig-override', '--asset', '--compile-executable-path'):
                     raise ValueError('unrecognized Bun source selector')
-                admitted.append(dict(role=row['role'], operand=row['path'], **selected_file(row['path'])))
-            receipt['operations'].append(dict(inputs=admitted))
+                admitted.append(dict(role=row['role'], operand=row['path'], **selected_path(row['path'], cwd)))
+            receipt['operations'].append(dict(cwd=cwd, directories=admitted_traversals, inputs=admitted))
     encoded = json.dumps(receipt, sort_keys=True, separators=(',', ':')).encode('utf-8')
-    print(json.dumps(dict(DSR_BUN_SOURCE_POLICY='1', DSR_BUN_SOURCE_SCOPE=receipt['scope'],
+    print(json.dumps(dict(DSR_BUN_SOURCE_POLICY='2', DSR_BUN_SOURCE_SCOPE=receipt['scope'],
                          DSR_BUN_SOURCE_INPUTS_SHA256=hashlib.sha256(encoded).hexdigest(),
                          DSR_RELEASE_GIT_SHA=sha, DSR_RELEASE_GIT_REF=ref), sort_keys=True))
 except subprocess.CalledProcessError as error:
@@ -12084,7 +12112,7 @@ _act_validate_strict_bun_result() {
     if ! actual=$(jq -ce --arg platform "$platform" '
         select(.method == "native" and (.platform // .target) == $platform) |
         .build_influence_env | select(type == "object" and all(.[]; type == "string") and
-            .DSR_BUN_SOURCE_POLICY == "1")' <<< "$result"); then
+            .DSR_BUN_SOURCE_POLICY == "2")' <<< "$result"); then
         _log_error 'Strict native Bun output lacks direct-source policy evidence; start a fresh release build'
         return 4
     fi
@@ -12375,8 +12403,11 @@ def bun_output(argv, cwd, traversals):
     # This is intentionally a literal CLI contract, not a Bun.build() or
     # package-script interpreter. A selected output must not fall back to an
     # old conventional binary after successful compilation elsewhere.
-    if traversals or cwd != root:
-        fail('Bun output selection requires the configured source cwd; use paths in --outfile instead of cd/--cwd')
+    # The worker clears inherited CDPATH for a direct Bun plan. A reviewed
+    # nonempty selector at any earlier cd remains ambiguous even after unset.
+    # Strict builds separately admit every original traversal against Git.
+    if any(step.get('cdpath') not in (None, '') for step in traversals):
+        fail('Bun cwd selection requires an empty CDPATH')
     value_options = {
         '--outfile', '--target', '--define', '-d', '--external', '-e',
         '--loader', '-l', '--format', '--env', '--conditions', '--packages',
@@ -12561,13 +12592,15 @@ try:
                     unsupported = True; continue
                 environment.pop(name, None); unset.add(name)
             continue
-        selected_cwd, terminal_exec = cwd, False
+        selected_cwd, terminal_exec, environment_wrapper = cwd, False, False
         selected_directories = list(directories)
         while program in ('command', 'exec', 'env') and not windows:
             terminal_exec = terminal_exec or program == 'exec'
             if program == 'command' and position < len(raw) and raw[position] in ('-v', '-V'):
                 program = ''; break
             if program == 'env':
+                environment_wrapper = True
+                env_directory_seen = False
                 while position < len(raw):
                     option = literal(raw[position], effective, inline_names)
                     if option in ('-i', '--ignore-environment'):
@@ -12579,6 +12612,11 @@ try:
                         if option in ('-u', '--unset'):
                             effective.pop(value, None); removed.add(value)
                         else:
+                            # env applies its final -C once; it does not walk
+                            # repeated -C operands as separate cd commands.
+                            if compiler == 'bun' and env_directory_seen:
+                                fail('multiple env cwd selectors are ambiguous; use separate env commands')
+                            env_directory_seen = True
                             selected_cwd = directory(value, selected_cwd, selected_directories)
                     elif option == '--':
                         position += 1; break
@@ -12594,6 +12632,10 @@ try:
             program = literal(raw[position], effective, inline_names); position += 1
         context_program = program.lower() if windows else program
         directory_command = context_program == 'cd' or (windows and context_program == 'chdir')
+        if compiler == 'bun' and directory_command and (environment_wrapper or terminal_exec):
+            # An external cd launched by env cannot move this shell. An exec
+            # replacement cannot establish cwd for a later compiler either.
+            fail('cd after env or exec does not establish the parent shell cwd')
         change_drive = (directory_command and windows and len(raw[position:]) == 2 and
                         literal(raw[position], effective, inline_names).lower() == '/d')
         if directory_command and (len(raw[position:]) == 1 or change_drive):
@@ -16424,6 +16466,11 @@ act_run_native_build() {
                 cargo_env_to_unset+=(GOARM)
             fi
         fi
+    elif [[ "$language" == bun || "$language" == typescript ]] && [[ "$command_output_plan" != null ]]; then
+        # Direct cd was resolved from literal source paths. A worker login
+        # shell must not redirect it through an inherited directory search
+        # path; explicit nonempty recipe selectors are refused by the plan.
+        cargo_env_to_unset=(CDPATH cdpath)
     fi
 
     # Ordinary Rust builds must not inherit the operator's *global* Cargo
