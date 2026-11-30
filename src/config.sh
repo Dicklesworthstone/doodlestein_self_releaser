@@ -1280,10 +1280,22 @@ config_validate() {
         local repo_configs=("$repos_dir"/*.yaml)
         $had_nullglob || shopt -u nullglob
 
-        local repo_config toolname
+        local repo_config toolname repo_json
         for repo_config in "${repo_configs[@]}"; do
             toolname=$(basename "$repo_config" .yaml)
-            if ! config_validate_release_contract "$toolname"; then
+            if [[ ! -f "$repo_config" ]] ||
+               ! repo_json=$(_config_read_single_mapping_json "$repo_config"); then
+                _cfg_log_error "Invalid repository configuration: $repo_config"
+                ((errors++))
+            elif jq -e '.publication_mode == "source-only"' <<< "$repo_json" >/dev/null; then
+                # Source-only publication admits its own metadata and forbids
+                # all same-tool registry authority, including binary defaults.
+                if ! config_source_recipe_json "$repo_config" "$toolname" >/dev/null ||
+                   ! config_source_registry_check "$toolname" "$DSR_REPOS_FILE"; then
+                    _cfg_log_error "Invalid source-only configuration: $repo_config"
+                    ((errors++))
+                fi
+            elif ! config_validate_release_contract "$toolname"; then
                 _cfg_log_error "Invalid repository configuration: $repo_config"
                 ((errors++))
             fi
@@ -1485,7 +1497,7 @@ _config_read_single_mapping_json() {
     printf '%s\n' "$canonical"
 }
 
-# Shared source-only admission for registration, inspection and publication.
+# Shared source-only admission for inspection and configuration validation.
 # Keep this separate from native recipes: allowing inheritance or default
 # build fields would turn an explicit zero-asset release into a binary one.
 _config_source_recipe_validate_json() {
