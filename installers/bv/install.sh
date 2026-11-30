@@ -714,7 +714,10 @@ toolchain_install() {
 _tc_bootstrap_fetch() {
     local url="$1" output="$2" maximum="${3:-1073741824}"
     [[ "$url" == https://* && ! -e "$output" && ! -L "$output" ]] || return 4
-    curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 \
+    # This distribution and its checksum share the HTTPS trust boundary. An
+    # ambient curlrc must not disable certificate verification, add requests,
+    # or write outside the private bootstrap. -q must be curl's first option.
+    curl -q -fsSL --globoff --proto '=https' --proto-redir '=https' --connect-timeout 15 \
         --max-time 300 --retry 2 --max-filesize "$maximum" "$url" -o "$output" || return 8
     [[ -f "$output" && ! -L "$output" && -s "$output" ]] || return 8
 }

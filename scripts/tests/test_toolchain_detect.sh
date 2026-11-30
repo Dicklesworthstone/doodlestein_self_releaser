@@ -539,6 +539,194 @@ test_install_urls_https() {
 # Isolated Source-Toolchain Bootstrap
 # ============================================================================
 
+# Genuine curl/TLS exercises the complete private bootstrap. Only DNS routing,
+# its declared test CA and the synthetic compiler distribution are fixtures;
+# no remote compiler or source-build qualification is claimed here. Selecting a
+# preserved module allows the identical regression to demonstrate the old bug.
+test_bootstrap_https_transport() (
+  local dependency
+  for dependency in python3 openssl curl; do
+    command -v "$dependency" >/dev/null 2>&1 || {
+      printf 'Required HTTPS fixture dependency missing: %s\n' "$dependency"
+      return 1
+    }
+  done
+  python3 - "$SRC_DIR/toolchain_detect.sh" "$TEMP_DIR" <<'PY'
+import hashlib
+import http.server
+import io
+import json
+import os
+import pathlib
+import shutil
+import ssl
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+
+module = pathlib.Path(os.environ.get("DSR_TEST_TOOLCHAIN_MODULE", sys.argv[1]))
+work = pathlib.Path(tempfile.mkdtemp(prefix="https-", dir=sys.argv[2]))
+(work / "bin").mkdir()
+system = os.uname().sysname.lower()
+arch = {"x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(os.uname().machine)
+if system not in ("linux", "darwin") or arch is None:
+    raise SystemExit("HTTPS bootstrap fixture requires a supported Unix host")
+platform = system + "/" + arch
+filename = "go1.23.0." + system + "-" + arch + ".tar.gz"
+payload = ('#!/bin/sh\nprintf "activated\\n" >> "$DSR_TEST_COMPILER_MARKER"\n'
+           'printf "go version go1.23.0 ' + platform + '\\n"\n').encode()
+buffer = io.BytesIO()
+with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+    member = tarfile.TarInfo("go/bin/go")
+    member.size, member.mode = len(payload), 0o755
+    archive.addfile(member, io.BytesIO(payload))
+distribution = buffer.getvalue()
+digest = hashlib.sha256(distribution).hexdigest()
+
+for name, hostname in (("trusted", "go.dev"), ("unrelated", "unrelated.invalid")):
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                    "-subj", "/CN=" + hostname, "-addext", "subjectAltName=DNS:" + hostname,
+                    "-days", "1", "-keyout", str(work / (name + ".key")),
+                    "-out", str(work / (name + ".pem"))], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+
+state = {"mode": "normal", "requests": []}
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        state["requests"].append((self.path, self.headers.get("X-Dsr-Curlrc")))
+        mode = state["mode"]
+        if self.path == "/dl/?mode=json&include=all":
+            body = json.dumps([{"stable": True, "version": "go1.23.0", "files": [{
+                "os": system, "arch": arch, "kind": "archive", "filename": filename,
+                "sha256": "0" * 64 if mode == "bad-digest" else digest,
+                "size": len(distribution)}]}]).encode()
+        elif self.path in ("/boundary", "/extra"):
+            body = b"x" * (65 if mode == "oversized" else 64)
+        elif self.path == "/dl/" + filename and mode in ("https-redirect", "http-redirect"):
+            self.send_response(302)
+            scheme = "https" if mode == "https-redirect" else "http"
+            self.send_header("Location", scheme + "://go.dev/distribution")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        else:
+            body = distribution
+        self.send_response(200)
+        truncated = mode == "truncated" and self.path == "/dl/" + filename
+        self.send_header("Content-Length", str(len(body) + (50 if truncated else 0)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except OSError:
+            pass
+
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.load_cert_chain(work / "trusted.pem", work / "trusted.key")
+server.socket = context.wrap_socket(server.socket, server_side=True)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+# Preserve the production curl argument order: -q is effective only first.
+# The adapter declares local routing/trust and never substitutes HTTP bytes.
+(work / "bin/curl").write_text('''#!/bin/sh
+exec "$DSR_TEST_REAL_CURL" "$@" --noproxy '*' --cacert "$DSR_TEST_CA" \\
+  --connect-to "go.dev:443:127.0.0.1:$DSR_TEST_HTTPS_PORT" \\
+  --user-agent 'doodlestein_self_releaser-test'
+''')
+(work / "bin/curl").chmod(0o755)
+environment = os.environ | {"PATH": str(work / "bin") + os.pathsep + os.environ["PATH"],
+    "DSR_TEST_REAL_CURL": shutil.which("curl"), "DSR_TEST_HTTPS_PORT": str(server.server_port)}
+passed = failed = 0
+
+
+def check(label, condition):
+    global passed, failed
+    passed += bool(condition)
+    failed += not condition
+    print(("ok - " if condition else "not ok - ") + label, flush=True)
+
+
+def run(label, *, curlrc="", trusted=True, mode="normal", fetch=False):
+    case = work / label
+    (case / "curl-home").mkdir(parents=True)
+    (case / "curl-home/.curlrc").write_text(curlrc)
+    (case / "tree").mkdir()
+    (case / "tree/go.mod").write_text("module fixture.invalid/bootstrap\n\ngo 1.23.0\n")
+    state.update(mode=mode, requests=[])
+    selected = environment | {"CURL_HOME": str(case / "curl-home"),
+        "DSR_TEST_CA": str(work / ("trusted.pem" if trusted else "unrelated.pem")),
+        "DSR_TEST_COMPILER_MARKER": str(case / "executed")}
+    if fetch:
+        program = 'source "$1"; _tc_bootstrap_fetch https://go.dev/boundary "$2" 64'
+        arguments = [str(case / "download")]
+    else:
+        program = 'source "$1"; toolchain_bootstrap go "$2" "$3" --allow-install'
+        arguments = [str(case / "tree"), str(case / "output")]
+    result = subprocess.run(["bash", "-c", program, "_", str(module), *arguments],
+                            env=selected, capture_output=True, text=True, timeout=20)
+    (case / "stdout").write_text(result.stdout)
+    (case / "stderr").write_text(result.stderr)
+    (case / "requests.json").write_text(json.dumps(state["requests"]))
+    return case, result
+
+
+try:
+    case, result = run("trusted")
+    check("trusted HTTPS bootstrap activates the completed distribution", result.returncode == 0
+          and (case / "executed").is_file())
+    receipt = json.loads(result.stdout) if result.returncode == 0 else {}
+    check("bootstrap receipt binds the verified distribution", receipt.get("distribution_sha256") == digest
+          and receipt.get("distribution_url") == "https://go.dev/dl/" + filename
+          and (case / "output/receipt.json").read_text() == result.stdout)
+
+    case, result = run("untrusted", trusted=False, curlrc="insecure\n")
+    check("ambient insecure cannot disable TLS verification", result.returncode == 8)
+    check("untrusted TLS never executes a compiler or publishes a receipt", not (case / "executed").exists()
+          and not (case / "output/receipt.json").exists())
+
+    outside = work / "caller-file"
+    outside.write_text("preserve caller bytes\n")
+    config = 'header = "X-Dsr-Curlrc: injected"\nurl = "https://go.dev/extra"\noutput = "' + str(outside) + '"\n'
+    case, result = run("ambient-transfer", curlrc=config, fetch=True)
+    check("ambient transfer options do not replace the selected download", result.returncode == 0
+          and (case / "download").read_bytes() == b"x" * 64)
+    check("ambient extra URLs and headers never reach the server", state["requests"] == [("/boundary", None)])
+    check("ambient output paths cannot overwrite caller files", outside.read_text() == "preserve caller bytes\n")
+
+    case, result = run("https-redirect", mode="https-redirect")
+    check("verified HTTPS distribution redirects remain supported", result.returncode == 0
+          and any(path == "/distribution" for path, _ in state["requests"]))
+    case, result = run("http-redirect", mode="http-redirect")
+    check("HTTP distribution redirects remain refused", result.returncode == 8
+          and not any(path == "/distribution" for path, _ in state["requests"]))
+    check("refused redirect never executes or publishes a receipt", not (case / "executed").exists()
+          and not (case / "output/receipt.json").exists())
+    for mode, expected in (("truncated", 8), ("bad-digest", 7)):
+        case, result = run(mode, mode=mode)
+        check(mode + " distribution preserves its failure status", result.returncode == expected)
+        check(mode + " distribution never executes or publishes a receipt", not (case / "executed").exists()
+              and not (case / "output/receipt.json").exists())
+    case, result = run("exact-limit", fetch=True)
+    check("complete response at the byte limit remains supported", result.returncode == 0
+          and (case / "download").read_bytes() == b"x" * 64)
+    case, result = run("oversized", mode="oversized", fetch=True)
+    check("response above the byte limit remains refused", result.returncode == 8)
+finally:
+    server.shutdown()
+    server.server_close()
+print(f"HTTPS bootstrap: {passed} passed, {failed} failed; evidence {work}", flush=True)
+sys.exit(1 if failed else 0)
+PY
+)
+
 # Distribution HTTP is a declared boundary fixture. Checksums, JSON selection,
 # tar/zip admission, private activation and timeout handling use real code/tools.
 bootstrap_fixture() {
@@ -1389,6 +1577,7 @@ main() {
 
   echo ""
   echo "Isolated source-toolchain bootstrap:"
+  run_test "bootstrap_https_transport" test_bootstrap_https_transport
   run_test "bootstrap_requires_consent" test_bootstrap_requires_consent
   run_test "bootstrap_go_minor_selection" test_bootstrap_go_minor_selection
   run_test "bootstrap_go_exact_pin" test_bootstrap_go_exact_pin
