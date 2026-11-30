@@ -1480,7 +1480,12 @@ selected token fails. With no selected GitHub credential, ordinary anonymous
 Git access and custom credential helpers remain available.
 
 Add `--install-toolchain` to either source option when the required Rust, Go,
-or Bun compiler is missing. The installer verifies the upstream distribution
+or Bun compiler is missing or incompatible. For Rust, the installer checks the
+selected executable packages' declared `rust-version`, including workspace
+inheritance, and the committed Rust toolchain selector. An unrelated workspace
+package does not raise the selected family's compiler requirement. Exact Rust
+pins require that released version; a private replacement must pass the same
+checks before compilation. The installer verifies the upstream distribution
 and prepares a private toolchain for that source build without changing shell
 profiles or the global compiler installation. Existing usable compilers are
 preserved. The Bash opt-in supports Linux and macOS on x64 and ARM64; the

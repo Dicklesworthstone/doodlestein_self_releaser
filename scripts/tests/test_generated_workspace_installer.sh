@@ -7,8 +7,9 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 # Run the identical public integration against a retained baseline checkout.
 ROOT="${DSR_TEST_ROOT:-$ROOT}"
 MODE="${1:-}"
-[[ $# -eq 0 || ( $# -eq 1 && ( "$MODE" == --go-bun-source-only || "$MODE" == --cargo-features-only ) ) ]] || {
-    printf 'Usage: %s [--go-bun-source-only|--cargo-features-only]\n' "$0" >&2
+[[ $# -eq 0 || ( $# -eq 1 && ( "$MODE" == --go-bun-source-only || "$MODE" == --cargo-features-only ||
+    "$MODE" == --rust-toolchain-only ) ) ]] || {
+    printf 'Usage: %s [--go-bun-source-only|--cargo-features-only|--rust-toolchain-only]\n' "$0" >&2
     exit 4
 }
 # Source cases intentionally use Git's local URL rewrite with no GitHub login.
@@ -53,6 +54,7 @@ root, work = map(Path, sys.argv[1:3])
 platform, triple = sys.argv[3:5]
 source_families_only = sys.argv[5] == "--go-bun-source-only"
 cargo_features_only = sys.argv[5] == "--cargo-features-only"
+rust_toolchain_only = sys.argv[5] == "--rust-toolchain-only"
 names = ["nativefamily", "family-helper", "family-agent"]
 passed = failed = sequence = 0
 env = os.environ.copy()
@@ -171,7 +173,7 @@ def generate(label):
 
 
 def install(label, script, destination, version="1.2.3", payload=None,
-            cache=None, extra=(), selected_env=None, success=True):
+            cache=None, extra=(), selected_env=None, success=True, expected_status=None):
     args = ["bash", script, "--dir", destination,
             "--cache-dir", cache or work / "cache", "--non-interactive", "--json", "--no-skills"]
     if version is not None:
@@ -180,6 +182,8 @@ def install(label, script, destination, version="1.2.3", payload=None,
         args.extend(["--offline", payload])
     result = command(label, [*args, *extra], selected_env=selected_env, timeout=120)
     check(label + " exit status", (result.returncode == 0) == success)
+    if expected_status is not None:
+        check(label + " exact failure status", result.returncode == expected_status)
     value = document(label, result, success)
     if (result.returncode == 0) != success:
         print(result.stderr.decode(errors="replace"), file=sys.stderr)
@@ -631,6 +635,234 @@ def cargo_feature_families():
               and not marker.exists())
 
 
+def rust_toolchain_requirements():
+    # Cargo parsing/inheritance, both compiler versions when supplied, pinned
+    # checkout, actual application compilation and public installation are
+    # genuine. Only official compiler distribution delivery/installation is a
+    # fixture: it provisions an unmodified local Rust runtime into private homes.
+    selected = names[:2]
+    runtime = required("rust-runtime-version", ["rustc", "--version"]).stdout.decode().split()[1]
+    if len(runtime.split(".")) != 3 or not all(part.isdigit() for part in runtime.split(".")):
+        raise RuntimeError("Rust compiler compatibility cases require a released Rust runtime")
+    runtime_root = Path(required("rust-runtime-root", ["rustc", "--print", "sysroot"]).stdout.decode().strip())
+    runtime_bin = runtime_root / "bin"
+    original_tools = {name: digest(runtime_bin / name) for name in ("rustc", "cargo")}
+    upstream = work / "rust-requirement-upstream"
+    (upstream / "src").mkdir(parents=True)
+    unrelated = runtime.split(".")
+    unrelated[1] = str(int(unrelated[1]) + 10)
+    unrelated = ".".join(unrelated)
+    (upstream / "Cargo.toml").write_text(
+        '[package]\nname="unrelated-root"\nversion="1.2.5"\nedition="2021"\n'
+        f'rust-version="{unrelated}"\n'
+        '[workspace]\nmembers=["primary","helper"]\ndefault-members=["primary"]\nresolver="2"\n'
+        f'[workspace.package]\nrust-version="{runtime}"\n')
+    (upstream / "src/lib.rs").write_text('pub fn unrelated() {}\n')
+    for package, name in zip(("primary", "helper"), selected):
+        (upstream / package / "src").mkdir(parents=True)
+        (upstream / package / "Cargo.toml").write_text(
+            f'[package]\nname="{package}"\nversion="1.2.5"\nedition="2021"\n'
+            'rust-version.workspace=true\n'
+            f'[[bin]]\nname="{name}"\npath="src/main.rs"\n')
+        (upstream / package / "src/main.rs").write_text(f'fn main() {{ println!("{name} 1.2.5"); }}\n')
+    required("rust-requirement-init", ["git", "init", "-q", "-b", "main", upstream])
+    required("rust-requirement-name", ["git", "-C", upstream, "config", "user.name", "DSR integration"])
+    required("rust-requirement-email", ["git", "-C", upstream, "config", "user.email", "test@example.invalid"])
+    required("rust-requirement-lock", ["cargo", "generate-lockfile", "--offline", "--manifest-path", upstream / "Cargo.toml"])
+    required("rust-requirement-add", ["git", "-C", upstream, "add", "."])
+    required("rust-requirement-commit", ["git", "-C", upstream, "commit", "-qm", "inherited selected MSRV"])
+    pin = required("rust-requirement-pin", ["git", "-C", upstream, "rev-parse", "HEAD"]).stdout.decode().strip()
+    required("rust-requirement-transport", ["git", "config", "--file", env["GIT_CONFIG_GLOBAL"],
+             "url." + upstream.as_uri() + ".insteadOf", "https://github.com/example/rust-requirement.git"])
+    transport = work / "rust-bootstrap-transport"
+    transport.mkdir()
+    requests = transport / "requests"
+    executed = transport / "executed"
+    initializer = transport / "rustup-init"
+    initializer.write_text('''#!/usr/bin/env python3
+import os, shutil
+from pathlib import Path
+source = Path(os.environ["DSR_RUST_DISTRIBUTION_ROOT"])
+cargo = Path(os.environ["CARGO_HOME"])
+rustup = Path(os.environ["RUSTUP_HOME"])
+assert os.environ["RUSTUP_AUTO_INSTALL"] == "0"
+assert os.environ["RUSTUP_DIST_SERVER"] == "https://static.rust-lang.org"
+assert os.environ["RUSTUP_UPDATE_ROOT"] == "https://static.rust-lang.org/rustup"
+assert not cargo.exists() and not rustup.exists()
+destination = rustup / "toolchains" / "fixture"
+def copy(source, destination):
+    try: os.link(source, destination)
+    except OSError: shutil.copy2(source, destination)
+shutil.copytree(source, destination, symlinks=True, copy_function=copy)
+(cargo / "bin").mkdir(parents=True)
+for name in ("rustc", "cargo"):
+    entry = cargo / "bin" / name
+    entry.write_text('#!/usr/bin/env bash\\nexec "$RUSTUP_HOME/toolchains/fixture/bin/' + name + '" "$@"\\n')
+    entry.chmod(0o755)
+manager = cargo / "bin/rustup"
+manager.write_text("""#!/usr/bin/env bash
+case "$1" in
+  default) [[ "$2" == stable ]] ;;
+  toolchain) [[ "$2" == install ]] ;;
+  which) printf '%s\\n' "$RUSTUP_HOME/toolchains/fixture/bin/${@: -1}" ;;
+  *) exit 91 ;;
+esac
+""")
+manager.chmod(0o755)
+with open(os.environ["DSR_RUST_BOOTSTRAP_EXECUTED"], "a") as output:
+    output.write(str(destination) + "\\n")
+''')
+    (transport / "curl").write_text('''#!/usr/bin/env python3
+import hashlib, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+assert args[0] == "-q"
+assert args[args.index("--proto") + 1] == "=https"
+assert args[args.index("--proto-redir") + 1] == "=https"
+url = next(arg for arg in args if arg.startswith("https://"))
+assert url.startswith("https://static.rust-lang.org/rustup/dist/")
+destination = Path(args[args.index("-o") + 1])
+payload = Path(os.environ["DSR_RUST_BOOTSTRAP_INIT"]).read_bytes()
+with open(os.environ["DSR_RUST_BOOTSTRAP_REQUESTS"], "a") as output: output.write(url + "\\n")
+if url.endswith("/rustup-init.sha256"):
+    digest = hashlib.sha256(payload).hexdigest()
+    if os.environ.get("DSR_RUST_BOOTSTRAP_FAULT") == "checksum": digest = "0" * 64
+    destination.write_text(digest + "  rustup-init\\n")
+elif url.endswith("/rustup-init"): destination.write_bytes(payload)
+else: raise SystemExit(22)
+''')
+    (transport / "curl").chmod(0o755)
+    common_env = env | {"DSR_RUST_DISTRIBUTION_ROOT": str(runtime_root),
+                        "DSR_RUST_BOOTSTRAP_INIT": str(initializer),
+                        "DSR_RUST_BOOTSTRAP_REQUESTS": str(requests),
+                        "DSR_RUST_BOOTSTRAP_EXECUTED": str(executed),
+                        "PATH": str(transport) + os.pathsep + str(runtime_bin) + os.pathsep + env["PATH"]}
+    old_bin = os.environ.get("DSR_TEST_OLD_RUST_BIN", "")
+    if old_bin:
+        old_bin = Path(old_bin)
+        old_version = required("older-rust-version", [old_bin / "rustc", "--version"]).stdout.decode().split()[1]
+        if tuple(map(int, old_version.split("."))) >= tuple(map(int, runtime.split("."))):
+            raise RuntimeError("DSR_TEST_OLD_RUST_BIN must provide an older genuine released compiler")
+        print(f"Genuine Rust recovery: {old_version} -> {runtime}", flush=True)
+    else:
+        old_bin = work / "older-rust-boundary"
+        old_bin.mkdir()
+        (old_bin / "rustc").write_text('#!/usr/bin/env bash\nif [[ "$1" == -vV ]]; then\n'
+            f'  printf "rustc 1.40.0 (installed-version fixture)\\nhost: {triple}\\n"\n'
+            f'else exec {shlex.quote(str(runtime_bin / "rustc"))} "$@"; fi\n')
+        (old_bin / "cargo").write_text('#!/usr/bin/env bash\ncase "$1" in\n'
+            '  --version) printf "cargo 1.40.0 (installed-version fixture)\\n" ;;\n'
+            '  build) printf "installed compiler cannot satisfy selected MSRV\\n" >&2; exit 101 ;;\n'
+            f'  *) exec {shlex.quote(str(runtime_bin / "cargo"))} "$@" ;;\nesac\n')
+        for name in ("rustc", "cargo"): (old_bin / name).chmod(0o755)
+        print("BOUNDARY FIXTURE: installed-old version; Cargo metadata and replacement compilation are genuine", flush=True)
+    old_env = common_env | {"PATH": str(transport) + os.pathsep + str(old_bin) + os.pathsep + env["PATH"]}
+
+    def configure(label, members=selected, **policy):
+        config(family=members)
+        path = work / "config/repos.d/nativefamily.yaml"
+        value = json.loads(path.read_text())
+        value["repo"] = "example/rust-requirement"
+        value.update(policy)
+        path.write_text(json.dumps(value) + "\n")
+        return generate("rust-requirement-" + label)
+
+    script = configure("family")
+    source_args = ["--from-source", "--source-ref", pin, "--source-timeout", "30"]
+    consent_args = [*source_args, "--install-toolchain"]
+    destination = work / "rust-compatible-family"
+    receipt = install("rust-compatible-inherited", script, destination, version=None,
+                      extra=consent_args, selected_env=common_env)
+    family("rust-compatible-inherited", destination, "1.2.5", expected=selected, receipt=receipt)
+    check("compatible selected providers ignore the unrelated root MSRV",
+          not requests.exists() and "toolchain" not in receipt.get("source", {}))
+    previous = snapshot(destination, inodes=True)
+    failure = install("rust-old-without-consent", script, destination, version=None,
+                      extra=[*source_args, "--yes"], selected_env=old_env, success=False, expected_status=6)
+    check("old compiler without provisioning consent preserves the installed family",
+          snapshot(destination, inodes=True) == previous and not requests.exists() and "source" not in failure)
+    receipt = install("rust-old-private-recovery", script, destination, version=None,
+                      extra=[*consent_args, "--yes"], selected_env=old_env)
+    recovery_log = (work / f"{sequence:03d}-rust-old-private-recovery.log").read_bytes()
+    family("rust-old-private-recovery", destination, "1.2.5", expected=selected, receipt=receipt)
+    check("inherited MSRV recovery records verified private compiler provenance",
+          receipt.get("source", {}).get("toolchain", {}).get("method") == "isolated-bootstrap"
+          and runtime in receipt.get("source", {}).get("toolchain", {}).get("version", "")
+          and receipt.get("source", {}).get("source_commit") == pin and executed.is_file())
+    check("compiler recovery is triggered by the inherited selected-provider MSRV",
+          b"older than the selected package requirement" in recovery_log)
+
+    single = configure("selected-package", members=[selected[0]], source_package="primary")
+    before_requests = requests.read_bytes() if requests.exists() else b""
+    receipt = install("rust-selected-package", single, work / "rust-selected-package", version=None,
+                      extra=consent_args, selected_env=common_env)
+    family("rust-selected-package", work / "rust-selected-package", "1.2.5", expected=[selected[0]], receipt=receipt)
+    check("explicit source_package retains the compatible compiler",
+          requests.read_bytes() == before_requests and "toolchain" not in receipt.get("source", {}))
+
+    single = configure("default-member", members=[selected[0]])
+    receipt = install("rust-default-member", single, work / "rust-default-member", version=None,
+                      extra=consent_args, selected_env=common_env)
+    family("rust-default-member", work / "rust-default-member", "1.2.5", expected=[selected[0]], receipt=receipt)
+    check("workspace default-member selection ignores the unrelated root MSRV",
+          requests.read_bytes() == before_requests and "toolchain" not in receipt.get("source", {}))
+
+    (upstream / "rust-toolchain.toml").write_text(f'[toolchain]\nchannel="{runtime}"\n')
+    required("rust-exact-pin-add", ["git", "-C", upstream, "add", "rust-toolchain.toml"])
+    required("rust-exact-pin-commit", ["git", "-C", upstream, "commit", "-qm", "exact compiler pin"])
+    exact_pin = required("rust-exact-pin", ["git", "-C", upstream, "rev-parse", "HEAD"]).stdout.decode().strip()
+    exact_args = ["--from-source", "--source-ref", exact_pin, "--source-timeout", "30", "--install-toolchain"]
+    script = configure("exact-family")
+    receipt = install("rust-exact-pin-recovery", script, work / "rust-exact-family", version=None,
+                      extra=exact_args, selected_env=old_env | {"RUSTUP_TOOLCHAIN": "unrelated-ambient"})
+    family("rust-exact-pin-recovery", work / "rust-exact-family", "1.2.5", expected=selected, receipt=receipt)
+    check("exact-pin recovery ignores an ambient Rustup override",
+          receipt.get("source", {}).get("source_commit") == exact_pin
+          and runtime in receipt.get("source", {}).get("toolchain", {}).get("version", ""))
+
+    previous = snapshot(destination, inodes=True)
+    before_executed = executed.read_bytes()
+    failure = install("rust-bootstrap-bad-checksum", script, destination, version=None,
+                      extra=[*exact_args, "--yes"], selected_env=old_env | {"DSR_RUST_BOOTSTRAP_FAULT": "checksum"},
+                      success=False, expected_status=7)
+    check("replacement compiler checksum failure is terminal before execution",
+          executed.read_bytes() == before_executed
+          and snapshot(destination, inodes=True) == previous)
+    if os.environ.get("DSR_TEST_OLD_RUST_BIN"):
+        old_root = Path(required("old-runtime-root", [old_bin / "rustc", "--print", "sysroot"]).stdout.decode().strip())
+        failure = install("rust-bootstrap-too-old", script, destination, version=None,
+                          extra=[*exact_args, "--yes"],
+                          selected_env=old_env | {"DSR_RUST_DISTRIBUTION_ROOT": str(old_root)},
+                          success=False, expected_status=7)
+        check("downloaded compiler is rechecked against the same exact pin and MSRV",
+              snapshot(destination, inodes=True) == previous and "source" not in failure)
+        failure = install("rust-bootstrap-msrv-too-old", script, destination, version=None,
+                          extra=[*consent_args, "--yes"],
+                          selected_env=old_env | {"DSR_RUST_DISTRIBUTION_ROOT": str(old_root)},
+                          success=False, expected_status=7)
+        check("private compiler is rejected when its selected providers still require newer Rust",
+              snapshot(destination, inodes=True) == previous and "source" not in failure)
+
+    interrupted = work / "rust-metadata-interrupted"
+    interrupted.mkdir()
+    marker = interrupted / "reached"
+    (interrupted / "cargo").write_text('#!/usr/bin/env bash\nif [[ "$1" == metadata ]]; then\n'
+        '  [[ "$RUSTUP_AUTO_INSTALL" == 0 ]] || exit 90\n'
+        f'  printf "metadata\\n" > {shlex.quote(str(marker))}\n  exit 143\n'
+        f'fi\nexec {shlex.quote(str(runtime_bin / "cargo"))} "$@"\n')
+    (interrupted / "cargo").chmod(0o755)
+    before_requests = requests.read_bytes()
+    failure = install("rust-metadata-interrupted", script, destination, version=None,
+                      extra=[*consent_args, "--yes"],
+                      selected_env=common_env | {"PATH": str(interrupted) + os.pathsep + common_env["PATH"]},
+                      success=False, expected_status=5)
+    check("interrupted metadata stops before compiler acquisition and preserves installed executables",
+          marker.is_file() and requests.read_bytes() == before_requests
+          and snapshot(destination, inodes=True) == previous and "source" not in failure)
+    check("compiler provisioning leaves the genuine original compiler bytes unchanged",
+          original_tools == {name: digest(runtime_bin / name) for name in original_tools})
+
+
 if source_families_only:
     source_language_families()
     print(f"Generated Go/Bun source families: {passed} passed, {failed} failed", flush=True)
@@ -639,6 +871,11 @@ if source_families_only:
 if cargo_features_only:
     cargo_feature_families()
     print(f"Generated Cargo feature families: {passed} passed, {failed} failed", flush=True)
+    sys.exit(1 if failed else 0)
+
+if rust_toolchain_only:
+    rust_toolchain_requirements()
+    print(f"Generated Rust compiler requirements: {passed} passed, {failed} failed", flush=True)
     sys.exit(1 if failed else 0)
 
 
@@ -1080,6 +1317,7 @@ jq -nc --argjson names "$selected_names" --argjson paths "$selected_paths" '{nam
 else:
     print("SKIP: Windows archive-policy fixtures require unzip and genuine Go; no Windows policy claim", flush=True)
 
+rust_toolchain_requirements()
 print(f"Results: {passed} passed, {failed} failed; evidence {work}", flush=True)
 sys.exit(1 if failed else 0)
 PY

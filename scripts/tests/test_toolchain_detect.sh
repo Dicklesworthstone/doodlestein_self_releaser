@@ -8,6 +8,7 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC_DIR="$(cd "$SCRIPT_DIR/../../src" && pwd)"
+[[ -z "${DSR_TEST_ROOT:-}" ]] || SRC_DIR="$DSR_TEST_ROOT/src"
 
 # Source the module under test
 # shellcheck source=../../src/logging.sh
@@ -1355,7 +1356,8 @@ bootstrap_rust_proxies() {
 printf '%s %s\n' "${0##*/}" "$*" >> "$BOOT_CASE/probe-calls"
 case "$BOOT_PROXY_MODE" in
     missing) printf 'selected toolchain is not installed\n' >&2; exit 1 ;;
-    working) printf '%s 1.40.0 (existing compiler)\n' "${0##*/}" ;;
+    working) printf '%s %s (existing compiler)\n' "${0##*/}" "${BOOT_PROXY_VERSION:-1.40.0}" ;;
+    interrupted) exit 143 ;;
     timeout) sleep 20 ;;
     *) exit 91 ;;
 esac
@@ -1398,6 +1400,121 @@ test_bootstrap_rust_probe_timeout_refused() (
   [[ "$status" == 5 && ! -e "$BOOT_ROOT" && ! -e "$BOOT_CASE/requests" &&
      -f "$BOOT_CASE/build/toolchain-probe.log.timeout" ]]
 )
+
+test_bootstrap_rust_requirement() (
+  local mode="$1" status=0 original_path
+  bootstrap_rust_proxies working || return 1
+  original_path="$PATH"
+  case "$mode" in
+    exact-compatible|legacy-precedence) export BOOT_PROXY_VERSION=1.82.0 ;;
+    exact-newer) export BOOT_PROXY_VERSION=1.85.0 ;;
+    interrupted) export BOOT_PROXY_MODE=interrupted ;;
+  esac
+  printf '[toolchain]\nchannel = "1.82.0"\n' > "$BOOT_CASE/tree/rust-toolchain.toml"
+  case "$mode" in
+    legacy-precedence)
+      printf '1.82.0\n' > "$BOOT_CASE/tree/rust-toolchain"
+      printf '[toolchain]\nchannel = "1.85.0"\n' > "$BOOT_CASE/tree/rust-toolchain.toml" ;;
+    wrong-private)
+      printf '[toolchain]\nchannel = "1.85.0"\n' > "$BOOT_CASE/tree/rust-toolchain.toml" ;;
+    duplicate-profile)
+      printf 'profile = "minimal"\nprofile = "default"\n' >> "$BOOT_CASE/tree/rust-toolchain.toml" ;;
+    duplicate-components)
+      printf 'components = []\ncomponents = []\n' >> "$BOOT_CASE/tree/rust-toolchain.toml" ;;
+    duplicate-targets)
+      printf 'targets = []\ntargets = []\n' >> "$BOOT_CASE/tree/rust-toolchain.toml" ;;
+    commented-legacy)
+      printf '1.82.0 # pinned\n' > "$BOOT_CASE/tree/rust-toolchain" ;;
+    no-consent) _ISB_INSTALL_TOOLCHAIN=false ;;
+  esac
+  RUSTUP_TOOLCHAIN=unrelated _isb_prepare_toolchain rust "$BOOT_CASE/tree" "$BOOT_CASE/build" 5 \
+    > "$BOOT_CASE/activation.out" 2> "$BOOT_CASE/activation.log" || status=$?
+  case "$mode" in
+    exact-old|exact-newer)
+      [[ "$status" == 0 && "$(command -v rustc)" == "$BOOT_ROOT/cargo/bin/rustc" &&
+         -f "$BOOT_ROOT/receipt.json" && ! -e "$BOOT_CASE/existing-rustup" && ! -e "$BOOT_CASE/existing-cargo" ]] ;;
+    exact-compatible|legacy-precedence)
+      [[ "$status" == 0 && "$PATH" == "$original_path" && ! -e "$BOOT_CASE/requests" && ! -e "$BOOT_ROOT" ]] ;;
+    wrong-private)
+      [[ "$status" == 7 && -f "$BOOT_ROOT/receipt.json" &&
+         -f "$BOOT_CASE/build/toolchain-ready-probe.log" ]] ;;
+    duplicate-*|commented-legacy)
+      [[ "$status" == 4 && ! -e "$BOOT_CASE/probe-calls" && ! -e "$BOOT_CASE/requests" ]] ;;
+    interrupted)
+      [[ "$status" == 5 && ! -e "$BOOT_CASE/requests" && ! -e "$BOOT_ROOT" ]] ;;
+    no-consent)
+      [[ "$status" == 0 && "$PATH" == "$original_path" && ! -e "$BOOT_CASE/probe-calls" && ! -e "$BOOT_CASE/requests" ]] ;;
+  esac
+)
+
+test_bootstrap_rust_requirement_boundaries() (
+  local mode="$1" status=0 result
+  bootstrap_rust_proxies working || return 1
+  export _ISB_CHECKOUT_ROOT="$BOOT_CASE/tree"
+  git -C "$BOOT_CASE/tree" init -q -b main || return 1
+  git -C "$BOOT_CASE/tree" -c user.name='DSR test' -c user.email=test@example.invalid \
+    commit -qm initial --allow-empty || return 1
+  case "$mode" in
+    parent)
+      printf '[toolchain]\nchannel = "1.85.0"\n' > "$BOOT_CASE/rust-toolchain.toml" ;;
+    untracked|modified)
+      printf '[toolchain]\nchannel = "1.82.0"\n' > "$BOOT_CASE/tree/rust-toolchain.toml"
+      if [[ "$mode" == modified ]]; then
+        git -C "$BOOT_CASE/tree" add rust-toolchain.toml || return 1
+        git -C "$BOOT_CASE/tree" -c user.name='DSR test' -c user.email=test@example.invalid \
+          commit -qm pin || return 1
+        printf '# changed\n' >> "$BOOT_CASE/tree/rust-toolchain.toml"
+      fi ;;
+    linked)
+      printf '1.82.0\n' > "$BOOT_CASE/other-toolchain"
+      ln -s ../other-toolchain "$BOOT_CASE/tree/rust-toolchain" || return 1 ;;
+  esac
+  result=$(_isb_rust_toolchain_requirement "$BOOT_CASE/tree") || status=$?
+  if [[ "$mode" == parent ]]; then
+    [[ "$status" == 0 ]] && jq -e '.kind == "none" and .file == ""' <<< "$result" >/dev/null
+  else
+    [[ "$status" == 4 && ! -e "$BOOT_CASE/requests" ]]
+  fi
+)
+
+test_bootstrap_rust_named_dispatch() (
+  bootstrap_rust_proxies working || return 1
+  local status=0
+  printf '[toolchain]\nchannel = "nightly-2025-01-01"\n' > "$BOOT_CASE/tree/rust-toolchain.toml"
+  mkdir "$BOOT_CASE/named" || return 1
+  cp "$BOOT_CASE/proxies/rustc" "$BOOT_CASE/named/rustc"
+  cp "$BOOT_CASE/proxies/cargo" "$BOOT_CASE/named/cargo"
+  export BOOT_PROXY_VERSION=1.85.0-nightly
+  cat > "$BOOT_CASE/proxies/rustup" <<'RUSTUP'
+#!/usr/bin/env bash
+[[ "$RUSTUP_AUTO_INSTALL" == 0 && "$RUSTUP_TOOLCHAIN" == nightly-2025-01-01 &&
+   "$1 $2 $3" == 'which --toolchain nightly-2025-01-01' ]] || exit 90
+printf '%s\n' "$BOOT_CASE/named/$4"
+RUSTUP
+  chmod +x "$BOOT_CASE/proxies/rustup"
+  _isb_prepare_toolchain rust "$BOOT_CASE/tree" "$BOOT_CASE/build" 5 \
+    > "$BOOT_CASE/activation.out" 2> "$BOOT_CASE/activation.log" || status=$?
+  [[ "$status" == 0 && "$(command -v rustc)" == "$BOOT_CASE/named/rustc" &&
+     "$RUSTUP_TOOLCHAIN" == nightly-2025-01-01 && ! -e "$BOOT_CASE/requests" && ! -e "$BOOT_ROOT" ]]
+)
+
+run_rust_bootstrap_tests() {
+  run_test "bootstrap_rust_pinned" test_bootstrap_rust_pinned
+  run_test "bootstrap_rust_unpinned" test_bootstrap_rust_unpinned
+  run_test "bootstrap_rust_bad_hash" test_bootstrap_rust_bad_hash
+  run_test "bootstrap_rust_missing_proxy_toolchain" test_bootstrap_rust_missing_proxy_toolchain
+  run_test "bootstrap_rust_working_proxy_preserved" test_bootstrap_rust_working_proxy_preserved
+  run_test "bootstrap_rust_probe_timeout_refused" test_bootstrap_rust_probe_timeout_refused
+  local mode
+  for mode in exact-old exact-newer exact-compatible legacy-precedence wrong-private \
+      duplicate-profile duplicate-components duplicate-targets commented-legacy interrupted no-consent; do
+    run_test "bootstrap_rust_$mode" test_bootstrap_rust_requirement "$mode"
+  done
+  for mode in parent untracked modified linked; do
+    run_test "bootstrap_rust_requirement_$mode" test_bootstrap_rust_requirement_boundaries "$mode"
+  done
+  run_test "bootstrap_rust_named_dispatch" test_bootstrap_rust_named_dispatch
+}
 
 test_bootstrap_bun_pinned() (
   bootstrap_fixture || return 1
@@ -1482,6 +1599,14 @@ main() {
   echo ""
 
   setup
+
+  if [[ "${1:-}" == --rust-compatibility-only ]]; then
+    run_rust_bootstrap_tests
+    teardown
+    printf 'Rust bootstrap: %s passed, %s failed\n' "$TESTS_PASSED" "$TESTS_FAILED"
+    [[ "$TESTS_FAILED" == 0 ]]
+    exit $?
+  fi
 
   echo "Version Comparison:"
   run_test "version_ge_equal" test_version_ge_equal
@@ -1623,12 +1748,7 @@ main() {
   run_test "bootstrap_transport_refused" test_bootstrap_transport_refused
   run_test "bootstrap_existing_directory_refused" test_bootstrap_existing_directory_refused
   run_test "bootstrap_unsupported_host" test_bootstrap_unsupported_host
-  run_test "bootstrap_rust_pinned" test_bootstrap_rust_pinned
-  run_test "bootstrap_rust_unpinned" test_bootstrap_rust_unpinned
-  run_test "bootstrap_rust_bad_hash" test_bootstrap_rust_bad_hash
-  run_test "bootstrap_rust_missing_proxy_toolchain" test_bootstrap_rust_missing_proxy_toolchain
-  run_test "bootstrap_rust_working_proxy_preserved" test_bootstrap_rust_working_proxy_preserved
-  run_test "bootstrap_rust_probe_timeout_refused" test_bootstrap_rust_probe_timeout_refused
+  run_rust_bootstrap_tests
   run_test "bootstrap_bun_pinned" test_bootstrap_bun_pinned
   run_test "bootstrap_bun_bad_hash" test_bootstrap_bun_bad_hash
   run_test "bootstrap_bun_incompatible_engine" test_bootstrap_bun_incompatible_engine

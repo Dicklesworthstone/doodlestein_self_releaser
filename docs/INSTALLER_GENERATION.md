@@ -1389,7 +1389,7 @@ Compiler selection comes from the selected source tree:
 | Language | Selection |
 |----------|-----------|
 | Go | Requirements come from the nearest committed `go.work` within the fetched checkout, or the selected module's `go.mod` when no workspace applies. The higher of a numeric `toolchain` preference and the mandatory `go` version selects the compiler. An omitted `go` directive means 1.18 for `go.work` and 1.16 for `go.mod`, following Go's defaults. An exact patch stays exact, while `X.Y` selects the newest stable patch in that minor. Unsupported or unavailable requirements fail. |
-| Rust | Rustup reads the repository's `rust-toolchain.toml` or legacy `rust-toolchain` file. Without one, the private installation selects stable. Ambient parent overrides are not adopted as project requirements. |
+| Rust | The nearest committed toolchain file inside the pinned checkout selects the compiler; legacy `rust-toolchain` takes precedence over `rust-toolchain.toml` in the same directory. Without one, private installation selects stable. The selected executable providers' declared `rust-version`, including workspace inheritance, sets the minimum supported version. Ambient parent files are not adopted as project requirements. |
 | Bun / TypeScript | An exact numeric `packageManager: bun@X.Y.Z` is honored; otherwise an exact numeric `engines.bun` can pin the version. Unpinned recipes use the latest stable Bun release and must satisfy any declared engine range. Unsupported pins or incompatible ranges fail. |
 
 With explicit bootstrap consent, the installer probes an existing Go compiler
@@ -1413,11 +1413,27 @@ against the exact `packageManager` pin and any `engines.bun` range in the
 selected dependency root's `package.json`. A matching Bun stays in use. A
 mismatch selects the checksum-verified private distribution, including when a
 workspace needs an older Bun than the one on the host. A cancelled or timed-out
-probe stops before any download. Rustup
-proxies can exist without the selected compiler: with bootstrap consent, a
-bounded probe checks availability with automatic Rustup installation disabled.
-A missing selected Rust compiler permits a private bootstrap; its probe timeout
-or interruption also fails before downloading anything.
+probe stops before any download.
+
+For Rust, bootstrap consent checks compiler availability, the committed
+toolchain selector and the declared minimum version of the packages that supply
+the selected executables. Bounded, locked, offline Cargo metadata resolves
+workspace inheritance and uses the same provider selection and committed-source
+admission as compilation. An unrelated workspace member's higher minimum does
+not force an upgrade. This check covers declared selected-provider requirements;
+Cargo still validates dependencies and the complete build.
+
+An exact released pin must match exactly, including when the host compiler is
+newer. Named or dated channels use Rustup's installed compiler selection with
+automatic installation disabled. A missing or incompatible compiler, or an old
+Cargo that cannot read the selected metadata, permits one verified private
+bootstrap. Additional component/target requests and unsupported toolchain TOML
+are delegated to private Rustup. Ambiguous duplicate keys and uncommitted or
+linked controlling files are refused. The private compiler must pass the same
+source and version checks before compilation; a successful download alone is
+insufficient. Probe timeout or interruption stops before acquisition. Without
+the explicit opt-in, existing compiler behavior and the no-download policy
+remain unchanged.
 
 Downloads use official HTTPS endpoints and verified SHA-256 metadata before
 execution. Go also verifies the advertised archive size and admits only regular

@@ -3254,16 +3254,25 @@ source execution. Incomplete HTTP denial responses retain that meaning.
 Explicit acquisition cancellation returns 5. Source failures retain diagnostics
 and never retry a different reference or silently install an older release.
 
-`--install-toolchain` separately authorizes provisioning a missing compiler for
-the selected source build. It requires `--from-source` or
+`--install-toolchain` separately authorizes provisioning a missing or
+incompatible compiler for the selected source build. It requires `--from-source` or
 `--allow-source-build`; `--yes` alone does not enable it. Rust, Go and Bun use
 private toolchain directories and verified official distributions on Linux or
-macOS, x64 or ARM64. Existing usable compilers remain in use. Generated Windows
+macOS, x64 or ARM64. Installed compilers are reused when compatibility can be
+established. Generated Windows
 installers offer `-InstallToolchain` for Go as described above; other Windows
 source languages require installed compilers. Safe, offline, and required-signature
 source restrictions still apply. The source receipt records the selected
 toolchain and distribution evidence when provisioning occurs. See
 [installer generation](INSTALLER_GENERATION.md) for pinning and verification.
+
+With this opt-in, Rust checks the committed toolchain selector and the declared
+`rust-version` of the selected executable providers, including workspace
+inheritance. Unrelated workspace packages do not raise that minimum. Exact
+released pins require an exact match; named channels use installed Rustup
+selection with automatic installation disabled. A private replacement must pass
+the same source and version admission before compilation. A failed, interrupted
+or still-incompatible replacement cannot modify the installed executable family.
 
 ---
 
