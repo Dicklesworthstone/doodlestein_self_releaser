@@ -1414,6 +1414,9 @@ case "$1" in
             wrong-exit) receipt=$(jq '.exit_code += 1' <<< "$receipt") ;;
             wrong-status) receipt=$(jq '.status="error"' <<< "$receipt") ;;
             unpublished) receipt=$(jq '.details.phases.release="blocked"' <<< "$receipt") ;;
+            unconfirmed-release) receipt=$(jq '.details |= (.phase="release" | .publication_unconfirmed=true)' <<< "$receipt") ;;
+            legacy-unconfirmed-release) receipt=$(jq '.details |= (.phase="release" |
+                .error="Release visibility or prerelease mode differs from the requested result")' <<< "$receipt") ;;
             build-only) receipt=$(jq '.details.build_only=true' <<< "$receipt") ;;
             post-publication-error) receipt=$(jq '.details |= (.phase="lock" | .phases.release="success" |
                 .release={repo,tag:.version,id:9,draft:.draft_requested,prerelease})' <<< "$receipt") ;;
@@ -2680,6 +2683,27 @@ _watch_refuse_completion_receipt() {
 
 @test "watch completion receipt does not retry post-publication cleanup failure" {
     _watch_refuse_completion_receipt post-publication-error 4
+}
+
+@test "watch blocks automatic replay when publication succeeded without confirmation" {
+    _watch_refuse_completion_receipt unconfirmed-release 7
+    jq -e '.attempts["12345"].result_status == "valid"' "$DSR_STATE_DIR/triggered.json"
+}
+
+@test "watch rechecks legacy unconfirmed publication before queued and terminal retries" {
+    _watch_refuse_completion_receipt legacy-unconfirmed-release 7
+    local journal="$DSR_STATE_DIR/triggered.json"
+    jq '.attempts["12345"] |= (.status="failed" | .next_retry_at=0 | del(.error))' \
+        "$journal" > "$TEST_TMPDIR/legacy-failed.json"
+    cp "$TEST_TMPDIR/legacy-failed.json" "$journal"
+    _mock_watch_upstream_run "$(_watch_upstream_run_json completed failure)"
+    run _routing_watch "$(_watch_run_json)" --auto-fallback --retry-delay 1
+    assert_equal 0 "$status"
+    run _routing_watch '{"details":{"throttled":[]}}' --auto-fallback --retry-delay 1
+    assert_equal 0 "$status"
+    cmp "$TEST_TMPDIR/legacy-failed.json" "$journal"
+    [[ ! -e "$TEST_TMPDIR/watch-upstream.calls" ]]
+    assert_equal 1 "$(wc -l < "$TEST_TMPDIR/fallback.starts" | tr -d ' ')"
 }
 
 @test "watch completion receipt never retries an unverified failed child" {

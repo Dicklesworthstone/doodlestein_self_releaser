@@ -41,6 +41,10 @@
       "type": "boolean",
       "description": "Whether this manual fallback explicitly requested a private release for review"
     },
+    "publication_unconfirmed": {
+      "const": true,
+      "description": "The release command reported success but its identity, visibility, or strict creation evidence could not be confirmed. Automatic retry is blocked."
+    },
     "release": {
       "type": "object",
       "required": ["repo", "tag", "id", "draft", "prerelease"],

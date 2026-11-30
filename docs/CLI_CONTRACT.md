@@ -807,6 +807,10 @@ Reconciliation checks those bytes and their identity again after every descendan
 has released the attempt lease. Missing, malformed, inconsistent or changed
 results become `blocked`, retain their raw evidence and receive no automatic
 retry deadline. A failure after reported publication also blocks automatic retry.
+If the release command succeeds and fallback cannot verify its release ID,
+visibility, prerelease mode, or strict creation evidence, fallback reports
+`details.publication_unconfirmed: true`. The watcher retains the result and
+requires manual inspection of the remote release before another publication.
 Retry admission, including preview, rechecks the saved completion and original
 result before authorizing another attempt. Later changes withhold retry without
 rewriting the retained evidence. Legacy completions or failed attempts without this result

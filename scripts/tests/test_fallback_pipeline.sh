@@ -1060,7 +1060,8 @@ test_release_requires_public_confirmation() {
     run_fallback --resume
     [[ "$RC" == 7 && ! -e "$CASE/lock" ]] && one_result &&
         grep -q '^RELEASE .*--resume' "$CALLS" && ! grep -q '^NOTIFY fallback.success' "$CALLS" &&
-        jq -e '.details.phase=="release" and .details.phases.release=="blocked"' "$CASE/stdout" >/dev/null
+        jq -e '.details.phase=="release" and .details.phases.release=="blocked" and
+            .details.publication_unconfirmed == true and (.details | has("release") | not)' "$CASE/stdout" >/dev/null
 }
 test_release_public_confirmation_completes() {
     setup release-public-confirmation
