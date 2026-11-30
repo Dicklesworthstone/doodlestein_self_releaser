@@ -1631,7 +1631,21 @@ dsr watch --auto-fallback --max-concurrent 2 --jobs 4  # Four target builds per 
 dsr watch --auto-fallback --prerelease         # Publish automatic fallbacks as prereleases
 dsr watch --auto-fallback --draft              # Stage verified releases for review
 dsr watch --notify desktop                      # Desktop notifications
+dsr watch --daemon --auto-fallback               # Start an admitted background watcher
+dsr watch --status                              # Inspect the background watcher
+dsr watch --stop                                # Stop monitoring; let release workers finish
 ```
+
+`--daemon` returns after the background watcher passes its normal startup checks
+and holds the exclusive watcher lock. It detaches from terminal input and sends
+ongoing output to `DSR_STATE_DIR/watch-daemon/watch.log` (under
+`~/.local/state/dsr` by default). Use `--status` to inspect that watcher and
+`--stop` to stop further monitoring and recovery admission. Already started
+fallback workers retain their independent ownership and continue running.
+Daemon startup and controls require Python 3 on Unix; ordinary foreground and
+`--once` operation retain their existing dependencies.
+`--daemon` cannot be combined with `--once` or `--dry-run`; status and stop accept
+global output/path options but no monitoring options.
 
 Without `--auto-fallback` the watcher only reports (and notifies) each
 throttled release run once. With it, each run starts one `dsr fallback` for

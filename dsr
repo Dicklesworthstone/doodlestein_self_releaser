@@ -2511,6 +2511,7 @@ _watch_run_attempt() (
     local result_identity result_evidence result_status=invalid result_sha="" result_error=""
     # The worker must outlive --once without keeping the watcher mutex held.
     _watch_release_lock
+    _watch_daemon_close_channels
     trap - EXIT
     trap 'exit 5' HUP INT TERM
     [[ "$attempt_fd" =~ ^[0-9]+$ ]] || return 4
@@ -2591,6 +2592,9 @@ _watch_launch_attempt() (
     local run_id="$1" tool="$2" repo="$3" version="$4" sha="$5" attempt="$6" resume="$7"
     local isolate_source="$8" watch_admission="$9" parallel_jobs="${10}" prerelease="${11}" draft="${12}"
     local state directory now timestamp attempt_fd output="$_WATCH_STATE_DIR/watch-artifacts/$run_id"
+    if [[ -n "${DSR_WATCH_DAEMON_LIFETIME_FD:-}" ]]; then
+        python3 "$SCRIPT_DIR/src/watch_daemon.py" alive || return 5
+    fi
     [[ "$isolate_source" == true || "$isolate_source" == false ]] || return 4
     [[ "$parallel_jobs" =~ ^([1-9]|[12][0-9]|3[0-2])$ ]] || return 4
     [[ "$prerelease" == true || "$prerelease" == false ]] || return 4
@@ -2629,6 +2633,7 @@ _watch_launch_attempt() (
         # Close in the background supervisor too, before invoking the worker
         # subshell; otherwise that waiting supervisor would retain the mutex.
         _watch_release_lock
+        _watch_daemon_close_channels
         _watch_run_attempt "$run_id" "$attempt" "$directory" "$tool" "$version" "$sha" "$output" "$resume" "$attempt_fd" "$isolate_source" "$watch_admission" "$parallel_jobs" "$prerelease" "$draft"
     ) >> "$fallback_log" 2>&1 &
     log_info "Fallback started (PID: $!, attempt: $attempt, log: $fallback_log)"
@@ -3030,12 +3035,19 @@ _watch_iteration() {
         check_args+=(--tool "$scoped_tool")
     done
     if $dry_run; then check_args=(--dry-run "${check_args[@]}"); fi
-    if check_output=$("$0" "${check_args[@]}" 2>/dev/null); then
-        check_exit=0
+    check_exit=0
+    if [[ "${daemon_worker:-false}" == true ]]; then
+        local probe_output
+        probe_output=$(mktemp "$_WATCH_STATE_DIR/watch-daemon/.check.XXXXXXXX") || return 4
+        _watch_daemon_probe "$probe_output" 0 "$0" "${check_args[@]}" || check_exit=$?
+        check_output=$(cat -- "$probe_output") || { rm -f -- "$probe_output"; return 4; }
+        rm -f -- "$probe_output"
+    else
+        check_output=$("$0" "${check_args[@]}" 2>/dev/null) || check_exit=$?
+    fi
+    if [[ $check_exit -eq 0 ]]; then
         _WATCH_CURRENT_BACKOFF=0  # Reset backoff on success
     else
-        check_exit=$?
-
         # Network error - apply backoff
         if [[ $check_exit -eq 8 ]]; then
             if [[ $_WATCH_CURRENT_BACKOFF -eq 0 ]]; then
@@ -3357,8 +3369,97 @@ _watch_iteration() {
     return "$iteration_exit"
 }
 
+# The daemon supervisor must own this shell directly. Foreground/sourceable
+# callers retain their original private trap/descriptor scope.
 cmd_watch() {
+    if [[ "${DSR_WATCH_DAEMON_FD:-}" =~ ^[0-9]+$ &&
+          "${DSR_WATCH_DAEMON_INSTANCE:-}" =~ ^[0-9a-f]{64}$ ]]; then
+        _watch_command "$@"
+    else
+        (_watch_command "$@")
+    fi
+}
+
+_watch_daemon_close_channels() {
+    local fd
+    for fd in "${DSR_WATCH_DAEMON_LIFETIME_FD:-}" "${DSR_WATCH_DAEMON_CANCEL_READ_FD:-}" "${DSR_WATCH_DAEMON_CANCEL_FD:-}"; do
+        [[ ! "$fd" =~ ^[0-9]+$ ]] || eval "exec ${fd}>&-"
+    done
+    unset DSR_WATCH_DAEMON_LIFETIME_FD DSR_WATCH_DAEMON_CANCEL_READ_FD DSR_WATCH_DAEMON_CANCEL_FD
+}
+
+_watch_daemon_cancel() {
+    _WATCH_DAEMON_CANCELLED=true
+    $_WATCH_DAEMON_LAUNCH_PENDING && return 0
+    trap '' HUP INT TERM
+    if [[ "${DSR_WATCH_DAEMON_CANCEL_FD:-}" =~ ^[0-9]+$ ]]; then
+        eval "exec ${DSR_WATCH_DAEMON_CANCEL_FD}>&-"
+        unset DSR_WATCH_DAEMON_CANCEL_FD
+    fi
+    if [[ -n "$_WATCH_DAEMON_PROBE_PID" ]]; then
+        # Bash can reap asynchronous children before a trap runs. Closing
+        # owned cancellation custody is safe even after that PID is reused.
+        wait "$_WATCH_DAEMON_PROBE_PID" 2>/dev/null || true
+        _WATCH_DAEMON_PROBE_PID=""
+    fi
+    exit 5
+}
+
+# Run only foreground observations in an owned group, never fallback workers.
+# Call directly so the actual watcher owns the external controller's $!.
+_watch_daemon_probe() {
+    local destination="$1" budget="$2" watcher_pid="$BASHPID" probe_status=0
+    shift 2
+    _WATCH_DAEMON_LAUNCH_PENDING=true
     (
+        _watch_release_lock
+        if [[ "${DSR_WATCH_DAEMON_FD:-}" =~ ^[0-9]+$ ]]; then
+            eval "exec ${DSR_WATCH_DAEMON_FD}>&-"
+        fi
+        if [[ "${DSR_WATCH_DAEMON_CANCEL_FD:-}" =~ ^[0-9]+$ ]]; then
+            eval "exec ${DSR_WATCH_DAEMON_CANCEL_FD}>&-"
+        fi
+        unset DSR_WATCH_DAEMON_FD DSR_WATCH_DAEMON_INSTANCE DSR_WATCH_DAEMON_CANCEL_FD
+        exec python3 "$SCRIPT_DIR/src/watch_daemon.py" probe --parent "$watcher_pid" \
+            --timeout "$budget" -- "$@"
+    ) > "$destination" &
+    _WATCH_DAEMON_PROBE_PID=$!
+    _WATCH_DAEMON_LAUNCH_PENDING=false
+    $_WATCH_DAEMON_CANCELLED && _watch_daemon_cancel
+    wait "$_WATCH_DAEMON_PROBE_PID" || probe_status=$?
+    _WATCH_DAEMON_PROBE_PID=""
+    return "$probe_status"
+}
+
+_watch_daemon_control() {
+    local mode="$1" result status=0
+    shift
+    if ! command -v python3 >/dev/null; then
+        log_error "Watcher daemon commands require Python 3"
+        if $JSON_MODE; then
+            json_envelope watch error 3 '{"mode":"daemon","state":"unknown","running":null,"error":"Python 3 is required"}'
+        fi
+        return 3
+    fi
+    result=$(python3 "$SCRIPT_DIR/src/watch_daemon.py" "$mode" \
+        --state-dir "$_WATCH_STATE_DIR" "$@") || status=$?
+    if ! jq -e 'type == "object"' <<< "$result" >/dev/null 2>&1; then
+        result='{"mode":"daemon","state":"unknown","running":null,"error":"Watcher control did not produce a result"}'
+        status=4
+    fi
+    if $JSON_MODE; then
+        local outcome=success
+        [[ $status -eq 0 ]] || outcome=error
+        json_envelope watch "$outcome" "$status" "$result" || return 4
+    elif [[ $status -eq 0 ]]; then
+        log_info "$(jq -r 'if .running then "Watcher " + .state + " (PID " + (.pid|tostring) + ", log: " + .log_file + ")" else "Watcher stopped" end' <<< "$result")"
+    else
+        log_error "$(jq -r '.error // "Watcher control failed"' <<< "$result")"
+    fi
+    return "$status"
+}
+
+_watch_command() {
     # Keep signal handlers and descriptors private when the CLI is sourced.
     trap - EXIT
     local _WATCH_LOCK_FD="" _WATCH_RUNNING=false
@@ -3371,6 +3472,14 @@ cmd_watch() {
     local _WATCH_PARALLEL_JOBS=1 _WATCH_PRERELEASE=false _WATCH_DRAFT=false
     local interval=$_WATCH_DEFAULT_INTERVAL
     local daemon_mode=false
+    local daemon_worker=false control_mode="" original_args=("$@")
+    local _WATCH_DAEMON_PROBE_PID="" _WATCH_DAEMON_LAUNCH_PENDING=false _WATCH_DAEMON_CANCELLED=false
+    if [[ "${DSR_WATCH_DAEMON_FD:-}" =~ ^[0-9]+$ &&
+          "${DSR_WATCH_DAEMON_INSTANCE:-}" =~ ^[0-9a-f]{64}$ ]]; then
+        daemon_worker=true
+        # Preflight is part of this owned lifetime too.
+        trap _watch_daemon_cancel HUP INT TERM
+    fi
     # The global --dry-run (dsr -n watch) never starts a fallback either.
     local dry_run="${DRY_RUN:-false}"
     local auto_fallback=false
@@ -3440,6 +3549,11 @@ cmd_watch() {
                 daemon_mode=true
                 shift
                 ;;
+            --status|--stop)
+                [[ -z "$control_mode" ]] || { log_error "Select one watcher control action"; return 4; }
+                control_mode="${1#--}"
+                shift
+                ;;
             --dry-run|-n)
                 dry_run=true
                 shift
@@ -3468,6 +3582,8 @@ OPTIONS:
     -p, --parallel[=N]     Build targets concurrently within each fallback
     --jobs <N>            Target build concurrency per fallback (1-32, default: 1)
     --daemon, -d           Run in background (daemon mode)
+    --status              Inspect the owned background watcher
+    --stop                Stop background monitoring; retain running fallbacks
     --dry-run, -n          Check but don't trigger fallbacks (also the global -n)
     --once, -1             Single check and exit
     --notify <method>      Notification: slack|discord|desktop|terminal|none
@@ -3521,7 +3637,9 @@ EXAMPLES:
     dsr watch --once                  Single check and exit
     dsr watch --dry-run --auto-fallback   Show which fallbacks would start
     dsr watch --interval 300          Poll every five minutes
-    dsr watch --daemon &              Run in background
+    dsr watch --daemon                Start owned background monitoring
+    dsr watch --status                Inspect the background watcher
+    dsr watch --stop                  Stop monitoring; keep fallback workers
 
 EXIT CODES:
     0  - Success (or clean shutdown)
@@ -3541,6 +3659,18 @@ EOF
         esac
     done
 
+    if [[ -n "$control_mode" ]]; then
+        if ((${#original_args[@]} != 1)) || $dry_run; then
+            log_error "Watcher status/stop cannot be combined with monitoring options or dry-run"
+            return 4
+        fi
+        _watch_daemon_control "$control_mode"
+        return $?
+    fi
+    if $daemon_mode && { $once_mode || $dry_run; }; then
+        log_error "--daemon cannot be combined with --once or --dry-run"
+        return 4
+    fi
     if ((${#_WATCH_TOOLS[@]})); then
         _WATCH_TOOLS_JSON=$(printf '%s\n' "${_WATCH_TOOLS[@]}" | jq -Rcs 'split("\n")[:-1] | unique') || return 4
     fi
@@ -3582,13 +3712,30 @@ EOF
     # or notification initialization, and keep preview child logs read-only.
     local preflight_timeout
     preflight_timeout=$(_gh_api_timeout) || return $?
+    if $daemon_mode && ! $daemon_worker; then
+        local -a daemon_args=(--non-interactive)
+        $JSON_MODE && daemon_args+=(--json)
+        $VERBOSE && daemon_args+=(--verbose)
+        $QUIET && daemon_args+=(--quiet)
+        daemon_args+=(watch)
+        local argument
+        for argument in "${original_args[@]}"; do
+            case "$argument" in --daemon|-d) ;; *) daemon_args+=("$argument") ;; esac
+        done
+        _watch_daemon_control start --startup-timeout "$((preflight_timeout + 10))" -- "$0" "${daemon_args[@]}"
+        return $?
+    fi
     export DSR_NOTIFY_METHODS=none
     export DSR_NOTIFY_ENABLED=false
     log_info "Running preflight check..."
     local -a preflight_args=(doctor --quick)
     if $dry_run; then preflight_args=(--dry-run "${preflight_args[@]}"); fi
     local preflight_status=0
-    run_with_timeout "$preflight_timeout" "$0" "${preflight_args[@]}" </dev/null &>/dev/null || preflight_status=$?
+    if $daemon_worker; then
+        _watch_daemon_probe /dev/null "$preflight_timeout" "$0" "${preflight_args[@]}" || preflight_status=$?
+    else
+        run_with_timeout "$preflight_timeout" "$0" "${preflight_args[@]}" </dev/null &>/dev/null || preflight_status=$?
+    fi
     if [[ $preflight_status -ne 0 ]]; then
         # This supervisor also uses 137 for forced deadline termination.
         # Classify it before the fallback-worker interruption predicate; no
@@ -3625,7 +3772,20 @@ EOF
         [[ "$lock_status" == 0 ]] || return "$lock_status"
     fi
     trap _watch_release_lock EXIT
-    trap 'exit 5' HUP INT TERM
+    if $daemon_worker; then
+        trap _watch_daemon_cancel HUP INT TERM
+        _watch_load_triggered >/dev/null || { log_error "Cannot read watcher recovery state"; return 4; }
+        local startup_fd="$DSR_WATCH_DAEMON_FD" startup_reply=""
+        local daemon_timeout="$DSR_WATCH_DAEMON_TIMEOUT" watcher_pid="$BASHPID"
+        [[ "$daemon_timeout" =~ ^[1-9][0-9]*([.][0-9]+)?$ ]] || return 4
+        printf 'ready\t%s\t%s\n' "$watcher_pid" "$DSR_WATCH_DAEMON_INSTANCE" >&"$startup_fd" || return 4
+        IFS= read -r -t "$daemon_timeout" startup_reply <&"$startup_fd" || return 4
+        [[ "$startup_reply" == $'start\t'"$DSR_WATCH_DAEMON_INSTANCE" ]] || return 4
+        eval "exec ${startup_fd}>&-"
+        unset DSR_WATCH_DAEMON_FD DSR_WATCH_DAEMON_INSTANCE DSR_WATCH_DAEMON_TIMEOUT
+    else
+        trap 'exit 5' HUP INT TERM
+    fi
 
     # Retained history grows across invocations. Keep the complete journal on
     # stdin rather than passing it through the operating system's argv limit,
@@ -3687,10 +3847,8 @@ EOF
     fi
 
     # Daemon mode
-    if $daemon_mode; then
+    if $daemon_worker; then
         log_info "Starting daemon mode (interval: ${interval}s)..."
-        # For true daemon mode, the process should be backgrounded by the caller
-        # We just continue running in foreground but signal that we're ready
     else
         log_info "Starting watch mode (interval: ${interval}s, Ctrl+C to stop)..."
     fi
@@ -3721,7 +3879,11 @@ EOF
             # Backoff on error
             if [[ $_WATCH_CURRENT_BACKOFF -gt 0 ]]; then
                 log_info "Sleeping ${_WATCH_CURRENT_BACKOFF}s (backoff)..."
-                sleep "$_WATCH_CURRENT_BACKOFF" || break
+                if $daemon_worker; then
+                    _watch_daemon_probe /dev/null 0 sleep "$_WATCH_CURRENT_BACKOFF" || return 5
+                else
+                    sleep "$_WATCH_CURRENT_BACKOFF" || break
+                fi
                 continue
             fi
         fi
@@ -3732,7 +3894,11 @@ EOF
         log_info "Next check in ${sleep_time}s..."
 
         # Sleep (interruptible)
-        sleep "$sleep_time" || break
+        if $daemon_worker; then
+            _watch_daemon_probe /dev/null 0 sleep "$sleep_time" || return 5
+        else
+            sleep "$sleep_time" || break
+        fi
     done
 
     # Cleanup
@@ -3745,7 +3911,6 @@ EOF
     fi
 
     return 0
-    )
 }
 
 cmd_build() {
@@ -22573,9 +22738,16 @@ main() {
 
     local dry_run_requested="$DRY_RUN"
     local snapshot_prune_requested=false
+    local watch_control_requested=false
+    if [[ "$command" == watch && -n "${DSR_WATCH_DAEMON_FD:-}" ]]; then
+        watch_control_requested=true
+    fi
     local command_arg
     for command_arg in "$@"; do
         case "$command_arg" in
+            --daemon|-d|--status|--stop)
+                [[ "$command" != watch ]] || watch_control_requested=true
+                ;;
             --snapshots)
                 [[ "$command" != prune ]] || snapshot_prune_requested=true
                 ;;
@@ -22590,7 +22762,8 @@ main() {
     # Configuration, repository and signing commands own their sensitive file
     # writes. Inherited logging could alias configuration or a signing key,
     # corrupting reads or edits through startup, diagnostics or completion.
-    if ! $dry_run_requested && [[ "$command" != config && "$command" != repos && "$command" != signing ]]; then
+    if ! $dry_run_requested && ! $watch_control_requested &&
+       [[ "$command" != config && "$command" != repos && "$command" != signing ]]; then
         LOG_FILE="$requested_log_file"
         if ! $snapshot_prune_requested; then
             log_init

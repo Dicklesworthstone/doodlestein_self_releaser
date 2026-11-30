@@ -557,7 +557,9 @@ Continuous monitoring daemon.
 
 ```bash
 dsr watch [--interval <seconds>] [--auto-fallback] [--draft] [--prerelease] [--notify <method>]
-          [--max-concurrent <N>] [--parallel[=N] | --jobs <N>]
+          [--max-concurrent <N>] [--parallel[=N] | --jobs <N>] [--daemon]
+dsr watch --status
+dsr watch --stop
 ```
 
 | Flag | Default | Description |
@@ -572,7 +574,47 @@ dsr watch [--interval <seconds>] [--auto-fallback] [--draft] [--prerelease] [--n
 | `--parallel`, `-p` | false | Concurrent target builds within each fallback; bare flag uses `DSR_BUILD_PARALLELISM` or 2 |
 | `--parallel=N`, `--jobs N` | 1 | Explicit target concurrency per fallback, from 1 through 32 |
 | `--once` | false | Check once using the same exclusive lock and recovery journal |
+| `--daemon`, `-d` | false | Start a detached watcher and wait for startup admission |
+| `--status` | false | Inspect the owned background watcher without polling GitHub |
+| `--stop` | false | Stop the owned watcher while preserving already started fallback workers |
 | `--notify` | none | Notification: slack\|discord\|desktop\|none |
+
+Daemon startup uses the same option validation, preflight and exclusive
+`watch.lock` admission as foreground monitoring. A successful launch detaches
+terminal input and output and retains an ongoing log. The launcher cannot report
+success before the watcher is admitted. Preflight, lock and recovery-journal
+refusals withhold polling and automatic fallback. Status and stop controls
+operate locally without running GitHub authentication or the normal monitoring
+preflight.
+
+Daemon controls require Python 3 and Unix named pipes. A private supervisor
+owns the actual watcher child and authenticates control requests; a recorded PID
+alone cannot authorize signalling a process. Stopping monitoring leaves existing
+fallback workers and their independent completion records intact. Foreground and
+one-shot watchers retain their existing dependency and recovery behavior.
+
+`--daemon` refuses `--once` and either form of dry-run before creating daemon
+state. `--status` and `--stop` accept global output/path flags and refuse
+monitoring options. They address the managed background instance for the selected
+`DSR_STATE_DIR`. With no managed instance, both return success and
+`state: "stopped", running: false` without creating persistent directories.
+
+Daemon JSON uses the normal `watch` envelope. `details.mode` is `daemon`,
+`status` or `stop`, and `details.state` distinguishes `starting`, `running`,
+`stopping`, `stopped`, `failed`, `stale` and `unknown`. An owned instance includes
+its PID, supervisor PID, start observation, state directory and `log_file`;
+these fields describe the instance rather than authorizing a PID-file kill.
+The retained log is `DSR_STATE_DIR/watch-daemon/watch.log`. Control data lives
+in the adjacent private directory, while normal watcher deduplication and
+fallback records keep their existing locations.
+
+Successful start returns `0` after admission; duplicate custody returns `2`,
+missing dependencies `3`, invalid options or unconfirmed ownership/control `4`,
+interruption `5`, and the existing preflight deadline/supervision failures `8`.
+A completed stop returns `0` and `running: false`; the retained worker exit
+code describes how that watcher ended. If the final launch response is lost
+after authorization, inspect `--status` before retrying: a communication failure
+does not prove that the authorized watcher never started.
 
 `--prerelease` explicitly selects prerelease publication for automatic fallbacks.
 The default remains stable publication; a version suffix such as `-rc.1` does
@@ -639,11 +681,13 @@ supervision failures return `8`, interruption returns `5`, and other preflight
 dependency/authentication failures return `3`. The supervisor reserves
 `137` for forced termination as well as child exits, so that ambiguous status
 is a preflight supervision failure; it does not prove which signal caused it.
-Every preflight refusal withholds queue polling, watcher locks, notification
-state, recovery and fallback workers. Existing startup logging for real
-invocations is unchanged.
+Every preflight refusal withholds queue polling, normal watcher admission,
+notification state, recovery and fallback workers. Daemon startup retains its
+private control/log evidence when preflight fails. Foreground startup logging
+is unchanged.
 
-Preflight refusals retain their diagnostic on stderr and produce no stdout,
+Foreground and one-shot preflight refusals retain their diagnostic on stderr
+and produce no stdout,
 including in `--json` mode: the normal watcher envelope is emitted only after
 preflight succeeds. Reporting a preflight failure does not invoke `jq` again,
 since a missing or stalled `jq` may itself have caused the refusal.
