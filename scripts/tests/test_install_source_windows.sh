@@ -426,6 +426,8 @@ elif [[ " $* " == *' --go-bootstrap-only '* ]]; then
     dependencies=(pwsh git go python3 jq yq)
 elif [[ " $* " == *' --bun-bootstrap-only '* ]]; then
     dependencies=(pwsh git go bun python3 jq yq)
+elif [[ " $* " == *' --rust-bootstrap-only '* ]]; then
+    dependencies=(pwsh git go cargo rustc python3 jq yq)
 elif [[ " $* " == *' --freshness-only '* || " $* " == *' --fallback-only '* || " $* " == *' --acquisition-errors-only '* || " $* " == *' --freshness-deadline-only '* || " $* " == *' --go-only '* || " $* " == *' --go-workspace-only '* || " $* " == *' --go-modules-only '* || " $* " == *' --submodules-only '* || " $* " == *' --symlinks-only '* ]]; then
     dependencies=(pwsh git go minisign python3 jq yq)
 fi
@@ -462,6 +464,7 @@ arguments.add_argument("--go-workspace-only", action="store_true", help="Run the
 arguments.add_argument("--go-modules-only", action="store_true", help="Run ordinary Go module source-custody and vendoring controls")
 arguments.add_argument("--go-bootstrap-only", action="store_true", help="Run explicit private Go compiler acquisition and source activation controls")
 arguments.add_argument("--bun-bootstrap-only", action="store_true", help="Run private Bun acquisition, committed version selection and genuine TypeScript family controls")
+arguments.add_argument("--rust-bootstrap-only", action="store_true", help="Run private Rustup acquisition, source compiler requirements and complete-family activation controls")
 arguments.add_argument("--submodules-only", action="store_true", help="Run recursive pinned Git submodule source installation controls")
 arguments.add_argument("--submodule-baseline-project", type=Path, help="Frozen checkout before Windows source submodule support")
 arguments.add_argument("--symlinks-only", action="store_true", help="Run authenticated tracked-link materialization controls")
@@ -562,7 +565,7 @@ required(["git", "-C", upstream, "add", "."], "git-add-v2")
 required(["git", "-C", upstream, "commit", "--quiet", "-m", "Advance source HEAD"], "git-commit-v2")
 second_commit = required(["git", "-C", upstream, "rev-parse", "HEAD"], "git-pin-v2")
 public_key = ''
-if not options.go_bootstrap_only and not options.bun_bootstrap_only:
+if not options.go_bootstrap_only and not options.bun_bootstrap_only and not options.rust_bootstrap_only:
     required(["minisign", "-G", "-W", "-p", root / "key.pub", "-s", root / "key.sec"], "keygen")
     public_key = (root / "key.pub").read_text().splitlines()[-1]
 
@@ -617,7 +620,8 @@ if ($offset -le 0 -or $text.LastIndexOf($marker, [StringComparison]::Ordinal) -n
 . ([scriptblock]::Create($text.Substring(0, $offset)))
 $script:Fixture = $fixture
 $script:ParentCompilerEnvironment = @{}
-foreach ($name in @('PATH', 'BUN_INSTALL', 'BUN_INSTALL_CACHE_DIR', 'NODE_OPTIONS', 'BUN_OPTIONS')) {
+foreach ($name in @('PATH', 'BUN_INSTALL', 'BUN_INSTALL_CACHE_DIR', 'NODE_OPTIONS', 'BUN_OPTIONS',
+    'CARGO_HOME', 'RUSTUP_HOME', 'RUSTUP_TOOLCHAIN', 'RUSTUP_FORCE_ARG0', 'RUSTUP_DIST_SERVER')) {
     $script:ParentCompilerEnvironment[$name] = [Environment]::GetEnvironmentVariable($name)
 }
 function Assert-FixtureParentCompilerEnvironment {
@@ -659,6 +663,10 @@ if (Get-Command Invoke-DsrSourceGit -ErrorAction SilentlyContinue) {
                 GOTOOLCHAIN = $Environment['GOTOOLCHAIN']; GOROOT = $Environment['GOROOT'];
                 GOPATH = $Environment['GOPATH']; GOCACHE = $Environment['GOCACHE'] };
             bun_environment = @{ NODE_OPTIONS = $Environment['NODE_OPTIONS']; BUN_OPTIONS = $Environment['BUN_OPTIONS'] }
+            rust_environment = @{ CARGO_HOME = $Environment['CARGO_HOME']; RUSTUP_HOME = $Environment['RUSTUP_HOME'];
+                RUSTUP_TOOLCHAIN = $Environment['RUSTUP_TOOLCHAIN']; RUSTUP_FORCE_ARG0 = $Environment['RUSTUP_FORCE_ARG0'];
+                RUSTUP_DIST_SERVER = $Environment['RUSTUP_DIST_SERVER']; RUSTUP_UPDATE_ROOT = $Environment['RUSTUP_UPDATE_ROOT'];
+                RUSTUP_AUTO_INSTALL = $Environment['RUSTUP_AUTO_INSTALL']; PATH = $Environment['PATH'] }
             bun_bootstrap_environment = @{ BUN_INSTALL = $Environment['BUN_INSTALL']; BUN_INSTALL_CACHE_DIR = $Environment['BUN_INSTALL_CACHE_DIR'];
                 PATH = $Environment['PATH']; DSR_INSTALLER_BUN_ENGINE = $Environment['DSR_INSTALLER_BUN_ENGINE'] }
             git_authorization_sha256 = $(if ($Environment['DSR_INSTALLER_GIT_AUTHORIZATION']) {
@@ -697,6 +705,98 @@ if (Get-Command Invoke-DsrSourceGit -ErrorAction SilentlyContinue) {
             $adapted.GOROOT = $script:Fixture.bootstrap_host_root
             $adapted.GOCACHE = $script:Fixture.bootstrap_host_cache
             $PSBoundParameters.Environment = $adapted
+        }
+        if ($script:Fixture.Contains('rust_bootstrap_adapter')) {
+            $normalized = $Executable.Replace('\', '/')
+            $leaf = [IO.Path]::GetFileNameWithoutExtension($Executable)
+            $privateCompiler = $normalized.Contains('/toolchain/rustup/toolchains/', [StringComparison]::Ordinal)
+            if ([IO.Path]::GetFileName($Log) -ceq 'rust-selection-compiler') {
+                if ($script:Fixture.Contains('rust_interrupt_probe')) {
+                    # A real signal-terminated child reaches the production
+                    # source supervisor, rather than a manufactured code 5.
+                    $shell = Microsoft.PowerShell.Core\Get-Command sh -CommandType Application | Select-Object -First 1
+                    return & $script:RealSourceCommand $shell.Source @('-c', 'kill -TERM $$') $Directory $Log $Timeout $Environment -FailureCode 3 -Capture
+                }
+                if ($script:Fixture.Contains('rust_installed_identity')) { return $script:Fixture.rust_installed_identity }
+            }
+            if ($normalized.EndsWith('/toolchain/rustup.exe', [StringComparison]::Ordinal)) {
+                # Explicit Windows SDK acquisition boundary: production
+                # downloads/checksums/admission run, but Linux cannot execute
+                # the admitted PE manager or its Windows toolchain. Record the
+                # exact Rustup argv and materialize admitted PE fixture tools.
+                # The real host Cargo/rustc perform metadata and compilation.
+                if ($Arguments[0] -ceq 'set' -and $Arguments[1] -cin @('default-host', 'auto-self-update')) { return }
+                if ($Arguments[0] -ceq 'toolchain' -and $Arguments[1] -ceq 'install') {
+                    if ($script:Fixture.Contains('rust_interrupt_install')) {
+                        $shell = Microsoft.PowerShell.Core\Get-Command sh -CommandType Application | Select-Object -First 1
+                        return & $script:RealSourceCommand $shell.Source @('-c', 'kill -TERM $$') $Directory $Log $Timeout $Environment -Capture:$Capture
+                    }
+                    $bin = New-DsrDirectoryChain ([IO.Path]::Combine($Environment.RUSTUP_HOME, 'toolchains', $Arguments[2], 'bin'))
+                    foreach ($tool in @('cargo.exe', 'rustc.exe')) { Copy-DsrNewFile $script:Fixture.rust_pe ([IO.Path]::Combine($bin, $tool)) }
+                    return
+                }
+                if ($Arguments[0] -ceq 'which' -and $Arguments[1] -ceq '--toolchain') {
+                    return [IO.Path]::Combine($Environment.RUSTUP_HOME, 'toolchains', $Arguments[2], 'bin', ($Arguments[3] + '.exe'))
+                }
+                throw 'Unexpected private Rustup fixture command'
+            }
+            if ($leaf -cin @('cargo', 'rustc')) {
+                $adapted = @{}
+                foreach ($name in $Environment.Keys) { $adapted[$name] = $Environment[$name] }
+                $adapted.RUSTC = $script:Fixture.rust_host_rustc
+                $adapted.RUSTUP_TOOLCHAIN = $null
+                $adapted.RUSTUP_FORCE_ARG0 = $null
+                $PSBoundParameters.Environment = $adapted
+                $PSBoundParameters.Executable = if ($leaf -ceq 'cargo') { $script:Fixture.rust_host_cargo } else { $script:Fixture.rust_host_rustc }
+                if ($leaf -ceq 'rustc' -and 'target-libdir' -cin $Arguments) {
+                    if ($script:Fixture.Contains('rust_missing_target')) {
+                        return [IO.Path]::Combine($Directory, 'absent-rust-target', 'lib')
+                    }
+                    # The portable target adapter uses the real host standard
+                    # library. Production still reads and admits that path.
+                    $nativeArguments = [string[]]$Arguments.Clone()
+                    $nativeArguments[[Array]::IndexOf($nativeArguments, '--target') + 1] = $script:Fixture.rust_host_target
+                    $PSBoundParameters.Arguments = $nativeArguments
+                }
+                if ($leaf -ceq 'cargo' -and $Arguments[0] -ceq 'build') {
+                    # Only the Windows target/link step is adapted. Genuine
+                    # Cargo builds and executes the selected Rust providers;
+                    # actual provider records are retained while real Go PE
+                    # bytes stand in for Windows-linked executables.
+                    $windowsTarget = $Arguments[[Array]::IndexOf($Arguments, '--target') + 1]
+                    $targetDirectory = $Arguments[[Array]::IndexOf($Arguments, '--target-dir') + 1]
+                    $nativeArguments = [string[]]$Arguments.Clone()
+                    $nativeArguments[[Array]::IndexOf($nativeArguments, '--target') + 1] = $script:Fixture.rust_host_target
+                    $PSBoundParameters.Arguments = $nativeArguments
+                    $adapted.CARGO_BUILD_TARGET = $script:Fixture.rust_host_target
+                    $nativeOutput = & $script:RealSourceCommand @PSBoundParameters
+                    $records = [Collections.Generic.List[string]]::new()
+                    foreach ($line in $nativeOutput.Split([char]10)) {
+                        if (-not $line.Trim()) { continue }
+                        $record = ConvertFrom-DsrJson $line
+                        if ($record.reason -ceq 'compiler-artifact' -and $record.executable) {
+                            $observed = & $script:RealSourceCommand $record.executable @() $Directory ($Log + '-' + $record.target.name) $Timeout $adapted -Capture
+                            [IO.File]::AppendAllText($script:Fixture.rust_executions, $record.target.name + ':' + $observed.Trim() + [Environment]::NewLine)
+                            $destination = New-DsrDirectoryChain ([IO.Path]::Combine($targetDirectory, $windowsTarget, 'release'))
+                            $record.executable = [IO.Path]::Combine($destination, ($record.target.name + '.exe'))
+                            Copy-DsrNewFile $script:Fixture.rust_pe_outputs[$record.target.name] $record.executable
+                        }
+                        $records.Add((ConvertTo-Json -InputObject $record -Depth 30 -Compress))
+                    }
+                    if ($script:Fixture.Contains('rust_mutate_source')) {
+                        [IO.File]::AppendAllText([IO.Path]::Combine($Directory, 'cli/src/main.rs'), '// changed during compilation')
+                    }
+                    return $records.ToArray() -join [Environment]::NewLine
+                }
+                $answer = & $script:RealSourceCommand @PSBoundParameters
+                if ($privateCompiler -and $leaf -ceq 'rustc' -and '-vV' -cin $Arguments) {
+                    $answer = $answer -replace '(?m)^host: .+$', 'host: x86_64-pc-windows-msvc'
+                    if ($script:Fixture.Contains('rust_private_version')) {
+                        $answer = $answer -replace '^rustc [0-9]+\.[0-9]+\.[0-9]+', ('rustc ' + $script:Fixture.rust_private_version)
+                    }
+                }
+                return $answer
+            }
         }
         $result = & $script:RealSourceCommand @PSBoundParameters
         if ($script:Fixture.Contains('mutate_checkout_member') -and -not $script:MutatedCheckout -and
@@ -927,12 +1027,13 @@ if ($fixture.Contains('move_fault') -and $fixture.move_fault) {
 }
 if ($fixture.Contains('without_tools') -and $fixture.without_tools) { $env:PATH = '' }
 if ($fixture.Contains('bootstrap_controls') -or $fixture.Contains('bootstrap_missing') -or $fixture.Contains('bootstrap_host_go') -or
-    $fixture.Contains('bun_bootstrap_missing') -or $fixture.Contains('bun_bootstrap_host')) {
+    $fixture.Contains('bun_bootstrap_missing') -or $fixture.Contains('bun_bootstrap_host') -or $fixture.Contains('rust_bootstrap_adapter')) {
     function Get-Command {
         [CmdletBinding()]
         param([string]$Name, [Management.Automation.CommandTypes]$CommandType)
         if ($Name -ceq 'go' -and $script:Fixture.Contains('bootstrap_missing') -and $script:Fixture.bootstrap_missing) { return }
         if ($Name -ceq 'bun' -and $script:Fixture.Contains('bun_bootstrap_missing') -and $script:Fixture.bun_bootstrap_missing) { return }
+        if ($Name -cin @('cargo', 'rustc', 'rustup') -and $script:Fixture.Contains('rust_bootstrap_missing') -and $script:Fixture.rust_bootstrap_missing) { return }
         Microsoft.PowerShell.Core\Get-Command @PSBoundParameters
     }
 }
@@ -955,6 +1056,14 @@ if ($fixture.Contains('bootstrap_controls')) {
                 'bun-archive' { $value = Expand-DsrToolchainArchive $probe.archive $probe.destination 10 $probe.sha256 $probe.size $probe.archive_root 'bun.exe' }
                 'bun-download' { Invoke-DsrToolchainDownload 'bun' $probe.url $probe.destination $probe.limit 1 }
                 'bun-compiler' { $value = Select-DsrBunSourceCompiler $probe.installed $probe.requirement $probe.platform $probe.work $probe.logs 10 }
+                'rust-requirement' { $value = Get-DsrRustBootstrapRequirement $probe.source $probe.build_root $probe.files }
+                'rust-version' { $value = (ConvertTo-DsrRustNumericVersion $probe.version).ToString() }
+                'rust-download' { Invoke-DsrToolchainDownload 'rust' $probe.url $probe.destination $probe.limit 1 }
+                'source-command' {
+                    $commandProbe = @{ Executable = $probe.executable; Arguments = @($probe.arguments);
+                        Directory = $probe.directory; Log = $probe.log; Timeout = 1; FailureCode = 3; Capture = $true }
+                    $value = Invoke-DsrSourceCommand @commandProbe
+                }
                 default { throw 'Unknown private compiler fixture probe' }
             }
         } catch {
@@ -1063,6 +1172,335 @@ def calls(fixture):
 def no_http(fixture):
     path = Path(fixture["requests"])
     return not path.exists() or not path.read_bytes()
+
+
+def test_rust_bootstrap():
+    # Real Git, Cargo metadata, feature-sensitive Rust compilation/execution,
+    # Rustup transfer/checksum/PE admission and complete-family activation.
+    # Windows Rustup delivery and Windows linking are explicit adapters; this
+    # portable lane makes no native Windows process/SDK/linker claim.
+    sysroot = Path(required(['rustc', '--print', 'sysroot'], 'rust-bootstrap-sysroot')).resolve()
+    suffix = '.exe' if os.name == 'nt' else ''
+    cargo = sysroot / 'bin' / ('cargo' + suffix)
+    rustc = sysroot / 'bin' / ('rustc' + suffix)
+    identity = required([rustc, '-vV'], 'rust-bootstrap-host-identity')
+    version = re.search(r'^rustc ([0-9]+\.[0-9]+\.[0-9]+)', identity).group(1)
+    host = re.search(r'^host: (.+)$', identity, re.M).group(1).strip()
+    repository = root / 'rust-bootstrap-upstream'
+    (repository / 'cli/src').mkdir(parents=True)
+    (repository / 'unrelated/src').mkdir(parents=True)
+    workspace = ('[workspace]\nmembers = ["cli", "unrelated"]\ndefault-members = ["cli"]\nresolver = "2"\n'
+                 '[workspace.package]\nrust-version = "' + version + '"\n')
+    (repository / 'Cargo.toml').write_text(workspace)
+    (repository / 'cli/Cargo.toml').write_text('''[package]
+name = "bootstrap-provider"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+[features]
+default = ["default-on"]
+default-on = []
+cli = []
+[[bin]]
+name = "app"
+path = "src/main.rs"
+required-features = ["cli"]
+[[bin]]
+name = "helper"
+path = "src/helper.rs"
+required-features = ["cli"]
+''')
+    for name, filename in [('app', 'main.rs'), ('helper', 'helper.rs')]:
+        (repository / 'cli/src' / filename).write_text(
+            '#[cfg(feature = "default-on")]\ncompile_error!("default features must remain disabled");\n'
+            '#[cfg(not(feature = "cli"))]\ncompile_error!("selected cli feature is required");\n'
+            'fn main() { println!("real-rust-' + name + '"); }\n')
+    (repository / 'unrelated/Cargo.toml').write_text(
+        '[package]\nname = "unrelated-new-rust"\nversion = "0.1.0"\nedition = "2021"\nrust-version = "99.0.0"\n')
+    (repository / 'unrelated/src/lib.rs').write_text('pub fn unrelated() {}\n')
+    required([cargo, 'generate-lockfile', '--offline', '--manifest-path', repository / 'Cargo.toml'],
+             'rust-bootstrap-lock', extra={'RUSTC': str(rustc), 'RUSTUP_AUTO_INSTALL': '0'})
+    required(['git', 'init', '--quiet', '--initial-branch=main', repository], 'rust-bootstrap-git-init')
+    required(['git', '-C', repository, 'config', 'user.email', 'fixture@example.invalid'], 'rust-bootstrap-git-email')
+    required(['git', '-C', repository, 'config', 'user.name', 'DSR Rust Bootstrap Fixture'], 'rust-bootstrap-git-name')
+
+    def revision(label, tag):
+        required(['git', '-C', repository, 'add', '.'], label + '-add')
+        required(['git', '-C', repository, 'commit', '--quiet', '-m', label], label + '-commit')
+        pin = required(['git', '-C', repository, 'rev-parse', 'HEAD'], label + '-pin')
+        required(['git', '-C', repository, 'tag', tag], label + '-tag')
+        return pin
+
+    revision('rust-bootstrap-without-pin', 'v1.2.3')
+    selector = '[toolchain]\nchannel = "' + version + '"\nprofile = "minimal"\n'
+    (repository / 'rust-toolchain.toml').write_text(selector)
+    source_commit = revision('rust-bootstrap-exact-pin', 'v1.2.4')
+    (repository / 'Cargo.toml').write_text(workspace.replace('rust-version = "' + version + '"', 'rust-version = "99.0.0"'))
+    revision('rust-bootstrap-impossible-msrv', 'v1.2.5')
+    (repository / 'Cargo.toml').write_text(workspace)
+    (repository / 'rust-toolchain.toml').write_text(
+        selector + 'components = ["rustfmt"]\ntargets = ["aarch64-pc-windows-msvc"]\n')
+    revision('rust-bootstrap-components', 'v1.2.6')
+    (repository / 'rust-toolchain.toml').write_text(selector)
+    with (repository / 'cli/Cargo.toml').open('a') as manifest:
+        manifest.write('\n[package]\nname = "duplicate-package-table"\n')
+    revision('rust-bootstrap-malformed-cargo', 'v1.2.7')
+    config('rust-bootstrap', language='rust', local_path=str(repository), source_subdir='.', source_entry='',
+           source_package='bootstrap-provider', source_features=['cli'], source_no_default_features=True,
+           targets=['windows/amd64'], target_triples={'windows/amd64': 'x86_64-pc-windows-msvc'},
+           workspace_binaries=['app', 'helper'], workspace_binaries_by_target={}, minisign_pubkey='')
+    generated, selected_runtime, selected_policy = generate('rust-bootstrap', 'rust-bootstrap-generate')
+    check('public CLI generates Rust provisioning with the complete selected feature-sensitive family',
+          generated.returncode == 0 and selected_policy and selected_policy['source']['features'] == ['cli'],
+          generated.stderr.decode(errors='replace'))
+    if generated.returncode:
+        return
+    pe_outputs = {}
+    for name, source in [('app', upstream / 'project/apps/primary/main.go'),
+                         ('helper', upstream / 'project/cmd/helper/main.go')]:
+        pe = root / ('rust-bootstrap-' + name + '.exe')
+        required(['go', 'build', '-trimpath', '-o', pe, source], 'rust-bootstrap-pe-' + name,
+                 extra={'GOOS': 'windows', 'GOARCH': 'amd64', 'GOENV': 'off', 'GOWORK': 'off',
+                        'GOFLAGS': '', 'GOTOOLCHAIN': 'local', 'CGO_ENABLED': '0'})
+        pe_outputs[name] = str(pe)
+    manager = Path(pe_outputs['app'])
+    official = 'https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe'
+    checksum = root / 'rust-bootstrap-rustup.sha256'
+    checksum.write_text(digest(manager) + '  rustup-init.exe\n')
+    downloads = {official: str(manager), official + '.sha256': str(checksum)}
+    adapter = dict(rust_bootstrap_adapter=True, http_client_fixture=True, rust_host_cargo=str(cargo),
+                   rust_host_rustc=str(rustc), rust_host_target=host, rust_pe=str(manager),
+                   rust_pe_outputs=pe_outputs, rust_executions=str(root / 'rust-bootstrap-executions'),
+                   downloads=downloads, assert_parent_environment=True, repository_url=repository.as_uri())
+    matrix = []
+    expected = {}
+
+    def probe(name, kind, code=0, **values):
+        matrix.append(dict(name=name, kind=kind, **values))
+        expected[name] = code
+
+    def requirement(name, content=None, filename='rust-toolchain.toml', tracked=True, ancestor=None):
+        source = root / ('rust-bootstrap-requirement-' + name)
+        build = source / 'nested/app'
+        build.mkdir(parents=True)
+        files = []
+        if content is not None:
+            (source / 'nested' / filename).write_text(content)
+            if tracked:
+                files.append('nested/' + filename)
+        if ancestor is not None:
+            (source / 'rust-toolchain.toml').write_text(ancestor)
+            files.append('rust-toolchain.toml')
+        return dict(source=str(source), build_root=str(build), files=files)
+
+    probe('nearest-pinned-selector', 'rust-requirement', **requirement('nearest', selector, ancestor='[toolchain]\nchannel="beta"\n'))
+    legacy = requirement('legacy', 'nightly-2025-06-01\n', filename='rust-toolchain', ancestor=selector)
+    (Path(legacy['source']) / 'nested/rust-toolchain.toml').write_text('[toolchain]\nchannel="beta"\n')
+    legacy['files'].append('nested/rust-toolchain.toml')
+    probe('legacy-name-precedence', 'rust-requirement', **legacy)
+    probe('default-stable', 'rust-requirement', **requirement('none'))
+    probe('literal-lists', 'rust-requirement', **requirement('lists',
+        "[toolchain]\nchannel = 'stable' # source preference\nprofile = 'minimal'\n"
+        "components = [\n 'rustfmt', # needed by build scripts\n 'clippy',\n]\n"
+        "targets = ['aarch64-pc-windows-msvc']\n"))
+    probe('untracked-selector', 'rust-requirement', 4, **requirement('untracked', selector, tracked=False))
+    probe('duplicate-key', 'rust-requirement', 4, **requirement('duplicate', selector + 'channel="beta"\n'))
+    probe('duplicate-table', 'rust-requirement', 4, **requirement('table', selector + '[toolchain]\n'))
+    probe('local-toolchain-path', 'rust-requirement', 4, **requirement('path', '[toolchain]\npath="../compiler"\n'))
+    probe('unsupported-selector', 'rust-requirement', 4, **requirement('custom', '[toolchain]\nchannel="custom-build"\n'))
+    probe('duplicate-component', 'rust-requirement', 4, **requirement('duplicate-list', selector + 'components=["rustfmt","rustfmt"]\n'))
+    probe('unterminated-list', 'rust-requirement', 4, **requirement('incomplete-list', selector + 'components=["rustfmt"\n'))
+    outside = requirement('outside', selector)
+    outside['build_root'] = str(root)
+    probe('outside-source-boundary', 'rust-requirement', 4, **outside)
+    for value, code in [('1', 0), ('1.85', 0), ('1.85.1', 0), ('v1.85', 4), ('01.85', 4),
+                        ('1.2.3.4', 4), ('1000000000.1', 4), ('1.85-nightly', 4)]:
+        probe('numeric-' + value, 'rust-version', code, version=value)
+    for name, url, limit, code in [
+            ('official-checksum-transfer', official + '.sha256', 4096, 0),
+            ('bounded-transfer', official, 1, 7),
+            ('forbid-http', official.replace('https:', 'http:'), 4096, 4),
+            ('forbid-origin', official.replace('static.rust-lang.org', 'example.invalid'), 4096, 4),
+            ('forbid-query', official + '?mirror=1', 4096, 4),
+            ('forbid-other-path', official.replace('rustup-init.exe', 'rustup.exe'), 4096, 4)]:
+        probe(name, 'rust-download', code, url=url, limit=limit,
+              destination=str(root / ('rust-bootstrap-transfer-' + name)))
+    redirected = official.replace('x86_64', 'aarch64')
+    probe('forbid-redirect-origin', 'rust-download', 8, url=redirected, limit=4096,
+          destination=str(root / 'rust-bootstrap-transfer-redirect-origin'))
+    if os.name != 'nt':
+        for name, script, code in [('ordinary-probe-failure', 'exit 42', 3),
+                                    ('terminated-probe', 'kill -TERM $$', 5),
+                                    ('killed-probe', 'kill -KILL $$', 5)]:
+            probe(name, 'source-command', code, executable=shutil.which('sh'), arguments=['-c', script],
+                  directory=str(root), log=str(root / ('rust-supervision-' + name)))
+    else:
+        probe('windows-ordinary-exit-143', 'source-command', 3, executable=os.environ['COMSPEC'],
+              arguments=['/c', 'exit', '143'], directory=str(root), log=str(root / 'rust-supervision-exit-143'))
+    controls, rows, fixture = invoke('rust-bootstrap-controls', selected_runtime=selected_runtime,
+                                    bootstrap_controls=matrix,
+                                    redirects={redirected: 'https://example.invalid/rustup-init.exe'}, **adapter)
+    observed = {row['name']: row for row in rows} if isinstance(rows, list) else {}
+    check('Rust selector, transfer and supervision controls execute in the generated runtime',
+          controls.returncode == 0 and len(observed) == len(expected), controls.stderr.decode(errors='replace'))
+    for name, code in expected.items():
+        check('Rust bootstrap ' + name, observed.get(name, {}).get('exit_code') == code, str(observed.get(name)))
+    check('nearest source selector and legacy filename precedence are deterministic',
+          observed.get('nearest-pinned-selector', {}).get('value', {}).get('channel') == version and
+          observed.get('legacy-name-precedence', {}).get('value', {}).get('channel') == 'nightly-2025-06-01')
+    check('bounded TOML parser preserves requested components and target list',
+          observed.get('literal-lists', {}).get('value', {}).get('components') == ['rustfmt', 'clippy'] and
+          observed.get('literal-lists', {}).get('value', {}).get('targets') == ['aarch64-pc-windows-msvc'])
+    check('numeric Cargo minimum versions normalize without lexical ordering',
+          observed.get('numeric-1', {}).get('value') == '1.0.0' and observed.get('numeric-1.85', {}).get('value') == '1.85.0')
+
+    def rust_install(label, params=None, extra=None, **changes):
+        selected = dict(adapter)
+        selected.update(changes)
+        parameters = dict(InstallToolchain=True, SourceRef='refs/tags/v1.2.4')
+        parameters.update(params or {})
+        return invoke(label, selected_runtime=selected_runtime, parameters=parameters, extra=extra, **selected)
+
+    def manager_calls(fixture):
+        return [row for row in calls(fixture) if row['executable'].replace('\\', '/').endswith('/toolchain/rustup.exe')]
+
+    def check_family(label, result, value, fixture):
+        check(label + ' completes source activation', result.returncode == 0, result.stderr.decode(errors='replace'))
+        if result.returncode:
+            return
+        prefix = Path(fixture['parameters']['Prefix'])
+        check(label + ' installs the complete PE family and source-bound byte receipts',
+              {row['name'] for row in value.get('binaries', [])} == {'app.exe', 'helper.exe'} and all(
+                  machine(prefix / row['name']) == 0x8664 and digest(prefix / row['name']) == row['sha256']
+                  for row in value['binaries']) and value['source']['cargo_features'] == ['cli'] and
+              value['source']['cargo_no_default_features'] is True)
+
+    installed, value, fixture = rust_install('rust-bootstrap-compatible-installed')
+    check_family('compatible installed Rust', installed, value, fixture)
+    check('compatible installed Rust ignores the unrelated workspace MSRV and performs no distribution download',
+          installed.returncode == 0 and no_http(fixture) and 'toolchain' not in value.get('source', {}) and
+          not manager_calls(fixture))
+    built, value, fixture = rust_install('rust-bootstrap-missing-compiler', rust_bootstrap_missing=True,
+        extra={'RUSTUP_FORCE_ARG0': 'rustup-init', 'RUSTUP_TOOLCHAIN': 'ambient-untrusted',
+               'RUSTUP_DIST_SERVER': 'https://example.invalid', 'DSR_GH_TOKEN': 'rust-bootstrap-private-token'})
+    check_family('private Rust compiler', built, value, fixture)
+    if built.returncode == 0:
+        evidence = value['source'].get('toolchain', {})
+        check('Rust receipt binds official manager, exact source selector, compiler and selected-provider minimum',
+              evidence.get('language') == 'rust' and evidence.get('sha256') == digest(manager) and
+              evidence.get('executable_sha256') == digest(manager) and evidence.get('cargo_sha256') == digest(manager) and
+              evidence.get('requirements', {}).get('sha256') == hashlib.sha256(selector.encode()).hexdigest() and
+              evidence.get('requirements', {}).get('path') == 'rust-toolchain.toml' and
+              evidence.get('minimum_rust_version') == version and evidence.get('target') == 'x86_64-pc-windows-msvc' and
+              value['source']['source_commit'] == source_commit)
+        managed = manager_calls(fixture)
+        installs = [row for row in managed if row['arguments'][:2] == ['toolchain', 'install']]
+        check('private manager uses ordinary Rustup mode with no proxy/setup/default-toolchain operation',
+              len(installs) == 1 and '--no-self-update' in installs[0]['arguments'] and
+              '--target' in installs[0]['arguments'] and '--profile' in installs[0]['arguments'] and
+              all(row['arguments'][0] in ('set', 'toolchain', 'which') and
+                  row['rust_environment']['RUSTUP_FORCE_ARG0'] is None and
+                  row['rust_environment']['RUSTUP_DIST_SERVER'] == 'https://static.rust-lang.org' and
+                  all('/toolchain/' in row['rust_environment'][key].replace('\\', '/')
+                      for key in ('CARGO_HOME', 'RUSTUP_HOME')) for row in managed))
+        source_directories = {Path(row['directory']) for row in calls(fixture)
+                              if row['arguments'][0] == 'metadata'}
+        check('Rust compiler identity probes stay outside the pinned source checkout',
+              bool(source_directories) and all(not any(source == Path(row['directory']) or
+                  source in Path(row['directory']).parents for source in source_directories)
+                  for row in calls(fixture) if row['arguments'] == ['-vV']))
+        check('private Rust compiler cleanup retains its durable source receipt',
+              not list(Path(fixture['parameters']['CacheDir']).glob('.dsr-source-*')) and
+              Path(value['source_receipt']['path']).is_file())
+        requests = [json.loads(line) for line in Path(fixture['requests']).read_text().splitlines()]
+        check('Rust distribution requests retain the official origin without the GitHub credential',
+              len(requests) == 2 and all(row['url'].startswith('https://static.rust-lang.org/rustup/dist/') and
+                  not row['authorization_sha256'] for row in requests))
+    old_identity = re.sub(r'^rustc [0-9]+\.[0-9]+\.[0-9]+', 'rustc 1.0.0', identity)
+    upgraded, value, fixture = rust_install('rust-bootstrap-selected-msrv',
+        params={'SourceRef': 'refs/tags/v1.2.3'}, rust_installed_identity=old_identity)
+    check_family('selected provider MSRV replacement', upgraded, value, fixture)
+    check('incompatible selected-provider MSRV permits exactly one private compiler retry',
+          upgraded.returncode == 0 and len([row for row in manager_calls(fixture)
+              if row['arguments'][:2] == ['toolchain', 'install']]) == 1 and
+          value.get('source', {}).get('toolchain', {}).get('minimum_rust_version') == version)
+    target, value, fixture = rust_install('rust-bootstrap-missing-target', rust_missing_target=True)
+    check_family('missing configured target replacement', target, value, fixture)
+    check('installed Rust without the configured standard library selects a private target install',
+          target.returncode == 0 and len([row for row in manager_calls(fixture)
+              if row['arguments'][:2] == ['toolchain', 'install']]) == 1)
+    components, value, fixture = rust_install('rust-bootstrap-source-components',
+                                             params={'SourceRef': 'refs/tags/v1.2.6'})
+    check_family('committed component/target requirements', components, value, fixture)
+    installs = [row for row in manager_calls(fixture) if row['arguments'][:2] == ['toolchain', 'install']]
+    check('committed components and extra targets use the private compiler without modifying an installed toolchain',
+          components.returncode == 0 and len(installs) == 1 and
+          ['--component', 'rustfmt'] in [installs[0]['arguments'][index:index + 2]
+              for index in range(len(installs[0]['arguments']) - 1)] and
+          ['--target', 'aarch64-pc-windows-msvc'] in [installs[0]['arguments'][index:index + 2]
+              for index in range(len(installs[0]['arguments']) - 1)])
+    executions = Path(adapter['rust_executions'])
+    check('feature-sensitive Rust providers genuinely compiled and ran on the host',
+          executions.is_file() and {'app:real-rust-app', 'helper:real-rust-helper'} <= set(executions.read_text().splitlines()))
+
+    cases = []
+    def public_case(label, code, params=None, **changes):
+        parameters = dict(FromSource=True, SourceRef='refs/tags/v1.2.4', SourceTimeout=30, InstallToolchain=True,
+                          Prefix=str(root / (label + '-prefix')), CacheDir=str(root / (label + '-cache')), Yes=True, Json=True)
+        parameters.update(params or {})
+        case = dict(adapter, platform='windows/amd64', parameters=parameters,
+                    requests=str(root / (label + '.requests')), commands=str(root / (label + '.commands')),
+                    rust_bootstrap_missing=True)
+        case.update(changes)
+        path = root / (label + '.json')
+        path.write_text(json.dumps(case))
+        cases.append((label, path, code, case))
+
+    public_case('rust-bootstrap-no-compiler-consent', 3, {'InstallToolchain': False})
+    public_case('rust-bootstrap-no-source-consent', 4, {'FromSource': False, 'SourceRef': '', 'SourceTimeout': 3600})
+    public_case('rust-bootstrap-offline', 4, {'Offline': True})
+    public_case('rust-bootstrap-recovery', 4, {'FromSource': False, 'SourceRef': '', 'SourceTimeout': 3600, 'Recover': True})
+    bad_checksum = root / 'rust-bootstrap-bad-checksum'
+    bad_checksum.write_text('0' * 64 + '  rustup-init.exe\n')
+    public_case('rust-bootstrap-bad-checksum', 7, downloads={official: str(manager), official + '.sha256': str(bad_checksum)})
+    malformed = root / 'rust-bootstrap-malformed-checksum'
+    malformed.write_text(digest(manager) + '  different.exe\n')
+    public_case('rust-bootstrap-malformed-checksum', 7, downloads={official: str(manager), official + '.sha256': str(malformed)})
+    wrong_pe = root / 'rust-bootstrap-not-pe'
+    wrong_pe.write_text('verified bytes, wrong executable format\n')
+    wrong_pe_checksum = root / 'rust-bootstrap-not-pe.sha256'
+    wrong_pe_checksum.write_text(digest(wrong_pe) + '  rustup-init.exe\n')
+    public_case('rust-bootstrap-wrong-pe', 7, downloads={official: str(wrong_pe), official + '.sha256': str(wrong_pe_checksum)})
+    public_case('rust-bootstrap-wrong-private-version', 7, rust_private_version='1.0.0')
+    public_case('rust-bootstrap-impossible-selected-msrv', 6, {'SourceRef': 'refs/tags/v1.2.5'})
+    public_case('rust-bootstrap-malformed-cargo', 6, {'SourceRef': 'refs/tags/v1.2.7'})
+    public_case('rust-bootstrap-mutated-source', 7, rust_mutate_source=True)
+    if os.name != 'nt':
+        public_case('rust-bootstrap-interrupted-probe', 5, rust_bootstrap_missing=False, rust_interrupt_probe=True)
+        public_case('rust-bootstrap-interrupted-manager', 5, rust_interrupt_install=True)
+    batch, rows, _ = invoke('rust-bootstrap-public-controls', selected_runtime=selected_runtime,
+                            acquisition_matrix=[str(row[1]) for row in cases], **adapter)
+    observed = {row['case_path']: row for row in rows} if isinstance(rows, list) else {}
+    check('Rust public refusal matrix executes the full generated caller',
+          batch.returncode == 0 and len(observed) == len(cases), batch.stderr.decode(errors='replace'))
+    for label, path, code, case in cases:
+        check(label + ' preserves the prefix and intended exit status',
+              observed.get(str(path), {}).get('exit_code') == code and not Path(case['parameters']['Prefix']).exists(),
+              str(observed.get(str(path))))
+        if label in ('rust-bootstrap-no-compiler-consent', 'rust-bootstrap-no-source-consent',
+                     'rust-bootstrap-offline', 'rust-bootstrap-recovery', 'rust-bootstrap-interrupted-probe'):
+            check(label + ' performs no unauthorized or post-interruption distribution acquisition', no_http(case))
+        if label in ('rust-bootstrap-bad-checksum', 'rust-bootstrap-malformed-checksum', 'rust-bootstrap-wrong-pe'):
+            check(label + ' never executes an unverified manager', not manager_calls(case))
+        if label in ('rust-bootstrap-impossible-selected-msrv', 'rust-bootstrap-malformed-cargo'):
+            check(label + ' never replaces the private compiler repeatedly',
+                  len([row for row in manager_calls(case) if row['arguments'][:2] == ['toolchain', 'install']]) == 1)
+
+
+if options.rust_bootstrap_only:
+    test_rust_bootstrap()
+    print(f"Windows Rust bootstrap source tests: {passed} passed, {failed} failed", flush=True)
+    raise SystemExit(1 if failed else 0)
 
 
 def test_go_bootstrap():
@@ -1291,8 +1729,9 @@ def test_go_bootstrap():
     check('ordinary Rust installer remains generatable beside Go bootstrap support', generated.returncode == 0,
           generated.stderr.decode(errors='replace'))
     if generated.returncode == 0:
-        refusal, _, refused = invoke('bootstrap-non-go', selected_runtime=rust_runtime, parameters={'InstallToolchain': True})
-        check('Rust compiler bootstrap is explicitly refused before acquisition or cache creation', refusal.returncode == 4 and
+        refusal, _, refused = invoke('bootstrap-rust-without-source-consent', selected_runtime=rust_runtime,
+            parameters={'InstallToolchain': True, 'FromSource': False, 'SourceRef': '', 'SourceTimeout': 3600})
+        check('Rust compiler provisioning requires explicit source consent before acquisition or cache creation', refusal.returncode == 4 and
               no_http(refused) and not calls(refused) and not Path(refused['parameters']['CacheDir']).exists())
 
 

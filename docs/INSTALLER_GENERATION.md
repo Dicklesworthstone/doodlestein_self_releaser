@@ -753,14 +753,69 @@ release checksum or signature never invokes it. `-Yes` only permits replacement;
 it does not select source execution. Other language configurations continue to
 generate normal release installers but have no Windows source route.
 Without `-InstallToolchain`, the installer does not provision a compiler. The
-option supports Go, Bun and TypeScript and requires `-FromSource` or `-AllowSourceBuild`;
-Rust policies and recovery reject it. Git and native dependencies must
-already be available. For Go the installer forces
+option supports Rust, Go, Bun and TypeScript and requires `-FromSource` or `-AllowSourceBuild`;
+recovery rejects it. Git and native dependencies must already be available. For Go the installer forces
 `GOTOOLCHAIN=local`, disables user Go configuration and workspace selection,
 clears inherited Go flags, and builds for the detected Windows architecture.
 Go uses readonly module resolution, or the selected project's vendor directory.
 Normal dependency/cache settings otherwise apply; this is not a hermetic build
 or a pinned compiler/dependency authentication contract.
+
+#### Private Rust compiler on Windows
+
+`-InstallToolchain` resolves the nearest committed `rust-toolchain` or
+`rust-toolchain.toml` between the selected source directory and checkout root.
+The legacy filename takes precedence, including when it contains TOML.
+Supported files contain a released Rust version or an official named/dated
+channel, or a `[toolchain]` table with literal `channel`, `profile`,
+`components` and `targets` fields. Component/target arrays may span lines.
+Unknown keys, duplicate properties, local `path` overrides and unsupported
+string/array syntax are refused. The default private selection is
+`stable` with the `minimal` profile.
+
+An installed compiler is reused only when its identity satisfies the selector
+and its requested target standard library is present. Exact released pins
+require exact versions; named/dated channels use an explicitly selected installed
+Rustup toolchain with auto-install disabled. Explicit component or target lists
+conservatively select a private installation so the requested components can be
+prepared without changing the existing toolchain.
+
+The same Cargo metadata that admits executable providers supplies their declared
+`rust-version`, including workspace inheritance. Only packages providing the
+selected executable family contribute to this minimum. An installed Cargo that
+cannot read the pinned workspace, or a compiler below that selected minimum, can
+trigger one private bootstrap. The new compiler is checked again before building;
+an incompatible pin or unresolved requirement fails rather than relaxing the
+source policy. Cancellation and deadline failures never authorize a retry.
+
+Provisioning downloads the official Windows `rustup-init.exe` and its SHA-256
+sidecar from the selected `static.rust-lang.org/rustup/dist/` host directory.
+The checksum response is capped at 4 KiB and the manager at 100 MiB. Download
+deadlines include complete bodies, and redirects stay on the exact official
+path. The complete SHA-256 response, payload hash and PE architecture are
+checked before execution. These checks trust upstream HTTPS metadata; they do
+not authenticate the resulting application as a signed release.
+
+The verified manager is copied byte-for-byte as private `rustup.exe` and invoked
+through ordinary Rustup commands. Windows installer mode is never invoked:
+there is no proxy installation, system PATH change or Visual Studio setup.
+`CARGO_HOME`, `RUSTUP_HOME` and compiler PATH overrides affect only child
+processes in the source attempt. Inherited Rustup selectors are cleared before
+official distribution roots and the explicit selected toolchain are applied.
+The selected toolchain installs with self-update disabled and with the configured
+compilation target, requested components and extra targets. Native linkers,
+Windows SDKs and other project dependencies must already exist.
+
+The manager resolves actual Cargo and rustc executables inside the private
+toolchain. Their PE architecture and compiler identity are checked before source
+compilation. A successful bootstrap records a `toolchain` object in the existing
+unsigned source receipt: requirement path/hash, channel/profile/components,
+selected package minimum, host/target/toolchain, manager URL/hash/size,
+checksum-file identity and observed Cargo/rustc hashes. Reusing a suitable installed
+compiler does not emit bootstrap evidence or download a manager. Existing pinned
+source, complete executable-family and installation transaction checks remain in
+force. Native Windows execution and filesystem qualification are distinct from
+portable PowerShell regression coverage.
 
 #### Private Go compiler on Windows
 

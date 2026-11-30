@@ -1384,16 +1384,23 @@ the root and member paths, both manifest hashes, and the selected lock evidence.
 See [Windows source installation](docs/INSTALLER_GENERATION.md#explicit-source-installation-on-windows)
 for source selectors, tool requirements and retained diagnostics.
 
-For Go, Bun and TypeScript projects, add `-InstallToolchain` to `-FromSource`
-or `-AllowSourceBuild` to permit a private compiler when the installed compiler
-cannot satisfy the committed project's requirements. Go reads `go.work` or
-`go.mod`; Bun reads the dependency root's `package.json`, honoring an exact
-`packageManager` pin and the declared `engines.bun` range. A compatible installed
-compiler stays in use. Otherwise, the installer verifies the official Windows
-compiler ZIP, prepares it inside the source attempt, and records its version,
-archive checksum and executable hash. Rust requires an installed compiler.
-Git and project-specific native dependencies must already be installed; shell
-profiles, the caller's environment and global compiler installations are preserved.
+For Rust, Go, Bun and TypeScript projects, add `-InstallToolchain` to
+`-FromSource` or `-AllowSourceBuild` to permit a private compiler when the
+installed compiler cannot satisfy the committed project's requirements.
+Rust reads the nearest committed Rustup selector and the selected executable
+packages' declared `rust-version`; it also checks the requested target's standard
+library. Go reads `go.work` or `go.mod`; Bun reads the dependency root's
+`package.json`, honoring an exact `packageManager` pin and the declared
+`engines.bun` range. Suitable installed compilers stay in use. Explicit Rust
+component/target lists select a private toolchain.
+
+Private provisioning verifies official Windows compiler distributions and records
+their identities in the source receipt. Rust uses a verified manager under
+private Cargo/Rustup homes without invoking Windows installer mode. Go and Bun
+use verified compiler ZIPs. Git and project-specific native dependencies,
+including Rust's linker/SDK, must already be installed; provisioning does not
+install Visual Studio or change shell profiles, the caller's environment or
+global compiler installations.
 
 ```powershell
 .\install.ps1 -FromSource -SourceRef refs/tags/v1.2.3 -InstallToolchain -Yes
@@ -1492,7 +1499,7 @@ checks before compilation. The installer verifies the upstream distribution
 and prepares a private toolchain for that source build without changing shell
 profiles or the global compiler installation. Existing usable compilers are
 preserved. The Bash opt-in supports Linux and macOS on x64 and ARM64; the
-Windows equivalent, `-InstallToolchain`, supports Go, Bun and TypeScript. Both keep their existing
+Windows equivalent, `-InstallToolchain`, supports Rust, Go, Bun and TypeScript. Both keep their existing
 safe/offline policy checks. See
 [source installer options](docs/INSTALLER_GENERATION.md) for version selection
 and download verification.

@@ -2874,7 +2874,7 @@ separate explicit mode:
 ```
 
 It requires existing Git and executes repository/dependency build code. The
-selected compiler must already be available unless a Go, Bun or TypeScript
+selected compiler must already be available unless a Rust, Go, Bun or TypeScript
 source installation also receives explicit `-InstallToolchain` consent. `-SourceRef` accepts `HEAD`
 (the default), a full commit SHA, `refs/heads/BRANCH` or `refs/tags/TAG`. The
 fetched ref is resolved once to a commit in a private detached checkout; an
@@ -2888,11 +2888,35 @@ cannot inherit a different `GOOS`, `GOARCH`, `GOFLAGS`, `GOENV`, `GOWORK` or an
 automatic toolchain download. Existing dependency access and caches otherwise
 remain the installing user's Go environment.
 
-`-InstallToolchain` requires a Go, Bun or TypeScript source policy and `-FromSource` or
+`-InstallToolchain` requires a Rust, Go, Bun or TypeScript source policy and `-FromSource` or
 `-AllowSourceBuild`. It is rejected for other languages and during recovery;
 `-Yes` alone does not authorize it. The option also follows an explicitly
 authorized stale-release or unavailable-release source fallback, but does not
 download a compiler when a verified release is used.
+
+For Rust, the nearest committed `rust-toolchain` or `rust-toolchain.toml`
+supplies the selected channel; the legacy filename takes precedence. Literal
+channel/profile values and component/target arrays are supported, while local
+path overrides, unknown keys and ambiguous syntax are refused. Exact releases
+must match exactly; named/dated channels require explicit Rustup selection.
+A suitable installed compiler and requested target standard library can be reused
+without installation. Explicit component or target lists select a private
+toolchain. Cargo metadata supplies the selected executable providers' declared
+`rust-version`, including workspace inheritance; unrelated packages do not
+raise that minimum. Old Cargo metadata or an inadequate selected-provider MSRV
+can trigger one private retry, and the replacement must satisfy the same checks.
+
+Private Rust provisioning verifies the official Windows Rustup payload's complete
+SHA-256 response, downloaded bytes and PE architecture, then runs the identical
+bytes as an ordinary `rustup.exe` manager. It does not invoke installer mode.
+Cargo/Rustup homes and compiler PATH overrides remain private to the source
+attempt and child processes. Official distribution roots, no self-update and
+explicit host/target selection are enforced. Existing native linkers and SDKs
+remain required; no Visual Studio setup is launched. Source receipts record the
+selector identity, declared minimum, manager distribution/checksum identity,
+selected host/target/toolchain and observed compiler hashes. Cancellation remains
+terminal before any retry. See the Windows Rust provisioning section in
+`docs/INSTALLER_GENERATION.md` for the supported selector grammar and limits.
 
 The nearest committed `go.work`, or the selected module's `go.mod`, supplies
 the numeric `go` requirement and optional numeric `toolchain` preference. A
@@ -3350,7 +3374,7 @@ incompatible compiler for the selected source build. It requires `--from-source`
 private toolchain directories and verified official distributions on Linux or
 macOS, x64 or ARM64. Installed compilers are reused when compatibility can be
 established. Generated Windows
-installers offer `-InstallToolchain` for Go, Bun and TypeScript as described above;
+installers offer `-InstallToolchain` for Rust, Go, Bun and TypeScript as described above;
 Windows Rust source builds require an installed compiler. Safe, offline, and required-signature
 source restrictions still apply. The source receipt records the selected
 toolchain and distribution evidence when provisioning occurs. See
