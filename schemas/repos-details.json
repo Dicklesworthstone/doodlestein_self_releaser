@@ -8,7 +8,7 @@
   "properties": {
     "action": {
       "type": "string",
-      "enum": ["list", "add", "remove", "validate", "discover", "sync"],
+      "enum": ["list", "add", "remove", "info", "validate", "discover", "sync"],
       "description": "Repos subcommand"
     },
     "repo": {

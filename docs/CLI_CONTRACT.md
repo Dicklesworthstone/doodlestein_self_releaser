@@ -3589,6 +3589,7 @@ Manage repository registry.
 dsr repos list [--format table|json]
 dsr repos add <owner/repo> [--name <tool>] [--local-path <path>] [--language <lang>] [--build-config <file> | --source-config <file>] [--dry-run]
 dsr repos remove <name> [--dry-run]
+dsr repos info <name>
 dsr repos validate [--repo <name>]
 dsr repos discover [--org <name>] [--language <lang>]
 dsr repos sync [--dry-run]
@@ -3599,6 +3600,7 @@ dsr repos sync [--dry-run]
 | `list` | List all registered repositories |
 | `add` | Register a repository and optionally import its build or source-only recipe |
 | `remove` | Remove its registry row and disable its retained recipe for automation |
+| `info` | Inspect registry metadata or an intentional source-only recipe |
 | `validate` | Validate repository configurations |
 | `discover` | Discover repositories that could benefit from dsr |
 | `sync` | Sync repository metadata from GitHub |
@@ -3672,6 +3674,22 @@ when only the recipe exists. Disabled recipes remain visible in `repos list` wit
 `enabled: false` and are available for explicitly requested builds. Re-registering
 the tool preserves its opt-out; enabling automation requires an explicit recipe
 edit. Removal previews include the retained disabled mapping in `details.plan`.
+
+**Inspecting and validating source-only registrations:**
+
+`repos info TOOL` displays the complete admitted source-only recipe even when
+`repos.yaml` does not exist. A same-tool registry row is a conflict; inspection
+never merges it into a source-only recipe. Native tools continue to show their
+registry metadata. Native tool names are selected literally, including dots.
+
+`repos validate` checks source-only recipe fields and registry absence through
+the same narrow admission required by source-only publication. Valid recipes are
+reported with `publication_mode: "source-only"`, without binary artifact-naming
+or target checks. An unavailable local checkout produces a warning. Both filtered
+and whole-configuration validation support these intentional recipe-only entries;
+ordinary native recipes missing from the registry remain errors, and existing
+registry/build disagreement checks still apply. Malformed, dangling and nonregular
+recipe inputs fail explicitly instead of disappearing from an unfiltered check.
 
 **validate subcommand:**
 - Checks workflow file exists

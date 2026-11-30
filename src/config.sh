@@ -1485,6 +1485,68 @@ _config_read_single_mapping_json() {
     printf '%s\n' "$canonical"
 }
 
+# Shared source-only admission for registration, inspection and publication.
+# Keep this separate from native recipes: allowing inheritance or default
+# build fields would turn an explicit zero-asset release into a binary one.
+_config_source_recipe_validate_json() {
+    local document="$1" tool="$2" expected_repo="${3:-}"
+    [[ "$tool" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || return 4
+    if ! jq -e --arg tool "$tool" --arg expected_repo "$expected_repo" '
+        type == "object" and
+        ((keys - ["tool_name","repo","local_path","publication_mode","enabled"]) | length == 0) and
+        ((has("enabled") | not) or (.enabled | type == "boolean")) and
+        (.tool_name == null or .tool_name == $tool) and
+        (.repo | type == "string" and test("^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)?$") and (test("[[:cntrl:]]") | not)) and
+        (.local_path | type == "string" and startswith("/") and (test("[[:cntrl:]]") | not)) and
+        .publication_mode == "source-only" and
+        ($expected_repo == "" or (.repo | ascii_downcase) == ($expected_repo | ascii_downcase))
+    ' <<< "$document" >/dev/null; then
+        _cfg_log_error "Source-only recipes require matching source metadata without binary release/build fields"
+        return 4
+    fi
+}
+
+# Usage: config_source_recipe_json <file> <tool> [expected-owner/repo]
+# Omitted tool_name and owner shorthand remain readable for existing manual
+# publication recipes. Explicit imports additionally require both identities.
+config_source_recipe_json() {
+    local file="$1" tool="$2" expected_repo="${3:-}" document
+    command -v yq >/dev/null && command -v jq >/dev/null || return 3
+    if [[ ! -f "$file" || -L "$file" ]]; then
+        _cfg_log_error "Source recipe must be a regular non-symlink file: $file"
+        return 4
+    fi
+    document=$(_config_read_single_mapping_json "$file") || return $?
+    _config_source_recipe_validate_json "$document" "$tool" "$expected_repo" || return $?
+    printf '%s\n' "$document"
+}
+
+_config_source_registry_validate_json() {
+    local document="$1" tool="$2"
+    if ! jq -e --arg tool "$tool" '
+        (.tools | type == "object") and ((.tools | has($tool)) | not)
+    ' <<< "$document" >/dev/null; then
+        _cfg_log_error "Source-only publication refuses conflicting legacy registry configuration"
+        return 4
+    fi
+}
+
+# Source-only releases never inherit a same-tool legacy registry entry. An
+# absent registry is valid; an existing one must be a single tools mapping.
+# Usage: config_source_registry_check <tool> [registry-file]
+config_source_registry_check() {
+    local tool="$1" registry="${2:-$DSR_REPOS_FILE}" document
+    [[ "$tool" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || return 4
+    command -v yq >/dev/null && command -v jq >/dev/null || return 3
+    [[ -e "$registry" || -L "$registry" ]] || return 0
+    if [[ ! -f "$registry" || -L "$registry" ]]; then
+        _cfg_log_error "Source-only registry dependency must be a regular non-symlink file: $registry"
+        return 4
+    fi
+    document=$(_config_read_single_mapping_json "$registry") || return $?
+    _config_source_registry_validate_json "$document" "$tool"
+}
+
 # Resolve the automation opt-out from an already checked tool mapping and its
 # lower-precedence registry entry. Only absence defaults to true: jq's //
 # operator would also turn an explicit false into true. A present null or any
@@ -2705,6 +2767,8 @@ export -f _config_init_rollback _config_init_cleanup _config_init_render_default
 export -f _config_persist_value _config_value_render _config_read_single_mapping_json
 export -f _config_load_error _config_load_yaml _config_show_loaded
 export -f _config_document_entries
+export -f _config_source_recipe_validate_json config_source_recipe_json config_source_registry_check
+export -f _config_source_registry_validate_json
 export -f _cfg_log_info _cfg_log_ok _cfg_log_warn _cfg_log_error
 export _CFG_RED _CFG_GREEN _CFG_YELLOW _CFG_BLUE _CFG_NC
 export -f config_get_host config_get_tool config_list_hosts config_list_tools

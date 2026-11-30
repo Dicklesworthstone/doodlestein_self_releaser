@@ -575,7 +575,231 @@ EOF_HOSTS
   return 1
 }
 
+test_source_only_recipe_inspection() {
+  for command in yq jq python3; do
+    command -v "$command" >/dev/null || return 2
+  done
+  python3 -c 'import jsonschema' >/dev/null 2>&1 || return 2
+  DSR_INSPECTION_ROOT="$PROJECT_ROOT" DSR_INSPECTION_WORK="$TEST_TMPDIR" python3 - <<'PY'
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+
+from jsonschema import Draft202012Validator
+
+root = Path(os.environ['DSR_INSPECTION_ROOT'])
+work = Path(os.environ['DSR_INSPECTION_WORK']) / 'source-inspection'
+work.mkdir()
+command = Path(os.environ.get('DSR_REPOS_INSPECTION_DSR', root / 'dsr'))
+validators = [Draft202012Validator(json.loads((root / 'schemas' / name).read_text()))
+              for name in ('envelope.json', 'repos-details.json')]
+checks = failures = 0
+serial = 0
+
+
+def check(label, condition):
+    global checks, failures
+    checks += 1
+    if not condition:
+        failures += 1
+    print(('PASS: ' if condition else 'FAIL: ') + label, flush=True)
+
+
+def fixture(label):
+    case = work / label
+    (case / 'config' / 'repos.d').mkdir(parents=True)
+    (case / 'repo').mkdir()
+    (case / 'logs').mkdir()
+    recipe = dict(tool_name='source-tool', repo='example/source-project',
+                  local_path=str(case / 'repo'), publication_mode='source-only',
+                  enabled=False)
+    path = case / 'config' / 'repos.d' / 'source-tool.yaml'
+    path.write_text(json.dumps(recipe) + '\n')
+    return case, recipe, path
+
+
+def snapshot(case):
+    entries = {}
+    for name in ('config', 'state', 'cache', 'repo'):
+        start = case / name
+        paths = [start] + sorted(start.rglob('*')) if start.exists() else [start]
+        for path in paths:
+            if not path.exists() and not path.is_symlink():
+                entries[str(path.relative_to(case))] = None
+                continue
+            details = path.lstat()
+            data = os.readlink(path) if path.is_symlink() else (
+                path.read_bytes() if path.is_file() else None)
+            entries[str(path.relative_to(case))] = (
+                details.st_dev, details.st_ino, stat.S_IMODE(details.st_mode), data)
+    return entries
+
+
+def invoke(case, *arguments):
+    global serial
+    serial += 1
+    env = dict(os.environ, DSR_CONFIG_DIR=str(case / 'config'),
+               DSR_CONFIG_FILE=str(case / 'config' / 'config.yaml'),
+               DSR_REPOS_FILE=str(case / 'config' / 'repos.yaml'),
+               DSR_HOSTS_FILE=str(case / 'config' / 'hosts.yaml'),
+               DSR_STATE_DIR=str(case / 'state'), DSR_CACHE_DIR=str(case / 'cache'),
+               ACT_REPOS_DIR=str(case / 'config' / 'repos.d'),
+               DSR_LOG_FILE=str(case / 'config' / 'repos.d' / 'source-tool.yaml'),
+               NO_COLOR='1')
+    before = snapshot(case)
+    result = subprocess.run(['bash', str(command), '--json', 'repos', *arguments],
+                            env=env, text=True, capture_output=True, timeout=20)
+    (case / 'logs' / (str(serial) + '.stdout')).write_text(result.stdout)
+    (case / 'logs' / (str(serial) + '.stderr')).write_text(result.stderr)
+    check(case.name + ': ' + ' '.join(arguments) + ' preserves all input bytes and identities',
+          snapshot(case) == before)
+    payload = {}
+    if result.stdout.strip():
+        try:
+            payload = json.loads(result.stdout)
+            validators[0].validate(payload)
+            validators[1].validate(payload.get('details'))
+        except Exception as error:
+            check(case.name + ': structured response validates: ' + str(error), False)
+    return result, payload
+
+
+def valid_source_row(payload, status='ok'):
+    return any(row.get('repo') == 'source-tool' and row.get('status') == status and
+               row.get('publication_mode') == 'source-only' and row.get('naming') == {}
+               for row in payload.get('details', {}).get('validated', []))
+
+
+case, recipe, path = fixture('without-registry')
+result, payload = invoke(case, 'info', 'source-tool')
+check('info reads the complete disabled source recipe without a registry',
+      result.returncode == 0 and payload.get('details', {}).get('repos') ==
+      [dict(recipe, name='source-tool')])
+for arguments in (('validate', '--repo', 'source-tool'), ('validate',),
+                  ('validate', '--naming', 'source-tool')):
+    result, payload = invoke(case, *arguments)
+    check('source-only validation works for ' + ' '.join(arguments),
+          result.returncode == 0 and valid_source_row(payload))
+check('read-only source inspection does not create a legacy registry',
+      not (case / 'config' / 'repos.yaml').exists())
+result, payload = invoke(case, 'info', 'missing')
+check('unknown info names fail truthfully', result.returncode == 4)
+result, payload = invoke(case, 'validate', '--repo', 'missing')
+check('unknown validation names fail truthfully', result.returncode == 4)
+
+case, recipe, path = fixture('unrelated-native-registry')
+registry = case / 'config' / 'repos.yaml'
+registry.write_text(json.dumps({'tools': {'native': {'repo': 'example/native'}}}))
+result, payload = invoke(case, 'info', 'source-tool')
+check('unrelated registry rows do not hide the source-only recipe',
+      result.returncode == 0 and payload.get('details', {}).get('repos') ==
+      [dict(recipe, name='source-tool')])
+result, payload = invoke(case, 'validate')
+check('mixed validation preserves native registry-only warnings and source-only success',
+      result.returncode == 0 and valid_source_row(payload) and
+      any(row.get('repo') == 'native' and row.get('status') == 'warn' and
+          'registry-only' in row.get('message', '')
+          for row in payload.get('details', {}).get('validated', [])))
+
+for label, value in [('matching', dict(repo='example/source-project')),
+                     ('null', None), ('scalar', 'not a mapping')]:
+    case, recipe, path = fixture('registry-conflict-' + label)
+    (case / 'config' / 'repos.yaml').write_text(json.dumps({'tools': {'source-tool': value}}))
+    for arguments in (('info', 'source-tool'), ('validate', 'source-tool')):
+        result, payload = invoke(case, *arguments)
+        check(label + ' legacy registry authority is refused by ' + arguments[0],
+              result.returncode != 0)
+
+for label, changes in [
+    ('enabled-null', {'enabled': None}), ('enabled-string', {'enabled': 'false'}),
+    ('binary-fields', {'targets': ['linux/amd64']}),
+    ('inheritance', {'extends': 'native.yaml'}),
+    ('name-mismatch', {'tool_name': 'different'}),
+    ('relative-path', {'local_path': 'relative'}),
+]:
+    case, recipe, path = fixture('invalid-' + label)
+    recipe.update(changes)
+    path.write_text(json.dumps(recipe))
+    (case / 'config' / 'repos.yaml').write_text('tools: {}\n')
+    for arguments in (('info', 'source-tool'), ('validate', 'source-tool')):
+        result, payload = invoke(case, *arguments)
+        check(label + ' source configuration is refused by ' + arguments[0],
+              result.returncode != 0)
+
+for label in ('duplicate', 'multidocument', 'symlink', 'dangling-link', 'directory'):
+    case, recipe, path = fixture('unsafe-' + label)
+    (case / 'config' / 'repos.yaml').write_text('tools: {}\n')
+    if label == 'duplicate':
+        path.write_text('tool_name: source-tool\nrepo: example/source-project\n'
+                        'local_path: ' + recipe['local_path'] + '\n'
+                        'publication_mode: source-only\nenabled: false\nenabled: true\n')
+    elif label == 'multidocument':
+        path.write_text(json.dumps(recipe) + '\n---\n' + json.dumps(recipe) + '\n')
+    elif label == 'symlink':
+        retained = case / 'retained-recipe.yaml'
+        path.rename(retained)
+        path.symlink_to(retained)
+    else:
+        path.rename(case / 'retained-recipe.yaml')
+        if label == 'dangling-link':
+            path.symlink_to(case / 'missing-recipe.yaml')
+        else:
+            path.mkdir()
+    for arguments in (('info', 'source-tool'), ('validate', 'source-tool')):
+        result, payload = invoke(case, *arguments)
+        check(label + ' source input is refused by ' + arguments[0], result.returncode != 0)
+    result, payload = invoke(case, 'validate')
+    check(label + ' source input cannot disappear from unfiltered validation',
+          result.returncode != 0)
+
+case, recipe, path = fixture('unavailable-checkout')
+recipe['local_path'] = str(case / 'not-checked-out')
+path.write_text(json.dumps(recipe))
+result, payload = invoke(case, 'info', 'source-tool')
+check('info retains source metadata when its checkout is unavailable', result.returncode == 0)
+result, payload = invoke(case, 'validate', 'source-tool')
+check('validation reports unavailable source checkout as a warning',
+      result.returncode == 0 and valid_source_row(payload, 'warn'))
+
+case, recipe, path = fixture('native-orphan')
+(case / 'config' / 'repos.yaml').write_text('tools: {}\n')
+native = case / 'config' / 'repos.d' / 'native.yaml'
+native.write_text(json.dumps(dict(tool_name='native', repo='example/native',
+                                  local_path=str(case / 'repo'), language='go',
+                                  targets=['linux/amd64'])))
+result, payload = invoke(case, 'validate')
+check('source-only support does not admit unregistered native build recipes',
+      result.returncode != 0 and valid_source_row(payload) and
+      any(row.get('repo') == 'native' and row.get('status') == 'error' and
+          'not registered in repos.yaml' in row.get('message', '')
+          for row in payload.get('details', {}).get('validated', [])))
+
+case, recipe, path = fixture('literal-native-name')
+(case / 'config' / 'repos.yaml').write_text(json.dumps({'tools': {
+    'native.one': {'repo': 'example/correct', 'enabled': False},
+    'native': {'one': {'repo': 'example/wrong'}},
+}}))
+result, payload = invoke(case, 'info', 'native.one')
+check('native info selects dotted tool names literally',
+      result.returncode == 0 and payload.get('details', {}).get('repos') ==
+      [dict(repo='example/correct', enabled=False, name='native.one')])
+check('info is an admitted repository response action',
+      not list(validators[1].iter_errors({'action': 'info', 'repos': [
+          dict(name='native.one', repo='example/correct')]})))
+print(f'Source-only inspection checks: {checks}, failures: {failures}', flush=True)
+sys.exit(1 if failures else 0)
+PY
+}
+
 main() {
+  if [[ "${1:-}" == --source-only ]]; then
+    run_test "source_only_recipe_inspection" test_source_only_recipe_inspection
+    [[ "$TESTS_FAILED" == 0 ]]
+    return $?
+  fi
   run_test "validate_ok_with_matching_goreleaser" test_validate_ok_with_matching_goreleaser
   run_test "validate_windows_arm64_target_triple" test_validate_windows_arm64_target_triple
   run_test "validate_target_mismatch_warns" test_validate_target_mismatch_warns
@@ -588,6 +812,7 @@ main() {
   run_test "validate_missing_repos_d_warns" test_validate_missing_repos_d_warns
   run_test "validate_orphan_repos_d_errors" test_validate_orphan_repos_d_errors
   run_test "validate_windows_posix_host_path_errors" test_validate_windows_posix_host_path_errors
+  run_test "source_only_recipe_inspection" test_source_only_recipe_inspection
 
   echo ""
   echo "Tests run: $TESTS_RUN"

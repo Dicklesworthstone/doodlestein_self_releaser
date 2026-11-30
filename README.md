@@ -2053,18 +2053,24 @@ Tool configuration lives in two places with distinct roles:
   `artifact_naming`, `archive_format`, `release_contract`, ...). The file must
   be named after its own `tool_name` — the runner loads
   `repos.d/<tool_name>.yaml` by filename.
-- **`repos.yaml` is the registry.** `dsr repos info` and the quality gates
-  (`checks:`) read it. `dsr repos list` and `dsr check` use per-tool entries
+- **`repos.yaml` is the registry.** Native-tool `dsr repos info` and the quality
+  gates (`checks:`) read it. `dsr repos list` and `dsr check` use per-tool entries
   first, then registry-only tools; listing retains distinct tools sharing a
   repository. Their effective automation policy inherits registry `enabled`
   only when the per-tool key is absent. A per-tool repository opt-out also
   disables duplicate registry aliases for that repository.
-- **Common keys must match except the boolean `enabled` override.** `dsr repos validate`
+- **Native build keys must match except the boolean `enabled` override.** `dsr repos validate`
   fails on divergence: mismatched values, build keys present only in
   `repos.yaml` (the runner would ignore them), `repos.d` files missing from
   the registry, and `repos.d` files whose name does not match their
   `tool_name`. A tool with no `repos.d` file validates with a warning — it is
   registry-only and cannot build.
+
+Source-only recipes are intentionally absent from the legacy registry.
+`dsr repos info TOOL` reads their complete source recipe, and `dsr repos validate`
+checks their source metadata and the absence of conflicting registry authority.
+They need no binary targets or artifact-naming settings. Disabled source recipes
+remain inspectable; missing local checkouts produce validation warnings.
 
 Quality checks in `repos.yaml` may use YAML block strings for complete shell
 programs, including heredocs, functions and conditional statements:

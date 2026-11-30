@@ -17312,34 +17312,62 @@ EOF
 cmd_repos_info() {
     local name="${1:-}"
 
-    if [[ -z "$name" ]]; then
+    if [[ "$name" == --help || "$name" == -h ]]; then
+        log_info "Usage: dsr repos info <name>"
+        log_info "Shows registry metadata, or the complete recipe for a source-only registration."
+        return 0
+    fi
+    if [[ $# -ne 1 || ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
         log_error "Usage: dsr repos info <name>"
         return 4
     fi
 
-    if [[ ! -f "$DSR_REPOS_FILE" ]]; then
-        log_error "Repos file not found"
-        return 4
-    fi
-
-    local tool_yaml
-    if command -v yq &>/dev/null; then
-        tool_yaml=$(yq ".tools.$name" "$DSR_REPOS_FILE" 2>/dev/null)
-    else
-        log_error "yq required for repos info"
+    if ! command -v yq >/dev/null || ! command -v jq >/dev/null; then
+        log_error "yq and jq are required for repos info"
         return 3
     fi
 
-    if [[ "$tool_yaml" == "null" || -z "$tool_yaml" ]]; then
-        log_error "Repository '$name' not found"
-        if $JSON_MODE; then
-            json_envelope "repos" "error" 4 "$(jq -nc --arg name "$name" '{action: "info", repo: $name, errors: [{code: "E052", message: "repo not found"}]}')"
+    local recipe_file="$DSR_CONFIG_DIR/repos.d/$name.yaml" recipe_json=null
+    local tool_json="" registry_json="" info_error="" info_status=4
+    if [[ -e "$recipe_file" || -L "$recipe_file" ]]; then
+        if [[ -L "$recipe_file" || ! -f "$recipe_file" ]] ||
+           ! recipe_json=$(_config_read_single_mapping_json "$recipe_file"); then
+            info_error="Cannot read repository recipe: $name"
         fi
-        return 4
     fi
 
-    local tool_json
-    tool_json=$(yq -o=json ".tools.$name" "$DSR_REPOS_FILE" 2>/dev/null | jq -c --arg name "$name" '. + {name: $name}')
+    if [[ -z "$info_error" ]]; then
+        if jq -e '.publication_mode == "source-only"' <<< "$recipe_json" >/dev/null; then
+            # Source-only recipes intentionally have no legacy registry row.
+            # Inspect the same mapping and absence boundary as publication.
+            if ! tool_json=$(config_source_recipe_json "$recipe_file" "$name") ||
+               ! config_source_registry_check "$name" "$DSR_REPOS_FILE"; then
+                info_error="Invalid source-only registration: $name"
+            fi
+        elif [[ ! -e "$DSR_REPOS_FILE" && ! -L "$DSR_REPOS_FILE" ]]; then
+            info_error="Repository '$name' not found"
+        elif [[ -L "$DSR_REPOS_FILE" || ! -f "$DSR_REPOS_FILE" ]] ||
+             ! registry_json=$(_config_read_single_mapping_json "$DSR_REPOS_FILE"); then
+            info_error="Cannot read repository registry"
+        elif ! tool_json=$(jq -ce --arg name "$name" '
+            if (.tools | type) != "object" then error("tools must be a mapping")
+            elif (.tools | has($name) | not) then null
+            else .tools[$name] |
+                if type == "object" then . else error("repository must be a mapping") end
+            end' <<< "$registry_json"); then
+            info_error="Repository '$name' not found or invalid"
+        fi
+    fi
+    if [[ -n "$info_error" ]]; then
+        log_error "$info_error"
+        if $JSON_MODE; then
+            json_envelope repos error "$info_status" "$(jq -nc --arg name "$name" --arg message "$info_error" \
+                '{action:"info",repo:$name,errors:[{code:"E052",message:$message,repo:$name}]}')" || return 4
+        fi
+        return "$info_status"
+    fi
+
+    tool_json=$(jq -ce --arg name "$name" '. + {name:$name}' <<< "$tool_json") || return 4
 
     if $JSON_MODE; then
         json_envelope "repos" "success" 0 "$(jq -nc --argjson repos "[$tool_json]" --arg name "$name" '{action: "info", repo: $name, repos: $repos}')"
@@ -17644,10 +17672,16 @@ cmd_repos_validate() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --repo|-r)
+                [[ $# -ge 2 && "$2" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || {
+                    log_error "$1 requires a configured tool name"; return 4;
+                }
                 repo_filter="$2"
                 shift 2
                 ;;
             --path|-p)
+                [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || {
+                    log_error "$1 requires a path"; return 4;
+                }
                 path_override="$2"
                 shift 2
                 ;;
@@ -17695,8 +17729,10 @@ EOF
                 return 4
                 ;;
             *)
-                # For backward compat: first positional arg is repo filter
-                [[ -z "$repo_filter" ]] && repo_filter="$1"
+                [[ -z "$repo_filter" && "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || {
+                    log_error "repos validate takes one configured tool name"; return 4;
+                }
+                repo_filter="$1"
                 shift
                 ;;
         esac
@@ -17708,23 +17744,28 @@ EOF
         return $?
     fi
 
-    if [[ ! -f "$DSR_REPOS_FILE" ]]; then
-        log_error "Repos file not found"
-        return 4
+    if ! command -v yq >/dev/null || ! command -v jq >/dev/null; then
+        log_error "yq and jq are required for validation"
+        return 3
     fi
 
-    if ! command -v yq &>/dev/null; then
-        log_error "yq required for validation"
-        return 3
+    local tools_json='{}' registry_document registry_present=false
+    if [[ -e "$DSR_REPOS_FILE" || -L "$DSR_REPOS_FILE" ]]; then
+        if [[ -L "$DSR_REPOS_FILE" || ! -f "$DSR_REPOS_FILE" ]]; then
+            log_error "Repository registry must be a regular non-symlink file"
+            return 4
+        fi
+        registry_document=$(_config_read_single_mapping_json "$DSR_REPOS_FILE") || return $?
+        tools_json=$(jq -ce 'if has("tools") then .tools else {} end |
+            if type == "object" then . else error("tools must be a mapping") end' \
+            <<< "$registry_document") || return 4
+        registry_present=true
     fi
 
     # Load artifact_naming module for naming checks
     if [[ "$skip_naming" != "true" ]]; then
         _dsr_require artifact_naming
     fi
-
-    local tools_json
-    tools_json=$(yq -o=json '.tools // {}' "$DSR_REPOS_FILE" 2>/dev/null)
 
     # A filter naming nothing must not validate "successfully" (a typo would
     # otherwise pass the release preflight it is meant to guard).
@@ -17741,10 +17782,69 @@ EOF
     local results=()
     local errors=0
     local warnings=0
+    local source_file source_name source_document source_json source_status source_message source_path
+    local source_count=0
+    local -A source_only_tools=()
+
+    # Source-only registrations are intentionally absent from repos.yaml.
+    # Admit their own complete recipe and the registry absence boundary before
+    # bypassing binary naming/build checks or the native orphan diagnostic.
+    for source_file in "$DSR_CONFIG_DIR"/repos.d/*.yaml; do
+        [[ -e "$source_file" || -L "$source_file" ]] || continue
+        source_name="${source_file##*/}"; source_name="${source_name%.yaml}"
+        [[ -n "$repo_filter" && "$source_name" != "$repo_filter" ]] && continue
+        if [[ -L "$source_file" || ! -f "$source_file" ]] ||
+           ! source_document=$(_config_read_single_mapping_json "$source_file" 2>/dev/null); then
+            source_only_tools["$source_name"]=1
+            source_count=$((source_count + 1))
+            errors=$((errors + 1))
+            source_message="Cannot read repository recipe as one regular YAML mapping: $source_file"
+            results+=("$(jq -nc --arg repo "$source_name" --arg message "$source_message" \
+                '{repo:$repo,status:"error",message:$message,naming:{}}')")
+            if ! $JSON_MODE; then log_error "$source_name: $source_message"; fi
+            continue
+        fi
+        jq -e '.publication_mode == "source-only"' <<< "$source_document" >/dev/null || continue
+        source_only_tools["$source_name"]=1
+        source_count=$((source_count + 1))
+        source_status=ok
+        source_message=""
+        if ! source_json=$(config_source_recipe_json "$source_file" "$source_name"); then
+            source_status=error
+            source_message="Invalid source-only recipe: expected source identity without binary build fields"
+            errors=$((errors + 1))
+        elif ! config_source_registry_check "$source_name" "$DSR_REPOS_FILE"; then
+            source_status=error
+            source_message="Source-only registration conflicts with legacy registry configuration"
+            errors=$((errors + 1))
+        else
+            source_path=$(jq -r '.local_path' <<< "$source_json") || return 4
+            if [[ ! -d "$source_path" ]]; then
+                source_status=warn
+                source_message="local_path does not exist: $source_path"
+                warnings=$((warnings + 1))
+            fi
+        fi
+        results+=("$(jq -nc --arg repo "$source_name" --arg status "$source_status" \
+            --arg message "$source_message" \
+            '{repo:$repo,status:$status,message:$message,naming:{},publication_mode:"source-only"}')")
+        if ! $JSON_MODE; then
+            case "$source_status" in
+                ok) log_ok "$source_name: OK (source-only)" ;;
+                warn) log_warn "$source_name: $source_message" ;;
+                *) log_error "$source_name: $source_message" ;;
+            esac
+        fi
+    done
+    if ! $registry_present && ((source_count == 0)); then
+        log_error "Repos file not found"
+        return 4
+    fi
 
     while IFS= read -r name; do
         [[ -z "$name" ]] && continue
         [[ -n "$repo_filter" && "$name" != "$repo_filter" ]] && continue
+        [[ -n "${source_only_tools[$name]:-}" ]] && continue
 
         local tool_json
         tool_json=$(echo "$tools_json" | jq -c --arg name "$name" '.[$name]')
@@ -17935,6 +18035,7 @@ EOF
                 [[ -f "$orphan_file" ]] || continue
                 orphan_name=$(basename "$orphan_file" .yaml)
                 [[ -n "$repo_filter" && "$orphan_name" != "$repo_filter" ]] && continue
+                [[ -n "${source_only_tools[$orphan_name]:-}" ]] && continue
                 if echo "$tools_json" | jq -e --arg name "$orphan_name" 'has($name)' >/dev/null 2>&1; then
                     continue
                 fi
