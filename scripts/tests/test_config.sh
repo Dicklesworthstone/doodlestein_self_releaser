@@ -1956,6 +1956,140 @@ test_validate_rejects_unrepresentable_values() {
   done
 }
 
+test_validate_source_only_registrations() {
+  DSR_SOURCE_VALIDATION_ROOT="$SRC_DIR/.." DSR_SOURCE_VALIDATION_WORK="$TEMP_DIR" python3 - <<'PY'
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+
+root = Path(os.environ['DSR_SOURCE_VALIDATION_ROOT'])
+work = Path(os.environ['DSR_SOURCE_VALIDATION_WORK']) / 'source-validation'
+command = Path(os.environ.get('DSR_TEST_CONFIG_CLI', root / 'dsr'))
+checks = failures = cases = 0
+
+
+def check(label, condition):
+    global checks, failures
+    checks += 1
+    if not condition:
+        failures += 1
+        print('FAIL: ' + label, flush=True)
+
+
+def snapshot(case):
+    entries = {}
+    for name in ('config', 'cache', 'state', 'checkout'):
+        start = case / name
+        paths = [start] + sorted(start.rglob('*')) if start.exists() else [start]
+        for path in paths:
+            key = str(path.relative_to(case))
+            if not path.exists() and not path.is_symlink():
+                entries[key] = None
+                continue
+            details = path.lstat()
+            data = os.readlink(path) if path.is_symlink() else (
+                path.read_bytes() if path.is_file() else None)
+            entries[key] = (details.st_dev, details.st_ino,
+                            stat.S_IMODE(details.st_mode), data)
+    return entries
+
+
+def validate(label, changes=None, registry=None, layout=None, native=None, expected=4):
+    global cases
+    cases += 1
+    case = work / label
+    config = case / 'config'
+    (config / 'repos.d').mkdir(parents=True)
+    (case / 'checkout').mkdir()
+    (case / 'checkout' / 'README').write_text('Source checkout must remain untouched.\n')
+    (config / 'config.yaml').write_text('schema_version: "1.0.0"\n')
+    recipe = dict(tool_name='source-tool', repo='example/source-project',
+                  local_path=str(case / 'checkout'), publication_mode='source-only')
+    recipe.update(changes or {})
+    if layout == 'manual':
+        recipe.pop('tool_name')
+    path = config / 'repos.d' / 'source-tool.yaml'
+    path.write_text(json.dumps(recipe) + '\n')
+    if registry is not None:
+        (config / 'repos.yaml').write_text(json.dumps(registry) + '\n')
+    if native is not None:
+        (config / 'repos.d' / 'native.yaml').write_text(json.dumps(native) + '\n')
+    if layout == 'duplicate':
+        path.write_text(json.dumps(recipe)[:-1] + ', "repo": "example/duplicate"}\n')
+    elif layout == 'multidocument':
+        path.write_text(json.dumps(recipe) + '\n---\n' + json.dumps(recipe) + '\n')
+    elif layout in ('symlink', 'dangling-link', 'directory'):
+        retained = case / 'checkout' / 'retained-source.yaml'
+        path.rename(retained)
+        if layout == 'directory':
+            path.mkdir()
+        else:
+            path.symlink_to(retained if layout == 'symlink' else case / 'missing-source.yaml')
+    elif layout in ('registry-symlink', 'dangling-registry'):
+        registry_path = config / 'repos.yaml'
+        retained = case / 'checkout' / 'retained-registry.yaml'
+        registry_path.rename(retained)
+        registry_path.symlink_to(retained if layout == 'registry-symlink'
+                                 else case / 'missing-registry.yaml')
+
+    env = dict(os.environ, DSR_CONFIG_DIR=str(config),
+               DSR_CONFIG_FILE=str(config / 'config.yaml'),
+               DSR_REPOS_FILE=str(config / 'repos.yaml'),
+               DSR_HOSTS_FILE=str(config / 'hosts.yaml'),
+               DSR_STATE_DIR=str(case / 'state'), DSR_CACHE_DIR=str(case / 'cache'),
+               ACT_REPOS_DIR=str(config / 'repos.d'), DSR_LOG_FILE=str(path), NO_COLOR='1')
+    before = snapshot(case)
+    result = subprocess.run(['bash', str(command), '--json', 'config', 'validate'],
+                            env=env, text=True, capture_output=True, timeout=20)
+    check(label + ': validation preserves configuration and checkout bytes and identities',
+          snapshot(case) == before)
+    (case / 'stdout').write_text(result.stdout)
+    (case / 'stderr').write_text(result.stderr)
+    payload = {}
+    try:
+        payload = json.loads(result.stdout)
+    except ValueError:
+        pass
+    details = payload.get('details', {})
+    check(label + ': reports the expected validation result',
+          result.returncode == expected and payload.get('exit_code') == expected and
+          payload.get('status') == ('success' if expected == 0 else 'error') and
+          details.get('action') == 'validate' and details.get('valid') is (expected == 0) and
+          (expected == 0 or bool(details.get('errors'))))
+
+
+validate('minimal-without-registry', expected=0)
+validate('disabled-without-registry', {'enabled': False}, expected=0)
+validate('empty-registry', registry={'tools': {}}, expected=0)
+validate('unrelated-native-registry', registry={'tools': {
+    'native': {'repo': 'example/native', 'targets': ['linux/amd64']}}}, expected=0)
+validate('manual-owner-shorthand', {'repo': 'example'}, layout='manual', expected=0)
+for label, changes in [
+    ('binary-command', {'build_cmd': 'touch unexpected-build'}),
+    ('binary-targets', {'targets': ['linux/amd64']}),
+    ('enabled-null', {'enabled': None}), ('enabled-string', {'enabled': 'false'}),
+    ('relative-checkout', {'local_path': 'relative'}),
+    ('repo-control-character', {'repo': 'example/source-project\n'}),
+    ('tool-name-mismatch', {'tool_name': 'different'}),
+]:
+    validate(label, changes)
+validate('matching-legacy-authority', registry={'tools': {
+    'source-tool': {'repo': 'example/source-project'}}})
+for layout in ('duplicate', 'multidocument', 'symlink', 'dangling-link', 'directory'):
+    validate('unsafe-' + layout, registry={'tools': {}}, layout=layout)
+for layout in ('registry-symlink', 'dangling-registry'):
+    validate('unsafe-' + layout, registry={'tools': {}}, layout=layout)
+validate('invalid-native-contract', native={'tool_name': 'native',
+         'targets': ['linux/amd64'], 'release_contract': False})
+print(f'Source-only global validation: {cases} cases, {checks} assertions, {failures} failures',
+      flush=True)
+sys.exit(1 if failures else 0)
+PY
+}
+
 # ============================================================================
 # Tests: Show (config_show)
 # ============================================================================
@@ -3532,6 +3666,12 @@ main() {
     return 1
   fi
 
+  if [[ "${1:-}" == --source-only ]]; then
+    run_test "validate_source_only_registrations" test_validate_source_only_registrations
+    [[ "$TESTS_FAILED" == 0 ]]
+    return $?
+  fi
+
   echo "Initialization Tests:"
   run_test "init_creates_config_dir" test_init_creates_config_dir
   run_test "init_creates_cache_dir" test_init_creates_cache_dir
@@ -3636,6 +3776,7 @@ main() {
   run_test "validate_fails_missing_dir" test_validate_fails_missing_dir
   run_test "validate_checks_schema_version" test_validate_checks_schema_version
   run_test "validate_rejects_unrepresentable_values" test_validate_rejects_unrepresentable_values
+  run_test "validate_source_only_registrations" test_validate_source_only_registrations
   run_test "platform_contract_exact_pairs" test_platform_contract_exact_pairs
   run_test "platform_contract_matches_json_schemas" test_platform_contract_matches_json_schemas
   run_test "additional_artifact_declarations_normalize" test_additional_artifact_declarations_normalize
