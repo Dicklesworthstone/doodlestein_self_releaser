@@ -9,7 +9,7 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-DSR_CMD="$PROJECT_ROOT/dsr"
+DSR_CMD="${DSR_TEST_COMMAND_FILE:-$PROJECT_ROOT/dsr}"
 
 # Source the test harness
 source "$PROJECT_ROOT/tests/helpers/test_harness.bash"
@@ -645,9 +645,12 @@ make_sync_gh_stub() {
 case "$1 $2" in
     "auth token") echo 'dsr-e2e-offline-token'; exit 0 ;;
     "auth status") exit 0 ;;
-    "api repos/testuser/test-tool") echo '{"full_name":"testuser/test-tool","default_branch":"trunk"}'; exit 0 ;;
+    "api repos/testuser/test-tool")
+        printf 'HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n%s\n' \
+            '{"full_name":"testuser/test-tool","default_branch":"trunk"}'
+        exit 0 ;;
 esac
-echo '{"message":"Not Found"}'
+printf 'HTTP/2.0 404 Not Found\r\nContent-Type: application/json\r\n\r\n%s\n' '{"message":"Not Found"}'
 exit 1
 EOF
     chmod +x "$TEST_TMPDIR/bin/gh"
@@ -710,6 +713,248 @@ test_repos_list_no_config() {
     harness_teardown
 }
 
+test_repos_build_recipe_lifecycle() {
+    ((TESTS_RUN++))
+    if [[ "$HAS_YQ" != true ]]; then
+        skip "yq required for build recipe lifecycle"
+        return 0
+    fi
+    harness_setup
+    if python3 - "$DSR_CMD" "$PROJECT_ROOT" "$TEST_TMPDIR" <<'PY'
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+command, project, work = map(Path, sys.argv[1:])
+base = work / 'recipe-lifecycle'
+base.mkdir()
+sequence = 0
+
+def check(label, condition):
+    if not condition:
+        raise AssertionError(label)
+    print('  PASS: ' + label, flush=True)
+
+def create_case(name):
+    case = base / name
+    (case / 'source').mkdir(parents=True)
+    env = dict(os.environ, DSR_CONFIG_DIR=str(case / 'config'),
+        DSR_CONFIG_FILE=str(case / 'config/config.yaml'),
+        DSR_REPOS_FILE=str(case / 'config/repos.yaml'),
+        DSR_HOSTS_FILE=str(case / 'config/hosts.yaml'),
+        DSR_STATE_DIR=str(case / 'state'), DSR_CACHE_DIR=str(case / 'cache'),
+        DSR_LOG_FILE=str(case / 'state/run.log'),
+        ACT_REPOS_DIR=str(case / 'config/repos.d'), NO_COLOR='1')
+    recipe = dict(tool_name='picked', repo='owner/source-repository',
+        local_path=str(case / 'source'), language='go', binary_name='picked',
+        build_cmd='go build -o ${binary_name} ./cmd/picked',
+        workflow='.github/workflows/release.yml', targets=['linux/amd64'],
+        env={'BUILD_LABEL': 'literal $(never-execute) value'})
+    source = case / 'selected.yaml'
+    source.write_text(json.dumps(recipe) + '\n')
+    return case, env, recipe, source
+
+def run(env, *args, expected=0):
+    global sequence
+    sequence += 1
+    proc = subprocess.run([str(command), '--json', 'repos', *map(str, args)],
+        env=env, text=True, capture_output=True, timeout=20)
+    (base / ('call-' + str(sequence) + '.stdout')).write_text(proc.stdout)
+    (base / ('call-' + str(sequence) + '.stderr')).write_text(proc.stderr)
+    check('public command status: ' + ' '.join(map(str, args)), proc.returncode == expected)
+    if not proc.stdout.strip():
+        return None
+    result = json.loads(proc.stdout)
+    check('one truthful public command result', result['exit_code'] == proc.returncode)
+    return result
+
+def read(path):
+    return json.loads(subprocess.check_output(['yq', '-o=json', '.', str(path)], text=True))
+
+def guard_recipe_lease(case, env):
+    binary = case / 'bin'
+    binary.mkdir()
+    marker = case / 'recipe-lease-observed'
+    shim = binary / 'mv'
+    shim.write_text('#!/usr/bin/env bash\n'
+        'if [[ "${@: -1}" == "$DSR_REPOS_FILE" ]]; then\n'
+        '  [[ -d "$DSR_TEST_RECIPE_LEASE" && -s "$DSR_TEST_RECIPE_LEASE/owner" ]] || exit 91\n'
+        '  if [[ -f "${DSR_TEST_RECIPE_LEASE%.init.lock}" ]]; then\n'
+        '    DSR_CONFIG_FILE="${DSR_TEST_RECIPE_LEASE%.init.lock}" bash -c \'source "$DSR_TEST_PROJECT/src/config.sh"; config_set enabled true --persist\' '
+        '> "$DSR_TEST_LEASE_MARKER.writer" 2>&1\n'
+        '    [[ $? == 2 ]] || exit 92\n'
+        '  fi\n'
+        '  printf "held\\n" >> "$DSR_TEST_LEASE_MARKER"\n'
+        'fi\n'
+        'exec ' + shutil.which('mv') + ' "$@"\n')
+    shim.chmod(0o755)
+    env.update(PATH=str(binary) + os.pathsep + env['PATH'],
+        DSR_TEST_PROJECT=str(project),
+        DSR_TEST_RECIPE_LEASE=str(case / 'config/repos.d/picked.yaml.init.lock'),
+        DSR_TEST_LEASE_MARKER=str(marker))
+    return marker
+
+case, env, recipe, source = create_case('import-and-remove')
+preview = run(env, 'add', 'owner/source-repository', '--build-config', source, '--dry-run')
+check('preview shows the exact build recipe and selected target matrix',
+    preview['details']['plan']['build_config'] == recipe and
+    preview['details']['plan']['build_config_action'] == 'create' and
+    preview['details']['added'][0]['targets'] == recipe['targets'])
+check('first-use preview creates no configuration, cache or state',
+    not any((case / name).exists() for name in ('config', 'state', 'cache')))
+result = run(env, 'add', 'owner/source-repository', '--build-config', source)
+installed = case / 'config/repos.d/picked.yaml'
+registry = case / 'config/repos.yaml'
+check('import installs the whole operator-selected recipe', read(installed) == recipe)
+check('registry identity and target selection agree with the build runner',
+    read(registry)['tools']['picked'] == {key:recipe[key] for key in ('repo','local_path','language','targets')})
+runner = subprocess.run(['bash', '-c', 'source "$1/src/act_runner.sh"; '
+    'act_load_repo_config picked >/dev/null || exit $?; act_get_build_cmd picked linux/amd64',
+    'fixture', str(project)], env=env, text=True, capture_output=True, timeout=20)
+check('actual build runner loads the newly registered recipe and command',
+    runner.returncode == 0 and runner.stdout.strip() == recipe['build_cmd'])
+original_recipe, original_registry = installed.read_bytes(), registry.read_bytes()
+preview = run(env, 'remove', 'picked', '--dry-run')
+check('removal preview includes the retained disabled recipe without writes',
+    preview['details']['plan']['build_config'] == dict(recipe, enabled=False) and
+    installed.read_bytes() == original_recipe and registry.read_bytes() == original_registry)
+run(env, 'remove', 'picked')
+check('removal keeps all build settings and revokes automatic fallback',
+    read(installed) == dict(recipe, enabled=False) and 'picked' not in read(registry)['tools'])
+listed = run(env, 'list')
+check('effective repository inventory preserves the opt-out',
+    listed['details']['repos'][0]['name'] == 'picked' and listed['details']['repos'][0]['enabled'] is False)
+gate = r'''
+source "$1/src/config.sh" || exit $?
+source <(awk '/^(_check_configured_repos|_watch_workflow_file|_watch_configured_repo_matches)\(\) \{/{copy=1} copy{print} copy && /^\}/{copy=0}' "$1/dsr")
+log_warn() { printf '%s\n' "$*" >&2; }
+log_error() { log_warn "$@"; }
+_watch_configured_repo_matches picked owner/source-repository 42 .github/workflows/release.yml
+'''
+observed = subprocess.run(['bash', '-c', gate, 'fixture', str(project)],
+    env=env, text=True, capture_output=True, timeout=20)
+check('actual watcher admission refuses the removed tool before any upstream request',
+    observed.returncode == 1 and 'Automatic fallback disabled' in observed.stderr)
+disabled_bytes = installed.read_bytes()
+recipe_backups = list(installed.parent.glob('picked.yaml.bak.*'))
+lease_marker = guard_recipe_lease(case, env)
+run(env, 'add', 'owner/source-repository', '--name', 'picked')
+check('explicit re-registration preserves a disabled recipe byte for byte',
+    installed.read_bytes() == disabled_bytes and read(installed)['enabled'] is False)
+run(env, 'remove', 'picked')
+check('retained recipes reject a conflicting config_set at both publications without rewrites or backups',
+    lease_marker.read_text().splitlines() == ['held', 'held'] and
+    installed.read_bytes() == disabled_bytes and
+    list(installed.parent.glob('picked.yaml.bak.*')) == recipe_backups and
+    not list((case / 'config').rglob('*.init.lock')))
+run(env, 'add', 'owner/source-repository', '--build-config', source, expected=2)
+check('selected enabled recipe cannot replace a retained opt-out',
+    installed.read_bytes() == disabled_bytes and 'picked' not in read(registry)['tools'])
+run(env, 'remove', 'picked')
+check('recipe-only removal is supported and remains disabled', installed.read_bytes() == disabled_bytes)
+
+for mode in ('repository', 'name', 'language', 'local-path', 'targets', 'duplicate-key', 'missing-targets', 'missing-checkout'):
+    case, env, recipe, source = create_case('reject-' + mode)
+    args = ['add', 'owner/source-repository', '--build-config', source]
+    if mode == 'repository': args[1] = 'owner/other'
+    elif mode == 'name': args += ['--name', 'other']
+    elif mode == 'language': args += ['--language', 'rust']
+    elif mode == 'local-path': args += ['--local-path', str(base)]
+    elif mode == 'targets':
+        recipe['targets'] = ['linux/made-up']; source.write_text(json.dumps(recipe))
+    elif mode == 'missing-targets':
+        del recipe['targets']; source.write_text(json.dumps(recipe))
+    elif mode == 'missing-checkout':
+        recipe['local_path'] = str(case / 'unavailable'); source.write_text(json.dumps(recipe))
+    else: source.write_text('tool_name: picked\ntool_name: another\n')
+    run(env, *args, expected=4)
+    check(mode + ' conflict changes no repository configuration', not (case / 'config').exists())
+
+for kind, malformed in (('string', 'not-a-mapping'), ('array', []), ('null', None), ('boolean', True)):
+    case, env, recipe, source = create_case('malformed-row-' + kind)
+    installed = case / 'config/repos.d/picked.yaml'
+    installed.parent.mkdir(parents=True)
+    installed.write_bytes(source.read_bytes())
+    registry = case / 'config/repos.yaml'
+    registry.write_text(json.dumps({'tools': {'picked': malformed}}))
+    original_pair = installed.read_bytes(), registry.read_bytes()
+    run(env, 'remove', 'picked', expected=4)
+    check(kind + ' registry rows are refused before either configuration changes',
+        (installed.read_bytes(), registry.read_bytes()) == original_pair and
+        not list((case / 'config').rglob('*.bak.*')) and
+        not list((case / 'config').rglob('*.init.lock')))
+
+for mode in ('legacy', 'source-only'):
+    case, env, recipe, source = create_case('preserve-' + mode)
+    unavailable = str(case / 'not-checked-out')
+    if mode == 'legacy':
+        del recipe['tool_name']; del recipe['targets']
+        recipe.update(name='picked', local_path=unavailable, enabled=False)
+        args = ['add', 'owner/source-repository', '--name', 'picked']
+    else:
+        recipe = dict(language='shell', enabled=False, build_cmd='cp install.sh picked')
+        args = ['add', 'owner/source-repository', '--name', 'picked', '--local-path', unavailable]
+    installed = case / 'config/repos.d/picked.yaml'
+    installed.parent.mkdir(parents=True)
+    installed.write_text('# Retain this existing partial recipe exactly.\n' + json.dumps(recipe) + '\n')
+    original = installed.read_bytes()
+    result = run(env, *args)
+    check(mode + ' recipe re-registration tolerates optional fields and unavailable checkouts',
+        installed.read_bytes() == original and result['details']['plan']['build_config'] == recipe and
+        result['details']['added'][0]['local_path'] == unavailable)
+
+case, env, recipe, source = create_case('absent-recipe-lease')
+registry = case / 'config/repos.yaml'
+registry.parent.mkdir()
+registry.write_text('tools: {}\n')
+marker = guard_recipe_lease(case, env)
+run(env, 'add', 'picked', '--local-path', case / 'source', '--language', 'go')
+run(env, 'remove', 'picked')
+check('registry-only changes also lease the absent recipe dependency and release it',
+    marker.read_text().splitlines() == ['held', 'held'] and
+    not (case / 'config/repos.d/picked.yaml').exists() and
+    not list((case / 'config').rglob('*.init.lock')))
+
+for action in ('add', 'remove'):
+    case, env, recipe, source = create_case('failed-' + action)
+    registry = case / 'config/repos.yaml'
+    installed = case / 'config/repos.d/picked.yaml'
+    registry.parent.mkdir()
+    registry.write_text('# Keep comments and unrelated entries exactly on rollback.\n'
+        'schema_version: "1.0.0"\ntools:\n  unrelated:\n    repo: owner/unrelated\n')
+    if action == 'remove':
+        run(env, 'add', 'owner/source-repository', '--build-config', source)
+    original_registry = registry.read_bytes()
+    original_recipe = installed.read_bytes() if installed.exists() else None
+    (case / 'bin').mkdir()
+    shim = case / 'bin/mv'
+    shim.write_text('#!/usr/bin/env bash\n'
+        'if [[ "${@: -1}" == "$DSR_REPOS_FILE" ]]; then exit 1; fi\n'
+        'exec ' + shutil.which('mv') + ' "$@"\n')
+    shim.chmod(0o755)
+    env['PATH'] = str(case / 'bin') + os.pathsep + env['PATH']
+    args = ['add', 'owner/source-repository', '--build-config', source] if action == 'add' else ['remove', 'picked']
+    run(env, *args, expected=1)
+    check(action + ': a failed registry publication restores the complete original pair',
+        registry.read_bytes() == original_registry and
+        (installed.read_bytes() if installed.exists() else None) == original_recipe)
+    check(action + ': original registry backup is retained for recovery',
+        any(path.read_bytes() == original_registry for path in registry.parent.glob('repos.yaml.bak.*')))
+    check(action + ': a successful rollback releases both configuration locks',
+        not list((case / 'config').rglob('*.init.lock')))
+print('Build recipe lifecycle evidence: ' + str(base), flush=True)
+PY
+    then
+        pass "build recipe registration, opt-out and transaction recovery"
+    else
+        fail "build recipe registration, opt-out and transaction recovery"
+    fi
+    harness_teardown
+}
+
 # ============================================================================
 # Cleanup
 # ============================================================================
@@ -722,6 +967,23 @@ trap cleanup EXIT
 # ============================================================================
 # Run All Tests
 # ============================================================================
+
+# Focused invocations keep the same assertions and subprocess deadlines as the
+# complete suite, including for a paired run against an older CLI checkout.
+case "${1:-}" in
+    --build-recipe-only)
+        test_repos_build_recipe_lifecycle
+        [[ "$TESTS_FAILED" -eq 0 ]]
+        exit $? ;;
+    --registry-alias-only)
+        test_repos_log_alias_preserves_read_preview_and_error direct
+        test_repos_log_alias_preserves_read_preview_and_error hardlink
+        test_repos_log_alias_preserves_real_mutations direct
+        test_repos_log_alias_preserves_real_mutations hardlink
+        test_repos_log_alias_preserves_per_repo_configuration
+        [[ "$TESTS_FAILED" -eq 0 ]]
+        exit $? ;;
+esac
 
 echo "=== E2E: dsr repos Tests ==="
 echo ""
@@ -754,6 +1016,7 @@ test_repos_discover_filters_and_apply
 echo ""
 echo "Dry runs and exit codes:"
 test_repos_add_remove_dry_run_change_nothing
+test_repos_build_recipe_lifecycle
 test_repos_validate_exit_codes
 test_repos_sync_dry_run_and_partial_failure
 

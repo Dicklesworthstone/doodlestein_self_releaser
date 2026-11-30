@@ -269,7 +269,7 @@ _config_init_apply() {
         lock="$path.init.lock"
         # Even an otherwise no-op init must not declare a killed reset's
         # mixed configuration initialized while its recovery evidence remains.
-        if ! ${init_selected[index]}; then
+        if ! ${init_selected[index]} && [[ "${init_lock_only[index]:-false}" != true ]]; then
             if [[ -e "$lock" || -L "$lock" ]]; then
                 _config_init_error "Cannot acquire $lock; another initialization or an interrupted operation must be inspected first"
                 return 2
@@ -285,8 +285,14 @@ _config_init_apply() {
             return 1
         fi
         init_locks[index]="$lock"
-        if ! printf '%s\n' "${BASHPID:-$$}" > "$lock/owner" ||
-           ! init_stages[index]=$(mktemp -d "$lock/stage.XXXXXXXX"); then
+        if ! printf '%s\n' "${BASHPID:-$$}" > "$lock/owner"; then
+            _config_init_error "Could not record initialization lock ownership for $path"
+            return 1
+        fi
+        # A retained recipe is a read dependency: hold its lease until the
+        # registry is published without rewriting it or creating a backup.
+        ${init_selected[index]} || continue
+        if ! init_stages[index]=$(mktemp -d "$lock/stage.XXXXXXXX"); then
             _config_init_error "Could not prepare private staging for $path"
             return 1
         fi
@@ -920,6 +926,176 @@ _config_persist_value() {
         fi
     fi
     return "$status"
+}
+
+# Render a registry lifecycle edit from the transaction's preserved originals.
+# The admitted documents are compared again under the same leaf locks used by
+# config init/set, so a concurrent edit cannot be replaced by a stale plan.
+_config_repos_render() {
+    local index="$1" source="${init_stages[$1]}/original" observed=null
+    if [[ -f "$source" ]]; then
+        observed=$(_config_read_single_mapping_json "$source") || return $?
+    fi
+    if [[ "$observed" != "${repo_before[index]}" ]]; then
+        _config_init_error "Repository configuration changed after planning: ${canonical_paths[index]}"
+        return 2
+    fi
+    if [[ "$index" == 0 ]]; then
+        if [[ "$repo_action" == remove ]]; then
+            yq '.enabled = false' "$source"
+        else
+            printf '%s\n' "$repo_recipe" | yq -P '.'
+        fi
+        return $?
+    fi
+    # A matching recipe is intentionally not replaced. Recheck that read-only
+    # dependency immediately before preparing its registry registration too.
+    if [[ "${init_selected[0]}" == false ]]; then
+        observed=null
+        if [[ -e "${canonical_paths[0]}" || -L "${canonical_paths[0]}" ]]; then
+            [[ -f "${canonical_paths[0]}" && ! -L "${canonical_paths[0]}" ]] || return 2
+            observed=$(_config_read_single_mapping_json "${canonical_paths[0]}") || return $?
+        fi
+        [[ "$observed" == "${repo_before[0]}" ]] || {
+            _config_init_error "Build recipe changed after planning: ${canonical_paths[0]}"
+            return 2
+        }
+    fi
+    if [[ -f "$source" ]]; then
+        if [[ "$repo_action" == remove ]]; then
+            DSR_REPOS_EDIT_NAME="$repo_name" yq 'del(.tools[strenv(DSR_REPOS_EDIT_NAME)])' "$source"
+        else
+            DSR_REPOS_EDIT_NAME="$repo_name" DSR_REPOS_EDIT_ENTRY="$repo_entry" \
+                yq '.tools[strenv(DSR_REPOS_EDIT_NAME)] = (strenv(DSR_REPOS_EDIT_ENTRY) | from_json)' "$source"
+        fi
+    else
+        jq -n --arg schema "$DSR_SCHEMA_VERSION" --arg name "$repo_name" --slurpfile entry /dev/fd/3 \
+            '{schema_version:$schema,tools:{($name):$entry[0]}}' 3<<< "$repo_entry" | yq -P '.'
+    fi
+}
+
+# Register a selected build recipe with the registry in one guarded edit, or remove a
+# registry entry while disabling its retained recipe. Removing a registry row
+# alone cannot revoke repos.d automation, whose configuration takes precedence.
+# No recipe is deleted or silently re-enabled. Output is the exact admitted
+# plan for both previews and completed mutations.
+# Usage: config_repos_change <add|remove> <name> <entry-json> <recipe-json|null> [dry-run]
+config_repos_change() {
+    local repo_action="$1" repo_name="$2" repo_entry="$3" repo_recipe="$4"
+    local dry_run="${5:-false}" force=true status=0 init_attempted_count=0
+    local init_renderer=_config_repos_render index path entry_exists=false recipe_action=none plan
+    local -a canonical_paths=("" "") backups=("" "") init_locks=("" "") init_stages=("" "")
+    local -a init_before=("" "") init_candidates=("" "") init_selected=(false false) init_attempted=()
+    local -a init_lock_only=(true false)
+    local -a repo_before=(null null)
+    _DSR_CONFIG_INIT_BACKUP_PATHS=()
+    _DSR_CONFIG_INIT_ERROR=""
+    _DSR_CONFIG_INIT_ROLLED_BACK=false
+    _DSR_CONFIG_INIT_RECOVERY_REQUIRED=false
+    [[ "$repo_action" == add || "$repo_action" == remove ]] &&
+        [[ "$repo_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] &&
+        [[ "$dry_run" == true || "$dry_run" == false ]] || return 4
+    command -v yq >/dev/null && command -v jq >/dev/null || return 3
+    canonical_paths[0]=$(_config_init_path "$DSR_CONFIG_DIR/repos.d/$repo_name.yaml") || return 4
+    canonical_paths[1]=$(_config_init_path "$DSR_REPOS_FILE") || return 4
+    if [[ "${canonical_paths[0]}" == "${canonical_paths[1]}" ||
+          "${canonical_paths[0]}" -ef "${canonical_paths[1]}" ]]; then
+        _config_init_error "Repository registry and build recipe must be separate files"
+        return 4
+    fi
+    for index in 0 1; do
+        path="${canonical_paths[index]}"
+        if [[ -L "$path" || ( -e "$path" && ! -f "$path" ) ]]; then
+            _config_init_error "Repository configuration is not a regular file: $path"
+            return 4
+        fi
+        if [[ -f "$path" ]]; then
+            repo_before[index]=$(_config_read_single_mapping_json "$path") || return $?
+        fi
+    done
+    if [[ "${repo_before[0]}" != null ]] && ! jq -e --arg name "$repo_name" \
+        '(.tool_name // .name // $name) == $name' <<< "${repo_before[0]}" >/dev/null; then
+        _config_init_error "Build recipe declares a different tool: ${canonical_paths[0]}"
+        return 4
+    fi
+    if [[ "${repo_before[1]}" != null ]]; then
+        jq -e 'if has("tools") then (.tools | type == "object") else true end' \
+            <<< "${repo_before[1]}" >/dev/null || return 4
+        if jq -e --arg name "$repo_name" '.tools | has($name)' <<< "${repo_before[1]}" >/dev/null; then
+            if ! jq -e --arg name "$repo_name" '.tools[$name] | type == "object"' \
+                <<< "${repo_before[1]}" >/dev/null; then
+                _config_init_error "Repository '$repo_name' must be a mapping"
+                return 4
+            fi
+            entry_exists=true
+        fi
+    fi
+    if [[ "$repo_action" == add ]]; then
+        if $entry_exists; then
+            _config_init_error "Repository '$repo_name' already exists"
+            return 4
+        fi
+        jq -e 'type == "object"' <<< "$repo_entry" >/dev/null || return 4
+        if [[ "$repo_recipe" != null ]]; then
+            jq -e 'type == "object"' <<< "$repo_recipe" >/dev/null || return 4
+            if [[ "${repo_before[0]}" == null ]]; then
+                init_selected[0]=true; recipe_action=create
+            elif ! printf '%s\n%s\n' "${repo_before[0]}" "$repo_recipe" | jq -es '.[0] == .[1]' >/dev/null; then
+                _config_init_error "Existing build recipe differs; it will not be overwritten: ${canonical_paths[0]}"
+                return 2
+            else
+                recipe_action=preserve
+            fi
+        elif [[ "${repo_before[0]}" != null ]]; then
+            recipe_action=preserve; repo_recipe="${repo_before[0]}"
+        fi
+        if [[ "$repo_recipe" != null ]] && ! printf '%s\n%s\n' "$repo_entry" "$repo_recipe" | jq -es '
+            .[0] as $entry | .[1] as $recipe |
+            all(["repo","local_path","language","targets"][]; . as $key |
+                ($entry | has($key) | not) or $recipe[$key] == null or $entry[$key] == $recipe[$key])
+        ' >/dev/null; then
+            _config_init_error "Registry selection differs from the retained build recipe"
+            return 4
+        fi
+        init_selected[1]=true
+    else
+        if ! $entry_exists && [[ "${repo_before[0]}" == null ]]; then
+            _config_init_error "Repository '$repo_name' not found"
+            return 4
+        fi
+        if $entry_exists; then
+            repo_entry=$(jq -c --arg name "$repo_name" '.tools[$name]' <<< "${repo_before[1]}") || return 4
+            init_selected[1]=true
+        else
+            repo_entry="${repo_before[0]}"
+        fi
+        if [[ "${repo_before[0]}" != null ]]; then
+            repo_recipe=$(jq -c '.enabled = false' <<< "${repo_before[0]}") || return 4
+            recipe_action=disable
+            if ! jq -e '.enabled == false' <<< "${repo_before[0]}" >/dev/null; then init_selected[0]=true; fi
+        fi
+    fi
+    plan=$(jq -nc --arg registry "${canonical_paths[1]}" --arg recipe_path "${canonical_paths[0]}" \
+        --arg recipe_action "$recipe_action" --slurpfile entry /dev/fd/3 --slurpfile recipe /dev/fd/4 \
+        '{registry_file:$registry,registry_entry:$entry[0],build_config_file:$recipe_path,
+          build_config_action:$recipe_action,build_config:$recipe[0]}' \
+        3<<< "$repo_entry" 4<<< "$repo_recipe") || return 4
+    if [[ "$dry_run" == true ]]; then printf '%s\n' "$plan"; return 0; fi
+    # Disable first on removal; never expose a registry deletion while the
+    # higher-precedence recipe still authorizes automatic releases.
+    for index in 0 1; do
+        ${init_selected[index]} || [[ "${init_lock_only[index]:-false}" == true ]] || continue
+        path="${canonical_paths[index]%/*}"
+        (umask 077; mkdir -p -- "$path") || return 1
+    done
+    _config_init_apply || status=$?
+    if [[ $status -ne 0 ]]; then _config_init_rollback || true; fi
+    if ! $_DSR_CONFIG_INIT_RECOVERY_REQUIRED && ! _config_init_cleanup; then
+        _DSR_CONFIG_INIT_RECOVERY_REQUIRED=true
+        [[ $status -ne 0 ]] || status=1
+    fi
+    [[ $status -eq 0 ]] || return "$status"
+    printf '%s\n' "$plan"
 }
 
 # Set a config value in memory, optionally committing it to disk first.

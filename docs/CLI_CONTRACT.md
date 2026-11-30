@@ -3581,7 +3581,7 @@ Manage repository registry.
 
 ```bash
 dsr repos list [--format table|json]
-dsr repos add <owner/repo> [--local-path <path>] [--language <lang>] [--dry-run]
+dsr repos add <owner/repo> [--name <tool>] [--local-path <path>] [--language <lang>] [--build-config <file>] [--dry-run]
 dsr repos remove <name> [--dry-run]
 dsr repos validate [--repo <name>]
 dsr repos discover [--org <name>] [--language <lang>]
@@ -3591,11 +3591,47 @@ dsr repos sync [--dry-run]
 | Subcommand | Description |
 |------------|-------------|
 | `list` | List all registered repositories |
-| `add` | Add a repository to the registry |
-| `remove` | Remove a repository from the registry |
+| `add` | Register a repository and optionally import its complete build recipe |
+| `remove` | Remove its registry row and disable its retained recipe for automation |
 | `validate` | Validate repository configurations |
 | `discover` | Discover repositories that could benefit from dsr |
 | `sync` | Sync repository metadata from GitHub |
+
+**Registering a buildable tool:**
+
+`repos add --build-config FILE` imports an operator-selected `repos.d` mapping
+and registers the same repository, local source path, language and target list.
+The mapping must declare `tool_name`, `repo`, an absolute existing `local_path`,
+`language`, and supported `targets`. Its remaining build settings are preserved;
+DSR does not guess compiler commands or workflow jobs. When the repository name
+differs from the tool name, the selected mapping supplies the default tool name.
+Explicit `--name`, `--local-path`, `--language` and repository arguments must agree.
+
+```bash
+dsr repos add owner/project --build-config ./reviewed-build.yaml --dry-run --json
+dsr repos add owner/project --build-config ./reviewed-build.yaml
+dsr build tool-name --version v1.2.3
+```
+
+Both configuration files are staged under their configuration locks before
+publication. Failed writes trigger guarded rollback, and original files are
+retained in adjacent `.bak.*` files. An interrupted edit can leave locks and
+staging evidence; later edits refuse those locks instead of replacing them.
+An existing different recipe is refused. A matching recipe is retained unchanged.
+`--dry-run` returns the exact selected recipe and paths in `details.plan`, without
+creating configuration, cache, state, locks or backups. Registry-only registration
+remains supported and reports when no build recipe exists.
+
+**Removing automatic release authority:**
+
+`repos remove TOOL` removes the registry row and sets `enabled: false` in an
+existing `repos.d/TOOL.yaml`, preserving its other settings and all build/recovery
+history. The recipe is disabled before the registry row is removed, so its higher
+configuration precedence cannot leave automatic fallback enabled. This also works
+when only the recipe exists. Disabled recipes remain visible in `repos list` with
+`enabled: false` and are available for explicitly requested builds. Re-registering
+the tool preserves its opt-out; enabling automation requires an explicit recipe
+edit. Removal previews include the retained disabled mapping in `details.plan`.
 
 **validate subcommand:**
 - Checks workflow file exists

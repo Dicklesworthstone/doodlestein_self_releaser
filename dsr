@@ -16946,31 +16946,48 @@ cmd_repos_add() {
     local local_path=""
     local language=""
     local name=""
+    local build_config="" build_document=null selected_recipe=null
     local dry_run="${DRY_RUN:-false}"
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --local-path|-p)
-                local_path="$2"
-                shift 2
-                ;;
-            --language|-l)
-                language="$2"
-                shift 2
-                ;;
-            --name|-n)
-                name="$2"
-                shift 2
-                ;;
+            --local-path|-p|--language|-l|--name|-n|--build-config)
+                [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || {
+                    log_error "$1 requires a value"; return 4;
+                }
+                case "$1" in
+                    --local-path|-p) local_path="$2" ;;
+                    --language|-l) language="$2" ;;
+                    --name|-n) name="$2" ;;
+                    --build-config) build_config="$2" ;;
+                esac
+                shift 2 ;;
             --dry-run)
                 dry_run=true
                 shift
                 ;;
+            --help|-h)
+                cat <<'EOF'
+dsr repos add - Register a repository and an optional complete build recipe
+
+USAGE:
+    dsr repos add <owner/repo|name> [--name <tool>] [--local-path <path>]
+                  [--language <lang>] [--build-config <file>] [--dry-run]
+
+--build-config imports a complete repos.d YAML mapping with tool_name, repo,
+local_path, language and targets. Explicit selections must agree with it.
+The recipe and registry are staged together, preserving existing files and
+backups. A conflicting recipe is never overwritten; an existing enabled:false
+remains disabled. Without a selected recipe, registration alone does not make
+a tool buildable. --dry-run prints the exact selected recipe and writes nothing.
+EOF
+                return 0 ;;
             -*)
                 log_error "Unknown option: $1"
                 return 4
                 ;;
             *)
+                [[ -z "$repo_input" ]] || { log_error "repos add takes one repository"; return 4; }
                 repo_input="$1"
                 shift
                 ;;
@@ -16978,8 +16995,24 @@ cmd_repos_add() {
     done
 
     if [[ -z "$repo_input" ]]; then
-        log_error "Usage: dsr repos add <owner/repo|name> [--local-path <path>] [--language <lang>]"
+        log_error "Usage: dsr repos add <owner/repo|name> [--build-config <file>] [--local-path <path>] [--language <lang>]"
         return 4
+    fi
+
+    if ! command -v yq >/dev/null || ! command -v jq >/dev/null; then
+        log_error "yq (mikefarah v4) and jq are required to register repositories"
+        return 3
+    fi
+    _dsr_require guardrails || return 3
+    if [[ -n "$build_config" ]]; then
+        [[ -f "$build_config" && ! -L "$build_config" ]] || {
+            log_error "--build-config requires a regular non-symlink YAML file"; return 4;
+        }
+        build_document=$(_config_read_single_mapping_json "$build_config") || return $?
+        if [[ -z "$name" && "$repo_input" == */* ]]; then
+            name=$(jq -er '.tool_name | strings | select(length > 0)' <<< "$build_document") || return 4
+        fi
+        selected_recipe="$build_document"
     fi
 
     # Parse repo input - could be "owner/repo" or just "name"
@@ -16988,15 +17021,72 @@ cmd_repos_add() {
         repo="$repo_input"
         [[ -z "$name" ]] && name="${repo_input#*/}"
     else
-        name="$repo_input"
+        [[ -n "$name" ]] || name="$repo_input"
         repo=""
+    fi
+    if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] ||
+       { [[ -n "$repo" ]] && [[ ! "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; }; then
+        log_error "A safe tool name and GitHub owner/repository are required"
+        return 4
+    fi
+    local retained_recipe="$DSR_CONFIG_DIR/repos.d/$name.yaml"
+    if [[ "$build_document" == null && -f "$retained_recipe" ]]; then
+        build_document=$(_config_read_single_mapping_json "$retained_recipe") || return $?
+    fi
+    if [[ "$build_document" != null ]]; then
+        if [[ -n "$build_config" ]]; then
+            if ! jq -e --arg name "$name" '
+                .tool_name == $name and
+                (.repo | type == "string" and test("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")) and
+                (.local_path | type == "string" and startswith("/") and (test("[[:cntrl:]]") | not)) and
+                (.language | type == "string" and test("^[A-Za-z][A-Za-z0-9_-]*$")) and
+                (.targets | type == "array" and length > 0)
+            ' <<< "$build_document" >/dev/null ||
+               ! dsr_platform_validate_targets_json "$(jq -c '.targets' <<< "$build_document")" "build recipe targets"; then
+                log_error "Build recipe requires matching tool_name, repo, absolute local_path, language and supported targets"
+                return 4
+            fi
+        elif ! jq -e --arg name "$name" '
+            (.tool_name // .name // $name) == $name and
+            (.repo == null or (.repo | type == "string")) and
+            (.local_path == null or (.local_path | type == "string" and (test("[[:cntrl:]]") | not))) and
+            (.language == null or (.language | type == "string")) and
+            (.targets == null or (.targets | type == "array"))
+        ' <<< "$build_document" >/dev/null; then
+            log_error "Retained build recipe contains conflicting or malformed repository metadata"
+            return 4
+        fi
+        _config_effective_tool_enabled "$build_document" >/dev/null || return 4
+        local recipe_repo recipe_path recipe_language
+        recipe_repo=$(jq -r '.repo // ""' <<< "$build_document") || return 4
+        recipe_path=$(jq -r '.local_path // ""' <<< "$build_document") || return 4
+        recipe_language=$(jq -r '.language // ""' <<< "$build_document") || return 4
+        if { [[ -n "$repo" && -n "$recipe_repo" ]] && [[ "${repo,,}" != "${recipe_repo,,}" ]]; } ||
+           { [[ -n "$language" && -n "$recipe_language" ]] && [[ "$language" != "$recipe_language" ]]; }; then
+            log_error "Repository or language selection conflicts with the build recipe"
+            return 4
+        fi
+        if [[ -n "$local_path" && -n "$recipe_path" ]]; then
+            local selected_path canonical_recipe_path
+            selected_path=$(resolve_path "$local_path") || return 4
+            canonical_recipe_path=$(resolve_path "$recipe_path") || return 4
+            [[ "$selected_path" == "$canonical_recipe_path" ]] || {
+                log_error "Local source selection conflicts with the build recipe"; return 4;
+            }
+        fi
+        if [[ -n "$build_config" && ! -d "$recipe_path" ]]; then
+            log_error "Build recipe local_path is not an existing directory"; return 4
+        fi
+        [[ -z "$recipe_repo" ]] || repo="$recipe_repo"
+        [[ -z "$recipe_path" ]] || local_path="$recipe_path"
+        [[ -z "$recipe_language" ]] || language="$recipe_language"
     fi
 
     # Validate local_path if provided
     if [[ -n "$local_path" ]]; then
         # Source guardrails for path resolution
         source "$SCRIPT_DIR/src/guardrails.sh"
-        local_path=$(resolve_path "$local_path" 2>&1) || {
+        local_path=$(resolve_path "$local_path") || {
             log_error "Invalid local path: $local_path"
             if $JSON_MODE; then
                 json_envelope "repos" "error" 4 "$(jq -nc --arg name "$name" '{action: "add", repo: $name, errors: [{code: "E052", message: "invalid local path"}]}')"
@@ -17033,75 +17123,46 @@ cmd_repos_add() {
         fi
     fi
 
-    # Check if yq is available for writing
-    if ! command -v yq &>/dev/null; then
-        log_error "yq is required to add repositories"
-        log_info "Install: brew install yq  OR  apt install yq"
-        if $JSON_MODE; then
-            json_envelope "repos" "error" 3 '{"action": "add", "errors": [{"code": "E041", "message": "yq required"}]}'
-        fi
-        return 3
+    if [[ -n "$repo" && ! "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+        log_error "Could not resolve a GitHub owner/repository"; return 4
     fi
-
-    # Ensure repos file exists
-    if [[ ! -f "$DSR_REPOS_FILE" ]] && ! $dry_run; then
-        log_warn "Repos file not found, running config init..."
-        config_init >/dev/null 2>&1
+    local entry plan write_status=0 targets='["linux/amd64","darwin/arm64","windows/amd64"]'
+    if [[ "$build_document" != null ]]; then
+        # Keep the selected spelling, including a symlinked source directory;
+        # the recipe and registry must describe exactly the same local input.
+        if [[ -n "$recipe_path" ]]; then local_path="$recipe_path"; fi
+        targets=$(jq -c --argjson defaults "$targets" '.targets // $defaults' <<< "$build_document") || return 4
     fi
-
-    # Check if already exists
-    local existing
-    existing=$(DSR_ADD_NAME="$name" yq '.tools[strenv(DSR_ADD_NAME)]' "$DSR_REPOS_FILE" 2>/dev/null)
-    if [[ "$existing" != "null" && -n "$existing" ]]; then
-        log_error "Repository '$name' already exists"
-        log_info "Use 'dsr repos remove $name' first, or choose a different name"
-        if $JSON_MODE; then
-            json_envelope "repos" "error" 4 "$(jq -nc --arg name "$name" '{action: "add", repo: $name, errors: [{code: "E052", message: "repo already exists"}]}')"
-        fi
-        return 4
-    fi
-
-    # Add to repos.yaml in one write, values passed as data rather than
-    # spliced into the yq expression. Dry runs show the entry only.
-    local write_status=0
-    if ! $dry_run; then
-        DSR_ADD_NAME="$name" DSR_ADD_REPO="${repo:-}" DSR_ADD_PATH="${local_path:-}" \
-        DSR_ADD_LANG="${language:-}" yq -i '
-            .tools[strenv(DSR_ADD_NAME)] = {
-                "repo": strenv(DSR_ADD_REPO), "local_path": strenv(DSR_ADD_PATH),
-                "language": strenv(DSR_ADD_LANG),
-                "targets": ["linux/amd64", "darwin/arm64", "windows/amd64"]} |
-            del(.tools[strenv(DSR_ADD_NAME)][] | select(. == ""))
-        ' "$DSR_REPOS_FILE" || write_status=$?
-    fi
+    entry=$(jq -nc --arg repo "$repo" --arg path "$local_path" --arg language "$language" --argjson targets "$targets" '
+        {repo:$repo,local_path:$path,language:$language,targets:$targets} | with_entries(select(.value != ""))') || return 4
+    plan=$(config_repos_change add "$name" "$entry" "$selected_recipe" "$dry_run") || write_status=$?
     if [[ $write_status -ne 0 ]]; then
-        log_error "Could not write $DSR_REPOS_FILE; '$name' was not added"
+        log_error "Repository registration did not complete; '$name' was not added"
         if $JSON_MODE; then
-            json_envelope "repos" "error" 1 "$(jq -nc --arg name "$name" '{action: "add", repo: $name, errors: [{code: "E052", message: "registry write failed", repo: $name}]}')"
+            json_envelope "repos" "error" "$write_status" "$(jq -nc --arg name "$name" '{action:"add",repo:$name,errors:[{code:"E052",message:"repository registration failed",repo:$name}]}')"
         fi
-        return 1
+        return "$write_status"
     fi
 
     if $JSON_MODE; then
         local added_json
-        added_json=$(jq -nc \
-            --arg name "$name" \
-            --arg repo "${repo:-}" \
-            --arg local_path "${local_path:-}" \
-            --arg language "${language:-}" \
-            '{name: $name, repo: $repo, local_path: $local_path, language: $language, targets: ["linux/amd64", "darwin/arm64", "windows/amd64"]}')
-        json_envelope "repos" "success" 0 "$(jq -nc --argjson added "[$added_json]" --argjson dry_run "$dry_run" '{action: "add", added: $added, dry_run: $dry_run}')"
+        added_json=$(jq -c --arg name "$name" '. + {name:$name}' <<< "$entry") || return 4
+        json_envelope "repos" "success" 0 "$(jq -nc --slurpfile added /dev/fd/3 --slurpfile plan /dev/fd/4 \
+            --argjson dry_run "$dry_run" '{action:"add",added:$added,dry_run:$dry_run,plan:$plan[0]}' \
+            3<<< "$added_json" 4<<< "$plan")" || return 4
     elif $dry_run; then
         log_info "[dry-run] Would add repository: $name"
         [[ -n "$repo" ]] && log_info "  repo: $repo"
         [[ -n "$local_path" ]] && log_info "  local_path: $local_path"
         [[ -n "$language" ]] && log_info "  language: $language"
+        log_info "Build recipe: $(jq -r '.build_config_action + " " + .build_config_file' <<< "$plan")"
         return 0
     else
         log_ok "Added repository: $name"
         [[ -n "$repo" ]] && log_info "  repo: $repo"
         [[ -n "$local_path" ]] && log_info "  local_path: $local_path"
         [[ -n "$language" ]] && log_info "  language: $language"
+        [[ "$build_document" == null ]] || log_info "Build recipe: $(jq -r '.build_config_action + " " + .build_config_file' <<< "$plan")"
     fi
 
     # `repos add` writes the registry, but the build runner reads only
@@ -17112,6 +17173,7 @@ cmd_repos_add() {
         log_warn "No repos.d/${name}.yaml yet — dsr build/release read ONLY that file, so '$name' is not buildable until it exists"
         log_info "Create it from a template (config/repos.d/_template_*.yaml) and keep it in agreement with repos.yaml; 'dsr repos validate' checks the two for divergence"
     fi
+    return 0
 }
 
 # Remove a repository from the registry
@@ -17134,6 +17196,10 @@ USAGE:
 
 OPTIONS:
     --dry-run   Show the entry that would be removed; change nothing
+
+An existing repos.d build recipe is retained with enabled:false. This stops
+automatic fallback without deleting build settings or recovery history.
+Explicit builds remain available; re-adding the registry does not re-enable it.
 EOF
                 return 0
                 ;;
@@ -17152,7 +17218,7 @@ EOF
         esac
     done
 
-    if [[ -z "$name" ]]; then
+    if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
         log_error "Usage: dsr repos remove <name> [--dry-run]"
         return 4
     fi
@@ -17165,40 +17231,49 @@ EOF
         return 3
     fi
 
-    if [[ ! -f "$DSR_REPOS_FILE" ]]; then
-        log_error "Repos file not found"
-        return 4
-    fi
-
-    # Check if exists
-    local existing
-    existing=$(DSR_RM_NAME="$name" yq '.tools[strenv(DSR_RM_NAME)]' "$DSR_REPOS_FILE" 2>/dev/null)
-    if [[ "$existing" == "null" || -z "$existing" ]]; then
-        log_error "Repository '$name' not found"
-        if $JSON_MODE; then
-            json_envelope "repos" "error" 4 "$(jq -nc --arg name "$name" '{action: "remove", repo: $name, errors: [{code: "E052", message: "repo not found"}]}')"
+    local plan removed_repo change_status=0 registry_document
+    # Preserve the public missing-entry diagnostic while allowing recipes
+    # that were never in repos.yaml to be removed from automation too.
+    if [[ ! -e "$DSR_CONFIG_DIR/repos.d/$name.yaml" && ! -L "$DSR_CONFIG_DIR/repos.d/$name.yaml" ]]; then
+        registry_document='{"tools":{}}'
+        if [[ -e "$DSR_REPOS_FILE" || -L "$DSR_REPOS_FILE" ]]; then
+            registry_document=$(_config_read_single_mapping_json "$DSR_REPOS_FILE") || return $?
         fi
-        return 4
-    fi
-    local removed_repo
-    removed_repo=$(DSR_RM_NAME="$name" yq '.tools[strenv(DSR_RM_NAME)].repo // ""' "$DSR_REPOS_FILE" 2>/dev/null)
-
-    if ! $dry_run && ! DSR_RM_NAME="$name" yq -i 'del(.tools[strenv(DSR_RM_NAME)])' "$DSR_REPOS_FILE"; then
-        log_error "Could not write $DSR_REPOS_FILE; '$name' was not removed"
-        if $JSON_MODE; then
-            json_envelope "repos" "error" 1 "$(jq -nc --arg name "$name" '{action: "remove", repo: $name, errors: [{code: "E052", message: "registry write failed", repo: $name}]}')"
+        if jq -e --arg name "$name" '(.tools // {}) | type == "object" and (has($name) | not)' \
+            <<< "$registry_document" >/dev/null; then
+            log_error "Repository '$name' not found"
+            if $JSON_MODE; then
+                json_envelope repos error 4 "$(jq -nc --arg name "$name" \
+                    '{action:"remove",repo:$name,errors:[{code:"E052",message:"repo not found"}]}')" || return 4
+            fi
+            return 4
         fi
-        return 1
     fi
+    plan=$(config_repos_change remove "$name" '{}' null "$dry_run") || change_status=$?
+    if [[ "$change_status" -ne 0 ]]; then
+        log_error "Repository removal did not complete: $name"
+        if $JSON_MODE; then
+            json_envelope "repos" "error" "$change_status" "$(jq -nc --arg name "$name" '{action:"remove",repo:$name,errors:[{code:"E052",message:"repository removal failed",repo:$name}]}')"
+        fi
+        return "$change_status"
+    fi
+    removed_repo=$(jq -r '.registry_entry.repo // ""' <<< "$plan") || return 4
 
     if $JSON_MODE; then
         json_envelope "repos" "success" 0 "$(jq -nc --arg name "$name" --arg repo "$removed_repo" \
-            --argjson dry_run "$dry_run" '{action: "remove", removed: [{name: $name, repo: $repo}], dry_run: $dry_run}')"
+            --argjson dry_run "$dry_run" --slurpfile plan /dev/fd/3 \
+            '{action:"remove",removed:[{name:$name,repo:$repo}],dry_run:$dry_run,plan:$plan[0]}' 3<<< "$plan")" || return 4
     elif $dry_run; then
         log_info "[dry-run] Would remove repository: $name${removed_repo:+ ($removed_repo)}"
     else
         log_ok "Removed repository: $name"
     fi
+    if [[ "$(jq -r '.build_config_action' <<< "$plan")" == disable ]]; then
+        local preview="Retained "
+        $dry_run && preview="[dry-run] Would retain "
+        log_info "${preview}$(jq -r '.build_config_file' <<< "$plan") with enabled:false; automatic fallback disabled"
+    fi
+    return 0
 }
 
 # Show detailed info for a repository
