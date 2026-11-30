@@ -426,78 +426,6 @@ def test_source_only_interruptions(smoke=False):
                               if record['status']=='pending'))
 
 
-if os.environ.get('DSR_TEST_SOURCE_ONLY_AUTOMATION_ONLY') == '1':
-    test_removed_source_only_release()
-    print(json.dumps({'passed':True,'checks':checks,'fixtures':str(work)}),flush=True)
-    raise SystemExit(0)
-
-if os.environ.get('DSR_TEST_SOURCE_ONLY_INTERRUPTION_ONLY')=='1':
-    test_source_only_interruptions()
-    print(json.dumps({'passed':True,'checks':checks,'fixtures':str(work)}),flush=True)
-    raise SystemExit(0)
-
-test_removed_source_only_release()
-test_source_only_interruptions(smoke=True)
-
-for label,control in [('publish',{}),('lost-post',{'lost_post':True}),('lost-patch',{'lost_patch':True}),('annotated-remote',{'annotated_remote':True})]:
-    case,repo,config=setup(label,control); proc,requests=invoke(case)
-    assert_ok(label+' terminal success',proc.returncode==0)
-    remote=json.loads((case/'remote.json').read_text())
-    assert_ok(label+' exact multiline notes',remote['body'].startswith((case/'notes.md').read_text()+'\n\n<!-- dsr-source-only-create:'))
-    assert_ok(label+' verified publication',remote['draft'] is False and remote['assets']==[])
-    receipts=list((case/'state'/'source-only').glob('*.json.*'))
-    assert_ok(label+' separate source receipt',len(receipts)==1 and json.loads(receipts[0].read_text())['publication_mode']=='source-only')
-    assert_ok(label+' authoritative inventory observed',sum('/assets?' in r[0] for r in requests)>=2)
-
-# The public input admits reviewed notes up to 1 MiB. Exercise a real file
-# whose UTF-8 bytes exceed exec's 128 KiB argument limit, including literal
-# shell syntax, CRLF and trailing newlines. Git/config/custody remain real.
-for label,control in [('large-notes',{}),('large-notes-lost-post',{'lost_post':True})]:
-    case,repo,config=setup(label,control)
-    notes='@literal "quoted" \\ $HOME `data`\n'+('λ'*70000)+'\r\n\n'
-    (case/'notes.md').write_bytes(notes.encode())
-    assert_ok(label+' fixture exceeds argument limit',len(notes.encode())>131072)
-    proc,requests=invoke(case,dry=True)
-    assert_ok(label+' dry run admits exact notes without mutation',proc.returncode==0
-              and not any('--post' in r or '--method' in r for r in requests)
-              and not (case/'state').exists())
-    flags=['--notes-file',str(case/'notes.md'),'--no-dispatch']
-    proc,requests=invoke(case,flags+['--draft'])
-    assert_ok(label+' creates recoverable draft',proc.returncode==0)
-    remote=json.loads((case/'remote.json').read_text())
-    body=remote['body']; prefix=notes+'\n\n<!-- dsr-source-only-create:'
-    assert_ok(label+' preserves exact reviewed bytes',body.startswith(prefix)
-              and re.fullmatch(r'[0-9a-f]{64} -->',body[len(prefix):]) is not None
-              and remote['draft'] is True and remote['assets']==[])
-    receipts=list((case/'state'/'source-only').glob('*.json.*'))
-    assert_ok(label+' retains private metadata',len(receipts)==1
-              and json.loads(receipts[0].read_text())['metadata']['body']==body
-              and receipts[0].stat().st_mode&0o777==0o600)
-    original=receipts[0]; original_bytes=original.read_bytes()
-    proc,requests=invoke(case,flags+['--resume-receipt',str(original),'--publish-draft'])
-    remote=json.loads((case/'remote.json').read_text())
-    assert_ok(label+' promotes without recreating draft or changing custody',proc.returncode==0
-              and remote['draft'] is False and remote['body']==body and original.read_bytes()==original_bytes
-              and sum('--post' in r for r in requests)==1)
-    previous=len(requests)
-    (case/'notes.md').write_bytes(notes.encode()+b'changed reviewed notes')
-    proc,requests=invoke(case,flags+['--resume-receipt',str(original)])
-    assert_ok(label+' refuses changed notes before mutation',proc.returncode==4
-              and not any('--post' in r or '--method' in r for r in requests[previous:])
-              and original.read_bytes()==original_bytes)
-
-case,repo,config=setup('draft'); proc,requests=invoke(case,['--notes-file',str(case/'notes.md'),'--no-dispatch','--draft','--prerelease'])
-assert_ok('requested draft stays draft',proc.returncode==0 and json.loads((case/'remote.json').read_text())['draft'] is True)
-assert_ok('requested prerelease retained',json.loads((case/'remote.json').read_text())['prerelease'] is True)
-assert_ok('requested draft has no PATCH',not any('--method' in r for r in requests))
-case,repo,config=setup('dry-run'); proc,requests=invoke(case,dry=True)
-assert_ok('dry-run admitted',proc.returncode==0)
-assert_ok('dry-run no mutation/receipt',not any('--post' in r or '--method' in r for r in requests) and not (case/'state').exists())
-
-case,repo,config=setup('delayed-visibility',{'delay_created':2}); proc,requests=invoke(case)
-assert_ok('delayed visibility reconciles',proc.returncode==0)
-assert_ok('delayed visibility creates once',sum('--post' in r for r in requests)==1)
-
 resume_labels=('resume','resume-legacy','resume-draft','resume-dry-run','resume-notes',
                'resume-config','resume-registry','resume-tag','resume-mode','resume-symlink',
                'resume-hardlink','resume-outside','resume-schema','resume-nonce',
@@ -512,11 +440,87 @@ def prepare_resume(label):
     first,requests=invoke(case,initial_flags)
     return case,repo,config,initial_flags,first,requests
 
-# Only independent initial HTTP-visibility waits run concurrently. Every case
-# still has its own real Git/config/state tree, complete original command and
-# timeout. All assertions and subsequent recovery mutations remain sequential.
+
+if os.environ.get('DSR_TEST_SOURCE_ONLY_AUTOMATION_ONLY') == '1':
+    test_removed_source_only_release()
+    print(json.dumps({'passed':True,'checks':checks,'fixtures':str(work)}),flush=True)
+    raise SystemExit(0)
+
+if os.environ.get('DSR_TEST_SOURCE_ONLY_INTERRUPTION_ONLY')=='1':
+    test_source_only_interruptions()
+    print(json.dumps({'passed':True,'checks':checks,'fixtures':str(work)}),flush=True)
+    raise SystemExit(0)
+
+# Two workers prepare independent initial HTTP-visibility failures with their
+# own Git/config/state trees and unchanged command deadlines. The main thread
+# runs the independent initial cases during those real waits and remains the
+# sole owner of assertions and counters. Join before any recovery/environment
+# mutations, including the later PYTHONOPTIMIZE probe.
 with ThreadPoolExecutor(max_workers=2) as pool:
-    prepared_resumes=dict(zip(resume_labels,pool.map(prepare_resume,resume_labels)))
+    pending_resumes={label:pool.submit(prepare_resume,label) for label in resume_labels}
+    test_removed_source_only_release()
+    test_source_only_interruptions(smoke=True)
+
+    for label,control in [('publish',{}),('lost-post',{'lost_post':True}),('lost-patch',{'lost_patch':True}),('annotated-remote',{'annotated_remote':True})]:
+        case,repo,config=setup(label,control); proc,requests=invoke(case)
+        assert_ok(label+' terminal success',proc.returncode==0)
+        remote=json.loads((case/'remote.json').read_text())
+        assert_ok(label+' exact multiline notes',remote['body'].startswith((case/'notes.md').read_text()+'\n\n<!-- dsr-source-only-create:'))
+        assert_ok(label+' verified publication',remote['draft'] is False and remote['assets']==[])
+        receipts=list((case/'state'/'source-only').glob('*.json.*'))
+        assert_ok(label+' separate source receipt',len(receipts)==1 and json.loads(receipts[0].read_text())['publication_mode']=='source-only')
+        assert_ok(label+' authoritative inventory observed',sum('/assets?' in r[0] for r in requests)>=2)
+
+    # The public input admits reviewed notes up to 1 MiB. Exercise a real file
+    # whose UTF-8 bytes exceed exec's 128 KiB argument limit, including literal
+    # shell syntax, CRLF and trailing newlines. Git/config/custody remain real.
+    for label,control in [('large-notes',{}),('large-notes-lost-post',{'lost_post':True})]:
+        case,repo,config=setup(label,control)
+        notes='@literal "quoted" \\ $HOME `data`\n'+('λ'*70000)+'\r\n\n'
+        (case/'notes.md').write_bytes(notes.encode())
+        assert_ok(label+' fixture exceeds argument limit',len(notes.encode())>131072)
+        proc,requests=invoke(case,dry=True)
+        assert_ok(label+' dry run admits exact notes without mutation',proc.returncode==0
+                  and not any('--post' in r or '--method' in r for r in requests)
+                  and not (case/'state').exists())
+        flags=['--notes-file',str(case/'notes.md'),'--no-dispatch']
+        proc,requests=invoke(case,flags+['--draft'])
+        assert_ok(label+' creates recoverable draft',proc.returncode==0)
+        remote=json.loads((case/'remote.json').read_text())
+        body=remote['body']; prefix=notes+'\n\n<!-- dsr-source-only-create:'
+        assert_ok(label+' preserves exact reviewed bytes',body.startswith(prefix)
+                  and re.fullmatch(r'[0-9a-f]{64} -->',body[len(prefix):]) is not None
+                  and remote['draft'] is True and remote['assets']==[])
+        receipts=list((case/'state'/'source-only').glob('*.json.*'))
+        assert_ok(label+' retains private metadata',len(receipts)==1
+                  and json.loads(receipts[0].read_text())['metadata']['body']==body
+                  and receipts[0].stat().st_mode&0o777==0o600)
+        original=receipts[0]; original_bytes=original.read_bytes()
+        proc,requests=invoke(case,flags+['--resume-receipt',str(original),'--publish-draft'])
+        remote=json.loads((case/'remote.json').read_text())
+        assert_ok(label+' promotes without recreating draft or changing custody',proc.returncode==0
+                  and remote['draft'] is False and remote['body']==body and original.read_bytes()==original_bytes
+                  and sum('--post' in r for r in requests)==1)
+        previous=len(requests)
+        (case/'notes.md').write_bytes(notes.encode()+b'changed reviewed notes')
+        proc,requests=invoke(case,flags+['--resume-receipt',str(original)])
+        assert_ok(label+' refuses changed notes before mutation',proc.returncode==4
+                  and not any('--post' in r or '--method' in r for r in requests[previous:])
+                  and original.read_bytes()==original_bytes)
+
+    case,repo,config=setup('draft'); proc,requests=invoke(case,['--notes-file',str(case/'notes.md'),'--no-dispatch','--draft','--prerelease'])
+    assert_ok('requested draft stays draft',proc.returncode==0 and json.loads((case/'remote.json').read_text())['draft'] is True)
+    assert_ok('requested prerelease retained',json.loads((case/'remote.json').read_text())['prerelease'] is True)
+    assert_ok('requested draft has no PATCH',not any('--method' in r for r in requests))
+    case,repo,config=setup('dry-run'); proc,requests=invoke(case,dry=True)
+    assert_ok('dry-run admitted',proc.returncode==0)
+    assert_ok('dry-run no mutation/receipt',not any('--post' in r or '--method' in r for r in requests) and not (case/'state').exists())
+
+    case,repo,config=setup('delayed-visibility',{'delay_created':2}); proc,requests=invoke(case)
+    assert_ok('delayed visibility reconciles',proc.returncode==0)
+    assert_ok('delayed visibility creates once',sum('--post' in r for r in requests)==1)
+
+    prepared_resumes={label:future.result() for label,future in pending_resumes.items()}
 
 for label in resume_labels:
     case,repo,config,initial_flags,first,requests=prepared_resumes[label]
