@@ -2244,7 +2244,7 @@ _isb_source_committed_file() {
 # eventual Go invocation will use. Never inspect an ambient parent workspace.
 # Go itself still parses the complete file after a compiler is available.
 _isb_go_requirements() (
-    local root="$1" tree="$2" cursor="$2" relative selected=''
+    local root="$1" tree="$2" cursor="$2" relative selected='' module=''
     relative="${tree#"$root"/}"; [[ "$tree" != "$root" ]] || relative=.
     _isb_go_directory "$root" "$root" "$relative" >/dev/null 2>&1 || {
         _isb_log 'Go build directory escapes the fetched checkout'; return 4;
@@ -2254,10 +2254,14 @@ _isb_go_requirements() (
             selected="$cursor/go.work"
             break
         fi
+        if [[ -z "$module" && ( -e "$cursor/go.mod" || -L "$cursor/go.mod" ) ]]; then
+            module="$cursor/go.mod"
+        fi
         [[ "$cursor" != "$root" ]] || break
         cursor="${cursor%/*}"
     done
-    [[ -n "$selected" ]] || selected="$tree/go.mod"
+    [[ -n "$selected" ]] || selected="$module"
+    [[ -n "$selected" ]] || { _isb_log 'No go.work or go.mod within the fetched checkout'; return 4; }
     _isb_source_committed_file "$root" "$selected" >/dev/null || {
         _isb_log "The selected ${selected##*/} must be an unchanged committed regular file"; return 4;
     }
@@ -2299,8 +2303,8 @@ _isb_go_context() (
         documents+=("$output/go-workspace.log"); scopes+=("$work_dir")
     fi
     if [[ -z "$work" ]]; then
-        module_roots=("$tree")
-        work_dir="$tree"
+        work_dir="${requirements%/*}"
+        module_roots=("$work_dir")
     elif [[ -e "$work.sum" || -L "$work.sum" ]]; then
         _isb_source_committed_file "$root" "$work.sum" >/dev/null || {
             _isb_log 'go.work.sum must be an unchanged committed regular file'; return 4;
@@ -2343,7 +2347,9 @@ _isb_go_context() (
         if [[ -z "$work" ]]; then
             # Preserve standalone module vendoring, including legacy vendor
             # directories without a modules.txt when Go itself admits them.
-            [[ ! -e "$document" ]] || _isb_source_committed_file "$root" "$document" >/dev/null || return 4
+            if [[ -e "$document" ]]; then
+                vendor_hash=$(_isb_source_committed_file "$root" "$document") || return 4
+            fi
             vendor=true; mod=vendor
         elif [[ -f "$document" ]] && head -c 512 "$document" | jq -eRs '
             split("\n")[0] | if startswith("## ") then .[3:] | split(";") |
@@ -2427,9 +2433,11 @@ _isb_go_context() (
     jq -nc --arg work "${work:-off}" --arg path "$relative" --arg hash "$work_hash" --arg mod "$mod" \
         --argjson vendor "$vendor" --arg vendor_hash "$vendor_hash" --slurpfile modules "$output/go-modules.jsonl" \
         --slurpfile replacements "$output/go-replacements.jsonl" \
-        '{gowork:$work,mod:$mod,go_workspace:(if $work == "off" then null else
-          {path:$path,sha256:$hash,modules:$modules,local_replacements:$replacements,vendor:$vendor} +
-          (if $vendor then {vendor_modules_sha256:$vendor_hash} else {} end) end)}' \
+        '({local_replacements:$replacements,vendor:$vendor} +
+          (if $vendor_hash != "" then {vendor_modules_sha256:$vendor_hash} else {} end)) as $evidence |
+         {gowork:$work,mod:$mod} +
+          (if $work == "off" then {go_module:($modules[0] + $evidence)}
+           else {go_workspace:({path:$path,sha256:$hash,modules:$modules} + $evidence)} end)' \
         > "$output/go-context.json"
 )
 
@@ -2516,9 +2524,9 @@ _isb_bun_context() (
 # and fingerprints before admitting the complete family into our own staging tree.
 # This establishes delivery identity, not remote source/compiler attestation.
 _isb_rch_cargo_outputs() (
-    local tree="$1" output="$2" host="$3" limit="$4"
-    shift 4
-    python3 -I - "$tree" "${_ISB_CHECKOUT_ROOT:-$tree}" "$output" "$host" "$limit" "$@" <<'PY'
+    local tree="$1" output="$2" host="$3" limit="$4" provider_digest="$5"
+    shift 5
+    python3 -I - "$tree" "${_ISB_CHECKOUT_ROOT:-$tree}" "$output" "$host" "$limit" "$provider_digest" "$@" <<'PY'
 import copy
 import hashlib
 import json
@@ -2529,7 +2537,7 @@ import stat
 import subprocess
 import sys
 
-tree, checkout, output, host, limit, *names = sys.argv[1:]
+tree, checkout, output, host, limit, provider_digest, *names = sys.argv[1:]
 limit = int(limit)
 MAX_RECEIPT = 64 * 1024 * 1024  # RCH MAX_CARGO_OUTPUT_RECEIPT_BYTES
 MAX_PAYLOAD = 4 * 1024 * 1024 * 1024
@@ -2679,6 +2687,15 @@ def revalidate():
 
 try:
     require(names and len(set(names)) == len(names), "invalid requested executable family")
+    # Local Cargo package IDs contain local paths; worker IDs contain worker
+    # paths. Match the projected manifest and entry to the selected target.
+    # Bind the metadata bytes to the admission that preceded remote execution.
+    admitted = None
+    if provider_digest:
+        context = b"".join(File(output + "/cargo-sources.json", MAX_RECEIPT, True).chunks())
+        require(hashlib.sha256(context).hexdigest() == provider_digest, "Cargo provider selection changed")
+        admitted = {(p["name"], p["manifest_path"], p["src_path"])
+                    for p in json.loads(context, object_pairs_hook=unique_object)["providers"]}
     target_root = str(path(output) / "target")
     caller_records = selected(records(File(output + "/build.log", 3 * MAX_RECEIPT)))
     receipt = caller_records[0].get("rch", {}).get("receipt")
@@ -2745,6 +2762,8 @@ try:
             File(new, MAX_PAYLOAD, True)
             projections.append((old, new))
         require(path(record["manifest_path"]).name == "Cargo.toml", "invalid projected Cargo manifest")
+        require(admitted is None or (name, record["manifest_path"], record["target"]["src_path"]) in admitted,
+                "delivered executable differs from the admitted Cargo provider")
         expected["manifest_path"] = record["manifest_path"]
         expected["target"]["src_path"] = record["target"]["src_path"]
         expected["rch"] = extension
@@ -3012,16 +3031,19 @@ _isb_compile() (
                 cargo_names+=("$cargo_name")
                 targets+=("$output/target/$host/release/$name")
             done
-            local source_context=/dev/null requested_names
-            if ! $rch_delivery && [[ -n "${_ISB_CHECKOUT_ROOT:-}" ]]; then
+            local source_context=/dev/null requested_names provider_digest=''
+            if [[ -n "${_ISB_CHECKOUT_ROOT:-}" ]]; then
                 requested_names=$(printf '%s\n' "${cargo_names[@]}" | jq -Rsc 'split("\n")[:-1]') || return 1
                 _isb_cargo_source_context "$_ISB_CHECKOUT_ROOT" "$tree" "$output" "$limit" \
                     "$package" "$windows_paths" "$requested_names" || return $?
                 source_context="$output/cargo-sources.json"
+                if $rch_delivery; then
+                    provider_digest=$(_isb_sha256 "$source_context") || return 6
+                fi
             fi
             _isb_run "$limit" "$output/build.log" "${cargo_command[@]}" "${args[@]}" || { status=$?; [[ $status == 5 ]] && return 5; return 6; }
             if $rch_delivery; then
-                delivered_paths=$(_isb_rch_cargo_outputs "$tree" "$output" "$host" "$limit" "${binaries[@]}") || return $?
+                delivered_paths=$(_isb_rch_cargo_outputs "$tree" "$output" "$host" "$limit" "$provider_digest" "${binaries[@]}") || return $?
                 targets=()
                 while IFS= read -r target; do targets+=("$target"); done <<< "$delivered_paths"
             else
@@ -3068,7 +3090,7 @@ _isb_compile() (
             export GOENV=off GOWORK=off GOTOOLCHAIN=local GOFLAGS='' GO111MODULE=on GOTELEMETRY=off
             local go_requirements
             go_requirements=$(_isb_go_requirements "${_ISB_CHECKOUT_ROOT:-$tree}" "$tree") || return $?
-            _isb_prepare_toolchain "$language" "$tree" "$output" "$limit" "$go_requirements" || return $?
+            _isb_prepare_toolchain "$language" "${go_requirements%/*}" "$output" "$limit" "$go_requirements" || return $?
             # Build for this installer host, not an inherited cross target.
             export GOOS='' GOARCH=''
             _isb_run "$limit" "$output/compiler.log" go version || { status=$?; [[ $status == 5 ]] && return 5; return 6; }
@@ -3347,6 +3369,7 @@ install_source_build() (
             cargo_no_default_features:$cargo_no_default_features} else {} end) +
           (if $toolchain == null then {} else {toolchain:$toolchain} end) +
           (if $go_context[0].go_workspace == null then {} else {go_workspace:$go_context[0].go_workspace} end) +
+          (if $go_context[0].go_module == null then {} else {go_module:$go_context[0].go_module} end) +
           ($bun_context[0] // {}) +
           (if $rch_context[0] == null then {} else {rch_delivery:($rch_context[0] + {local_rustc_probe:$compiler})} end) +
           (if ($submodules | length) == 0 then {} else {submodules:$submodules} end)' <<< "$_ISB_SOURCE_GRAPH") || return 1
