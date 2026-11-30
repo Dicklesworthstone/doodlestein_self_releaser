@@ -641,11 +641,13 @@ explicit source mode below for language requirements and retained diagnostics.
 
 A generated installer for `language: rust`, `language: go`, `language: bun` or
 `language: typescript` can build and install its complete configured executable
-family using **existing Git and compiler installations**:
+family using **existing Git and compiler installations**, with a separate private
+Go bootstrap available by explicit consent:
 
 ```powershell
 .\install.ps1 -FromSource -SourceRef refs/tags/v1.2.3 -Yes -Json
 .\install.ps1 -FromSource -SourceRef 0123456789abcdef0123456789abcdef01234567 -SourceTimeout 1800 -Yes
+.\install.ps1 -FromSource -SourceRef refs/tags/v1.2.3 -InstallToolchain -Yes
 ```
 
 Replace the example commit with the intended full source SHA. `-SourceRef`
@@ -750,12 +752,59 @@ code under the caller's account. It is separate from release acquisition:
 release checksum or signature never invokes it. `-Yes` only permits replacement;
 it does not select source execution. Other language configurations continue to
 generate normal release installers but have no Windows source route.
-The installer does not provision compilers or native dependencies. For Go it forces
+Without `-InstallToolchain`, the installer does not provision a compiler. The
+option supports Go only and requires `-FromSource` or `-AllowSourceBuild`;
+Rust/Bun policies and recovery reject it. Git and native dependencies must
+already be available. For Go the installer forces
 `GOTOOLCHAIN=local`, disables user Go configuration and workspace selection,
 clears inherited Go flags, and builds for the detected Windows architecture.
 Go uses readonly module resolution, or the selected project's vendor directory.
 Normal dependency/cache settings otherwise apply; this is not a hermetic build
 or a pinned compiler/dependency authentication contract.
+
+#### Private Go compiler on Windows
+
+`-InstallToolchain` reuses installed Go when its released version satisfies the
+nearest committed `go.work` or `go.mod`. The probe runs outside source and
+ambient workspaces with user Go configuration and automatic compiler downloads
+disabled. A numeric `toolchain` preference raises, but never lowers, the
+mandatory `go` requirement. Missing `go` directives retain Go's defaults of
+1.18 for workspaces and 1.16 for modules. Duplicate, malformed or uncommitted
+requirements are refused before downloading anything; a cancelled or timed-out
+installed-compiler probe remains terminal.
+
+If Go is absent, unsuitable or unavailable, the installer reads the official
+HTTPS release inventory. An exact patch stays exact; a minor-only version
+selects the newest stable patch in that minor. The selected release must contain
+exactly one matching Windows amd64, arm64 or 386 ZIP with a valid size and
+SHA-256. Missing distributions fail explicitly. These upstream HTTPS checks
+trust Go's official metadata; they do not turn source compilation into an
+authenticated application release.
+
+The downloader uses no GitHub credentials and permits only the selected
+`go.dev/dl/` URL and its matching `dl.google.com/go/` archive redirect. Metadata
+is capped at 8 MiB, the compressed archive at 1 GiB, and extraction at 4 GiB and
+100000 entries. The complete-transfer timeout includes redirects and body
+reads. All ZIP members are admitted before extraction: paths must remain under
+`go/`, with no links, special entries, duplicates, case collisions or conflicting
+file/directory paths. The held archive stream is hashed before extraction;
+the resulting `go.exe` must have the selected PE architecture and report the
+exact selected version before compiling the application.
+
+The private compiler, `GOROOT`, `GOPATH` and `GOCACHE` remain inside the source
+attempt. Overrides apply only to child processes, preserving the caller's
+environment and global tools. Existing source, package, executable-family and
+installation transaction checks still apply. Failures retain diagnostics and
+leave installed application executables unchanged.
+
+Successful bootstrap adds a `toolchain` object to the unsigned source receipt.
+It includes the controlling requirement file's relative path and SHA-256,
+requested and observed compiler versions, platform, official archive URL,
+archive SHA-256 and size, and the extracted compiler executable's SHA-256.
+Reusing installed Go creates no bootstrap receipt and performs no compiler
+download.
+
+#### Source pinning and receipts
 
 Source fetches use HTTPS Git at the configured GitHub repository. Private fetches
 use the same token priority as release downloads, supplied through a

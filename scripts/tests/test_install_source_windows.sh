@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Genuine generated source installation: real Git pins, Rust/Go/Bun Windows PE
 # families, retained receipts and the ordinary installation transaction. The
-# portable fixture adapts host detection and Git/HTTP transport only; it does
-# not claim live GitHub, native Windows ACL/NTFS or Windows process acceptance.
+# portable fixture adapts host detection and Git/HTTP transport. The bootstrap
+# lane also labels its Windows SDK execution adapter explicitly; no lane claims
+# live GitHub, native Windows ACL/NTFS or Windows process acceptance.
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -421,6 +422,8 @@ fi
 dependencies=(pwsh git go cargo rustc minisign python3 jq yq)
 if [[ " $* " == *' --bun-only '* || " $* " == *' --bun-workspaces-only '* ]]; then
     dependencies=(pwsh git bun minisign python3 jq yq)
+elif [[ " $* " == *' --go-bootstrap-only '* ]]; then
+    dependencies=(pwsh git go python3 jq yq)
 elif [[ " $* " == *' --freshness-only '* || " $* " == *' --fallback-only '* || " $* " == *' --acquisition-errors-only '* || " $* " == *' --freshness-deadline-only '* || " $* " == *' --go-only '* || " $* " == *' --go-workspace-only '* || " $* " == *' --go-modules-only '* || " $* " == *' --submodules-only '* || " $* " == *' --symlinks-only '* ]]; then
     dependencies=(pwsh git go minisign python3 jq yq)
 fi
@@ -440,6 +443,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -454,6 +458,7 @@ arguments.add_argument("--rust-baseline-project", type=Path, help="Frozen checko
 arguments.add_argument("--workspace-baseline-project", type=Path, help="Frozen checkout before committed Go workspace support")
 arguments.add_argument("--go-workspace-only", action="store_true", help="Run the generated Go workspace caller regression")
 arguments.add_argument("--go-modules-only", action="store_true", help="Run ordinary Go module source-custody and vendoring controls")
+arguments.add_argument("--go-bootstrap-only", action="store_true", help="Run explicit private Go compiler acquisition and source activation controls")
 arguments.add_argument("--submodules-only", action="store_true", help="Run recursive pinned Git submodule source installation controls")
 arguments.add_argument("--submodule-baseline-project", type=Path, help="Frozen checkout before Windows source submodule support")
 arguments.add_argument("--symlinks-only", action="store_true", help="Run authenticated tracked-link materialization controls")
@@ -479,7 +484,7 @@ for key, value in {
     "DSR_CONFIG_DIR": root / "config", "DSR_STATE_DIR": root / "state",
     "DSR_CACHE_DIR": root / "dsr-cache", "DSR_INSTALLER_DIR": root / "generated",
     "XDG_CONFIG_HOME": root / "xdg-config", "XDG_CACHE_HOME": root / "xdg-cache",
-    "XDG_STATE_HOME": root / "xdg-state", "CI": "1", "GOTOOLCHAIN": "local",
+    "XDG_STATE_HOME": root / "xdg-state", "CI": "1", "GOTOOLCHAIN": "local", "POWERSHELL_TELEMETRY_OPTOUT": "1",
 }.items():
     env[key] = str(value)
 for key in ("DSR_GH_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "DSR_REPOS_FILE"):
@@ -553,8 +558,10 @@ required(["git", "-C", upstream, "tag", "-a", "v1.2.3", "-m", "Annotated source 
 required(["git", "-C", upstream, "add", "."], "git-add-v2")
 required(["git", "-C", upstream, "commit", "--quiet", "-m", "Advance source HEAD"], "git-commit-v2")
 second_commit = required(["git", "-C", upstream, "rev-parse", "HEAD"], "git-pin-v2")
-required(["minisign", "-G", "-W", "-p", root / "key.pub", "-s", root / "key.sec"], "keygen")
-public_key = (root / "key.pub").read_text().splitlines()[-1]
+public_key = ''
+if not options.go_bootstrap_only:
+    required(["minisign", "-G", "-W", "-p", root / "key.pub", "-s", root / "key.sec"], "keygen")
+    public_key = (root / "key.pub").read_text().splitlines()[-1]
 
 
 def config(tool="source-demo", **changes):
@@ -634,12 +641,31 @@ if (Get-Command Invoke-DsrSourceGit -ErrorAction SilentlyContinue) {
         [IO.File]::AppendAllText($script:Fixture.commands, ((@{ executable = $Executable; arguments = @($Arguments); directory = $Directory;
             go_environment = @{ GOWORK = $Environment['GOWORK']; GOENV = $Environment['GOENV'];
                 GOFLAGS = $Environment['GOFLAGS']; GO111MODULE = $Environment['GO111MODULE'];
-                GOTOOLCHAIN = $Environment['GOTOOLCHAIN'] };
+                GOTOOLCHAIN = $Environment['GOTOOLCHAIN']; GOROOT = $Environment['GOROOT'];
+                GOPATH = $Environment['GOPATH']; GOCACHE = $Environment['GOCACHE'] };
             bun_environment = @{ NODE_OPTIONS = $Environment['NODE_OPTIONS']; BUN_OPTIONS = $Environment['BUN_OPTIONS'] }
             git_authorization_sha256 = $(if ($Environment['DSR_INSTALLER_GIT_AUTHORIZATION']) {
                 Get-DsrBytesHash ([Text.Encoding]::UTF8.GetBytes($Environment['DSR_INSTALLER_GIT_AUTHORIZATION']))
             } else { '' })
         } | ConvertTo-Json -Compress) + "`n"))
+        if ($script:Fixture.Contains('bootstrap_installed_identity') -and [IO.Path]::GetFileName($Log) -ceq 'go-installed') {
+            return $script:Fixture.bootstrap_installed_identity
+        }
+        if ($script:Fixture.Contains('bootstrap_host_go') -and $Executable.Replace('\', '/').EndsWith('/toolchain/go/bin/go.exe', [StringComparison]::Ordinal)) {
+            # Explicit portable compiler boundary: the downloaded fixture is a
+            # genuine Windows PE, but Linux cannot execute it. Real host Go
+            # compiles the Windows family after production admission. This
+            # does not claim native execution of the downloaded Windows SDK.
+            if ($Arguments.Count -eq 1 -and $Arguments[0] -ceq 'version') {
+                return 'go version ' + $script:Fixture.bootstrap_version + ' ' + $script:Fixture.platform
+            }
+            $PSBoundParameters.Executable = $script:Fixture.bootstrap_host_go
+            $adapted = @{}
+            foreach ($name in $Environment.Keys) { $adapted[$name] = $Environment[$name] }
+            $adapted.GOROOT = $script:Fixture.bootstrap_host_root
+            $adapted.GOCACHE = $script:Fixture.bootstrap_host_cache
+            $PSBoundParameters.Environment = $adapted
+        }
         $result = & $script:RealSourceCommand @PSBoundParameters
         if ($script:Fixture.Contains('mutate_checkout_member') -and -not $script:MutatedCheckout -and
             'checkout' -cin $Arguments) {
@@ -868,6 +894,37 @@ if ($fixture.Contains('move_fault') -and $fixture.move_fault) {
     }
 }
 if ($fixture.Contains('without_tools') -and $fixture.without_tools) { $env:PATH = '' }
+if ($fixture.Contains('bootstrap_controls') -or $fixture.Contains('bootstrap_missing') -or $fixture.Contains('bootstrap_host_go')) {
+    function Get-Command {
+        [CmdletBinding()]
+        param([string]$Name, [Management.Automation.CommandTypes]$CommandType)
+        if ($Name -ceq 'go' -and $script:Fixture.Contains('bootstrap_missing') -and $script:Fixture.bootstrap_missing) { return }
+        Microsoft.PowerShell.Core\Get-Command @PSBoundParameters
+    }
+}
+if ($fixture.Contains('bootstrap_controls')) {
+    $results = [Collections.Generic.List[object]]::new()
+    foreach ($probe in $fixture.bootstrap_controls) {
+        $value = $null
+        $code = 0
+        try {
+            switch ($probe.kind) {
+                'requirement' { $value = Get-DsrGoBootstrapRequirement $probe.source $probe.build_root $probe.files }
+                'distribution' { $value = Select-DsrGoBootstrapDistribution (ConvertFrom-DsrJson (Read-DsrTextFile $probe.metadata)) $probe.requested $probe.platform }
+                'archive' { $value = Expand-DsrGoBootstrapArchive $probe.archive $probe.destination 10 $probe.sha256 $probe.size }
+                'download' { Invoke-DsrGoBootstrapDownload $probe.url $probe.destination $probe.limit 1 }
+                'compiler' { $value = Select-DsrGoSourceCompiler $probe.installed $probe.requirement $probe.platform $probe.work $probe.logs 10 }
+                default { throw 'Unknown Go bootstrap fixture probe' }
+            }
+        } catch {
+            $code = if ($_.Exception.Data.Contains('DsrExitCode')) { [int]$_.Exception.Data['DsrExitCode'] } else { 7 }
+            $value = $_.Exception.Message
+        }
+        $results.Add(@{ name = $probe.name; exit_code = $code; value = $value })
+    }
+    [Console]::Out.WriteLine((ConvertTo-Json -InputObject @($results.ToArray()) -Depth 12 -Compress))
+    exit 0
+}
 if ($fixture.Contains('pipe_probe')) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $code = 0
@@ -961,6 +1018,243 @@ def calls(fixture):
 def no_http(fixture):
     path = Path(fixture["requests"])
     return not path.exists() or not path.read_bytes()
+
+
+def test_go_bootstrap():
+    # The network handler and Windows compiler execution are explicit fixture
+    # boundaries. Metadata parsing, transfer limits, checksum/ZIP admission,
+    # source pins, real Go-to-PE compilation and activation remain production.
+    go = shutil.which('go')
+    host_root = required([go, 'env', 'GOROOT'], 'bootstrap-host-root')
+    host_cache = required([go, 'env', 'GOCACHE'], 'bootstrap-host-cache')
+    pe = root / 'bootstrap-fixture.exe'
+    required([go, 'build', '-trimpath', '-o', pe, upstream / 'project/apps/primary/main.go'],
+             'bootstrap-pe', extra={'GOOS': 'windows', 'GOARCH': 'amd64', 'GOENV': 'off',
+                                     'GOWORK': 'off', 'GOFLAGS': '', 'CGO_ENABLED': '0'})
+    version = 'go1.22.12'
+    filename = version + '.windows-amd64.zip'
+    official = 'https://go.dev/dl/' + filename
+    mirror = 'https://dl.google.com/go/' + filename
+    metadata_url = 'https://go.dev/dl/?mode=json&include=all'
+    archive = root / filename
+    with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as package:
+        package.write(pe, 'go/bin/go.exe')
+        package.writestr('go/VERSION', version + '\n')
+        package.writestr('go/.gitattributes', '*.go text\n')
+        package.writestr('go/test/space name.txt', 'ordinary SDK filename\n')
+    release = {'version': version, 'stable': True, 'files': [
+        {'filename': filename, 'os': 'windows', 'arch': 'amd64', 'kind': 'archive',
+         'sha256': digest(archive), 'size': archive.stat().st_size}]}
+    metadata = root / 'bootstrap-releases.json'
+    metadata.write_text(json.dumps([release]))
+    downloads = {metadata_url: str(metadata), mirror: str(archive)}
+    adapter = dict(http_client_fixture=True, bootstrap_host_go=go,
+                   bootstrap_host_root=host_root, bootstrap_host_cache=host_cache,
+                   bootstrap_version=version, downloads=downloads, redirects={official: mirror})
+    matrix = []
+    expected = {}
+
+    def probe(name, kind, code=0, **values):
+        matrix.append(dict(name=name, kind=kind, **values))
+        expected[name] = code
+
+    def manifest(name, text, work=None, tracked=True):
+        source = root / ('bootstrap-requirement-' + name)
+        build = source / 'nested/app'
+        build.mkdir(parents=True)
+        (source / 'nested/go.mod').write_text(text)
+        files = ['nested/go.mod'] if tracked else []
+        if work is not None:
+            (source / 'go.work').write_text(work)
+            files.append('go.work')
+        return dict(source=str(source), build_root=str(build), files=files)
+
+    probe('nearest-module', 'requirement', **manifest('module', 'module example.invalid/app\ngo 1.22\n'))
+    probe('workspace-toolchain', 'requirement', **manifest('workspace', 'module example.invalid/app\ngo 1.21\n',
+          'go 1.22\ntoolchain go1.24.6 // exact preference\nuse ./nested\n'))
+    probe('minimum-wins', 'requirement', **manifest('minimum', 'go 1.24.6\ntoolchain go1.23.9\n'))
+    probe('implicit-module', 'requirement', **manifest('implicit', 'module example.invalid/app\n'))
+    probe('duplicate-directive', 'requirement', 4, **manifest('duplicate', 'go 1.22\ngo 1.23\n'))
+    probe('custom-toolchain', 'requirement', 4, **manifest('custom', 'go 1.22\ntoolchain go1.22.12-custom\n'))
+    probe('untracked-directive', 'requirement', 4, **manifest('untracked', 'go 1.22\n', tracked=False))
+
+    def inventory(name, document, requested='go1.22', code=0, platform='windows/amd64'):
+        path = root / ('bootstrap-inventory-' + name + '.json')
+        path.write_text(json.dumps(document))
+        probe(name, 'distribution', code, metadata=str(path), requested=requested, platform=platform)
+
+    older = copy.deepcopy(release)
+    older['version'] = 'go1.22.11'
+    older['files'][0]['filename'] = 'go1.22.11.windows-amd64.zip'
+    inventory('latest-stable-minor', [older, release])
+    inventory('exact-patch', [older, release], requested='go1.22.11')
+    inventory('missing-exact-patch', [release], requested='go1.22.10', code=7)
+    inventory('duplicate-version', [release, release], code=7)
+    repeated = copy.deepcopy(release)
+    repeated['files'] *= 2
+    inventory('duplicate-archive', [repeated], code=7)
+    malformed = copy.deepcopy(release)
+    malformed['files'][0]['sha256'] = 'not-a-checksum'
+    inventory('invalid-checksum-metadata', [malformed], code=7)
+    malformed = copy.deepcopy(release)
+    malformed['files'][0]['size'] = 1073741825
+    inventory('oversize-metadata', [malformed], code=7)
+    inventory('wrong-architecture', [release], code=7, platform='windows/arm64')
+
+    def archive_probe(name, member=None, kind='file', wrong_hash=False):
+        selected = archive
+        if member:
+            selected = root / ('bootstrap-archive-' + name + '.zip')
+            with zipfile.ZipFile(selected, 'w', zipfile.ZIP_DEFLATED) as package:
+                package.write(pe, 'go/bin/go.exe')
+                info = zipfile.ZipInfo(member)
+                if kind == 'symlink':
+                    info.create_system = 3
+                    info.external_attr = 0o120777 << 16
+                package.writestr(info, 'untrusted member')
+        destination = root / ('bootstrap-extract-' + name)
+        destination.mkdir(mode=0o700)
+        probe(name, 'archive', 7 if member or wrong_hash else 0, archive=str(selected),
+              destination=str(destination), sha256='0' * 64 if wrong_hash else digest(selected), size=selected.stat().st_size)
+
+    archive_probe('complete-valid-sdk')
+    archive_probe('checksum-mismatch', wrong_hash=True)
+    archive_probe('archive-traversal', 'go/../../escape.exe')
+    archive_probe('archive-outside-root', 'outside.exe')
+    archive_probe('archive-case-collision', 'go/bin/GO.exe')
+    archive_probe('archive-parent-file', 'go/bin')
+    archive_probe('archive-link', 'go/bin/link.exe', kind='symlink')
+    old_work = root / 'bootstrap-old-compiler'
+    old_work.mkdir(mode=0o700)
+    (old_work / 'logs').mkdir(mode=0o700)
+    probe('older-installed-compiler', 'compiler', installed=go, platform='windows/amd64',
+          requirement={'path': 'project/go.mod', 'sha256': 'a' * 64, 'requested_version': 'go1.22'},
+          work=str(old_work), logs=str(old_work / 'logs'))
+
+    transfer = []
+    transport_downloads = {metadata_url: str(metadata), mirror: str(archive)}
+    transport_redirects = {official: mirror}
+    transport_failures = {}
+    for index, (name, target, code) in enumerate([
+            ('reject-http-redirect', 'http://dl.google.com/go/', 8),
+            ('reject-external-redirect', 'https://example.invalid/', 8),
+            ('reject-other-archive', 'https://dl.google.com/go/different-', 8)]):
+        url = f'https://go.dev/dl/go1.22.{80 + index}.windows-amd64.zip'
+        transport_redirects[url] = target + url.rsplit('/', 1)[-1]
+        transfer.append((name, url, archive.stat().st_size, code))
+    for index, kind in enumerate(('cancel', 'deadline', 'nested-cancel', 'SecureConnectionError', 'network')):
+        url = f'https://go.dev/dl/go1.22.{90 + index}.windows-amd64.zip'
+        transport_failures[url] = kind
+        transfer.append(('transport-' + kind, url, 8388608, 5 if kind in ('cancel', 'deadline', 'nested-cancel') else 8))
+    transfer.extend([('official-mirror', official, archive.stat().st_size, 0),
+                     ('download-limit', metadata_url, 1, 7)])
+    for name, url, limit, code in transfer:
+        probe(name, 'download', code, url=url, limit=limit, destination=str(root / ('bootstrap-transfer-' + name)))
+    controls, rows, fixture = invoke('bootstrap-admission-controls', bootstrap_controls=matrix,
+        http_client_fixture=True, downloads=transport_downloads, redirects=transport_redirects,
+        transport_failures=transport_failures, bootstrap_host_go=go, bootstrap_host_root=host_root,
+        bootstrap_host_cache=host_cache, bootstrap_version=version,
+        bootstrap_installed_identity='go version go1.21.0 windows/amd64',
+        extra={'DSR_GH_TOKEN': 'private-bootstrap-fixture-token'})
+    observed = {row['name']: row for row in rows} if isinstance(rows, list) else {}
+    check('private Go admission matrix completed in the generated runtime', controls.returncode == 0 and len(observed) == len(expected),
+          controls.stderr.decode(errors='replace'))
+    for name, code in expected.items():
+        check('Go bootstrap ' + name, observed.get(name, {}).get('exit_code') == code, str(observed.get(name)))
+    check('workspace requirement takes precedence and preserves the exact preferred patch',
+          observed.get('workspace-toolchain', {}).get('value', {}).get('requested_version') == 'go1.24.6' and
+          observed.get('workspace-toolchain', {}).get('value', {}).get('path') == 'go.work')
+    check('higher minimum and implicit legacy module version remain deterministic',
+          observed.get('minimum-wins', {}).get('value', {}).get('requested_version') == 'go1.24.6' and
+          observed.get('implicit-module', {}).get('value', {}).get('requested_version') == 'go1.16')
+    check('minor selection picks the newest stable patch while exact selection stays exact',
+          observed.get('latest-stable-minor', {}).get('value', {}).get('version') == version and
+          observed.get('exact-patch', {}).get('value', {}).get('version') == 'go1.22.11')
+    check('older installed Go selects a verified private replacement without changing its executable',
+          observed.get('older-installed-compiler', {}).get('value', {}).get('receipt', {}).get('version') == version and
+          observed.get('older-installed-compiler', {}).get('value', {}).get('executable', '').replace('\\', '/').endswith('/toolchain/go/bin/go.exe'))
+    check('invalid SDK member is rejected before any archive file is extracted', all(
+        not any((root / ('bootstrap-extract-' + name)).iterdir()) for name in
+        ('checksum-mismatch', 'archive-traversal', 'archive-outside-root', 'archive-case-collision', 'archive-parent-file', 'archive-link')))
+    requests = [json.loads(line) for line in Path(fixture['requests']).read_text().splitlines()]
+    check('Go requests never carry the selected GitHub credential or follow unsafe origins',
+          all(not row['authorization_sha256'] and row['user_agent'].startswith('doodlestein_self_releaser') and
+              row['url'].startswith(('https://go.dev/', 'https://dl.google.com/')) for row in requests))
+
+    installed, installed_result, installed_fixture = invoke('bootstrap-compatible-installed', parameters={'InstallToolchain': True},
+        http_client_fixture=True, extra={'GOROOT': str(root / 'ambient-wrong-goroot'), 'GOENV': str(root / 'ambient-goenv'),
+                                         'GOTOOLCHAIN': 'invalid-bootstrap-ambient', 'GOFLAGS': '-invalid-bootstrap-ambient'})
+    check('compatible installed Go is reused without distribution acquisition or bootstrap claims',
+          installed.returncode == 0 and no_http(installed_fixture) and 'toolchain' not in installed_result.get('source', {}),
+          installed.stderr.decode(errors='replace'))
+
+    built, value, fixture = invoke('bootstrap-missing-go', parameters={'InstallToolchain': True}, bootstrap_missing=True,
+                                  extra={'DSR_GH_TOKEN': 'private-bootstrap-fixture-token'}, **adapter)
+    check('explicit private Go bootstrap reaches real complete-family source activation', built.returncode == 0,
+          built.stderr.decode(errors='replace'))
+    if built.returncode == 0:
+        evidence = value['source'].get('toolchain', {})
+        prefix = Path(fixture['parameters']['Prefix'])
+        check('bootstrap receipt binds official archive, executable, requirement and source pin',
+              evidence.get('version') == version and evidence.get('sha256') == digest(archive) and
+              evidence.get('size_bytes') == archive.stat().st_size and evidence.get('executable_sha256') == digest(pe) and
+              evidence.get('requirements', {}).get('path') == 'project/go.mod' and
+              evidence.get('requirements', {}).get('sha256') == hashlib.sha256(files['project/go.mod'].encode()).hexdigest() and
+              value['source']['source_commit'] == first_commit and value['source']['signed_release'] is False)
+        check('bootstrapped source installs both genuine Windows PE outputs with matching byte receipts',
+              {row['name'] for row in value['binaries']} == {'app.exe', 'helper.exe'} and all(
+                  machine(prefix / row['name']) == 0x8664 and digest(prefix / row['name']) == row['sha256'] for row in value['binaries']))
+        compiler_calls = [row for row in calls(fixture) if '/toolchain/go/bin/go.exe' in row['executable'].replace('\\', '/')]
+        check('bootstrap compiler selection confines child roots and caches without PATH mutation', bool(compiler_calls) and all(
+            row['go_environment']['GOENV'] == 'off' and row['go_environment']['GOTOOLCHAIN'] == 'local' and
+            row['go_environment']['GOFLAGS'] == '' and all('/toolchain/' in row['go_environment'][key].replace('\\', '/')
+                for key in ('GOROOT', 'GOPATH', 'GOCACHE')) for row in compiler_calls))
+        check('successful private SDK is cleaned while the source receipt remains durable',
+              not list(Path(fixture['parameters']['CacheDir']).glob('.dsr-source-*')) and Path(value['source_receipt']['path']).is_file())
+
+    cases = []
+    def public_case(label, code, params=None, **changes):
+        parameters = dict(FromSource=True, SourceRef='refs/tags/v1.2.3', SourceTimeout=30, InstallToolchain=True,
+                          Prefix=str(root / (label + '-prefix')), CacheDir=str(root / (label + '-cache')), Yes=True, Json=True)
+        parameters.update(params or {})
+        case = dict(platform='windows/amd64', repository_url=upstream.as_uri(), parameters=parameters,
+                    requests=str(root / (label + '.requests')), commands=str(root / (label + '.commands')),
+                    bootstrap_missing=True, **adapter)
+        case.update(changes)
+        path = root / (label + '.json')
+        path.write_text(json.dumps(case))
+        cases.append((label, path, code, case))
+    public_case('bootstrap-without-compiler-consent', 3, {'InstallToolchain': False})
+    public_case('bootstrap-without-source-consent', 4, {'FromSource': False, 'SourceRef': '', 'SourceTimeout': 3600})
+    public_case('bootstrap-offline', 4, {'Offline': True})
+    public_case('bootstrap-recovery', 4, {'FromSource': False, 'SourceRef': '', 'SourceTimeout': 3600, 'Recover': True})
+    bad = copy.deepcopy(release)
+    bad['files'][0]['sha256'] = '0' * 64
+    bad_metadata = root / 'bootstrap-bad-sha.json'
+    bad_metadata.write_text(json.dumps([bad]))
+    public_case('bootstrap-reject-before-compiler', 7, downloads={metadata_url: str(bad_metadata), mirror: str(archive)})
+    batch, rows, _ = invoke('bootstrap-public-refusals', acquisition_matrix=[str(row[1]) for row in cases], **adapter)
+    observed = {row['case_path']: row for row in rows} if isinstance(rows, list) else {}
+    check('public bootstrap refusals run through the generated installer', batch.returncode == 0 and len(observed) == len(cases),
+          batch.stderr.decode(errors='replace'))
+    for label, path, code, case in cases:
+        check(label + ' preserves the prefix and reports the intended failure', observed.get(str(path), {}).get('exit_code') == code and
+              not Path(case['parameters']['Prefix']).exists() and not any('/toolchain/go/bin/go.exe' in
+              row['executable'].replace('\\', '/') for row in calls(case)), str(observed.get(str(path))))
+    config('bootstrap-rust', language='rust', source_entry='', workspace_binaries=['app'], workspace_binaries_by_target={})
+    generated, rust_runtime, _ = generate('bootstrap-rust', 'bootstrap-rust-generation')
+    check('ordinary Rust installer remains generatable beside Go bootstrap support', generated.returncode == 0,
+          generated.stderr.decode(errors='replace'))
+    if generated.returncode == 0:
+        refusal, _, refused = invoke('bootstrap-non-go', selected_runtime=rust_runtime, parameters={'InstallToolchain': True})
+        check('non-Go compiler bootstrap is explicitly refused before acquisition or cache creation', refusal.returncode == 4 and
+              no_http(refused) and not calls(refused) and not Path(refused['parameters']['CacheDir']).exists())
+
+
+if options.go_bootstrap_only:
+    test_go_bootstrap()
+    print(f"Windows Go bootstrap source tests: {passed} passed, {failed} failed", flush=True)
+    raise SystemExit(1 if failed else 0)
 
 
 def test_release_freshness():

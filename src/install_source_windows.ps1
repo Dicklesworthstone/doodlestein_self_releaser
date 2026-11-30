@@ -1,5 +1,6 @@
 # Embedded by the ordinary Windows installer generator. Source installation is
-# explicit execution of repository/dependency code with existing Git and Rust/Go/Bun;
+# explicit execution of repository/dependency code with Git and Rust/Go/Bun;
+# private Go compiler acquisition requires separate -InstallToolchain consent.
 # its receipts never claim authentication as a published, signed release.
 
 function Test-DsrSourceRelativePath {
@@ -1075,9 +1076,324 @@ function Build-DsrBunSourceOutputs {
     return $details
 }
 
+function ConvertTo-DsrGoNumericVersion {
+    param([string]$Value)
+    if ($Value -cnotmatch '^[1-9][0-9]*\.(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))?$') {
+        Stop-DsrInstall 'Private Go bootstrap requires a numeric Go release version' 4
+    }
+    $parsed = $null
+    if (-not [Version]::TryParse($Value, [ref]$parsed)) { Stop-DsrInstall 'Go release version is out of range' 4 }
+    if ($parsed.Build -lt 0) { return [Version]::new($parsed.Major, $parsed.Minor, 0) }
+    return $parsed
+}
+
+function Get-DsrGoBootstrapRequirement {
+    param([string]$Source, [string]$BuildRoot, [string[]]$Files)
+    # Resolve the committed controlling file without invoking an absent or old
+    # compiler. Workspace discovery must match Get-DsrGoSourceContext below.
+    $directory = Get-DsrPlainPath $BuildRoot -Directory
+    $module = ''
+    $selected = ''
+    $comparison = if ([OperatingSystem]::IsWindows()) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    while ($true) {
+        $relative = [IO.Path]::GetRelativePath($Source, $directory).Replace('\', '/')
+        if (-not (Test-DsrSourceRelativePath $relative -Root)) { Stop-DsrInstall 'Go requirements escaped the pinned source checkout' 4 }
+        $workspace = Get-DsrPlainPath ([IO.Path]::Combine($directory, 'go.work'))
+        if ([IO.File]::Exists($workspace) -or [IO.Directory]::Exists($workspace)) { $selected = $workspace; break }
+        if (-not $module) {
+            $candidate = Get-DsrPlainPath ([IO.Path]::Combine($directory, 'go.mod'))
+            if ([IO.File]::Exists($candidate) -or [IO.Directory]::Exists($candidate)) { $module = $candidate }
+        }
+        if ($directory.Equals($Source, $comparison)) { break }
+        $directory = [IO.Path]::GetDirectoryName($directory)
+    }
+    if (-not $selected) { $selected = $module }
+    if (-not $selected) { Stop-DsrInstall 'Private Go bootstrap needs a committed go.mod or go.work' 4 }
+    $relative = [IO.Path]::GetRelativePath($Source, $selected).Replace('\', '/')
+    if ($relative -cnotin $Files) { Stop-DsrInstall 'Go toolchain requirements must be an exact committed file' 4 }
+    $null = Get-DsrPlainPath $selected -File
+    $minimum = if ([IO.Path]::GetFileName($selected) -ceq 'go.work') { '1.18' } else { '1.16' }
+    $preferred = ''
+    $seenGo = $false
+    $seenToolchain = $false
+    foreach ($rawLine in (Read-DsrTextFile $selected).Split([char]10)) {
+        $line = ($rawLine -split '//', 2)[0].Trim()
+        if (-not $line) { continue }
+        $parts = $line -split '\s+'
+        if ($parts[0] -ceq 'go') {
+            if ($seenGo -or $parts.Count -ne 2) { Stop-DsrInstall 'Malformed or duplicate Go version directive' 4 }
+            $seenGo = $true
+            $null = ConvertTo-DsrGoNumericVersion $parts[1]
+            $minimum = $parts[1]
+        } elseif ($parts[0] -ceq 'toolchain') {
+            if ($seenToolchain -or $parts.Count -ne 2) { Stop-DsrInstall 'Malformed or duplicate Go toolchain directive' 4 }
+            $seenToolchain = $true
+            if ($parts[1] -ceq 'default') { continue }
+            if (-not $parts[1].StartsWith('go', [StringComparison]::Ordinal)) { Stop-DsrInstall 'Unsupported Go toolchain directive' 4 }
+            $preferred = $parts[1].Substring(2)
+            $null = ConvertTo-DsrGoNumericVersion $preferred
+        }
+    }
+    $requested = $minimum
+    if ($preferred -and ((ConvertTo-DsrGoNumericVersion $preferred) -gt (ConvertTo-DsrGoNumericVersion $minimum) -or
+        ((ConvertTo-DsrGoNumericVersion $preferred) -eq (ConvertTo-DsrGoNumericVersion $minimum) -and
+            $preferred.Split('.').Count -gt $minimum.Split('.').Count))) { $requested = $preferred }
+    return @{ path = $relative; sha256 = (Get-DsrFileEvidence $selected).sha256; requested_version = 'go' + $requested }
+}
+
+function Invoke-DsrGoBootstrapDownload {
+    param([string]$Url, [string]$Destination, [long]$MaximumBytes, [int]$Timeout)
+    $metadata = $Url -ceq 'https://go.dev/dl/?mode=json&include=all'
+    $uri = [Uri]$Url
+    $filename = [IO.Path]::GetFileName($uri.AbsolutePath)
+    if ($MaximumBytes -lt 1 -or $MaximumBytes -gt 1073741824 -or $Timeout -lt 1 -or $Timeout -gt 86400 -or
+        (-not $metadata -and ($uri.Scheme -cne 'https' -or $uri.Host -cne 'go.dev' -or
+            -not $uri.IsDefaultPort -or $uri.UserInfo -or $uri.Query -or $uri.Fragment -or
+            $uri.AbsolutePath -cnotmatch '^/dl/go[1-9][0-9]*\.[0-9]+(?:\.[0-9]+)?\.windows-(amd64|arm64|386)\.zip$'))) {
+        Stop-DsrInstall 'Invalid private Go bootstrap download request' 4
+    }
+    # This client never obtains GitHub credentials, cookies or default auth.
+    $client = New-DsrHttpClient
+    $deadline = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds($Timeout))
+    try {
+        for ($redirect = 0; $redirect -le 5; $redirect++) {
+            $request = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Get, $uri)
+            $request.Headers.UserAgent.ParseAdd('doodlestein_self_releaser-installer/1.0')
+            $response = $null
+            try {
+                $response = $client.SendAsync($request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead,
+                    $deadline.Token).GetAwaiter().GetResult()
+                $status = [int]$response.StatusCode
+                if ($status -in @(301, 302, 303, 307, 308)) {
+                    if ($metadata -or $redirect -eq 5 -or $null -eq $response.Headers.Location) {
+                        Stop-DsrInstall 'Invalid or excessive Go distribution redirects' 8
+                    }
+                    $uri = [Uri]::new($uri, $response.Headers.Location)
+                    $official = ($uri.Host -ceq 'go.dev' -and $uri.AbsolutePath -ceq ('/dl/' + $filename)) -or
+                        ($uri.Host -ceq 'dl.google.com' -and $uri.AbsolutePath -ceq ('/go/' + $filename))
+                    if (-not $official -or $uri.Scheme -cne 'https' -or -not $uri.IsDefaultPort -or
+                        $uri.UserInfo -or $uri.Query -or $uri.Fragment) { Stop-DsrInstall 'Unsafe Go distribution redirect' 8 }
+                    continue
+                }
+                if ($status -ne 200) { Stop-DsrInstall ('Go distribution download failed with HTTP ' + $status) 8 }
+                $length = $response.Content.Headers.ContentLength
+                if (($null -ne $length -and ($length -lt 1 -or $length -gt $MaximumBytes)) -or
+                    $response.Content.Headers.ContentEncoding.Count -gt 0) { Stop-DsrInstall 'Invalid Go distribution download length or encoding' 7 }
+                $incoming = $response.Content.ReadAsStreamAsync($deadline.Token).GetAwaiter().GetResult()
+                try {
+                    $outgoing = New-DsrPrivateFile $Destination
+                    try {
+                        $buffer = [byte[]]::new(1048576)
+                        $total = 0L
+                        while (($count = $incoming.ReadAsync($buffer, 0, $buffer.Length, $deadline.Token).GetAwaiter().GetResult()) -gt 0) {
+                            $total += $count
+                            if ($total -gt $MaximumBytes) { Stop-DsrInstall 'Go distribution exceeds its download limit' 7 }
+                            $outgoing.Write($buffer, 0, $count)
+                        }
+                        if ($total -lt 1 -or ($null -ne $length -and $total -ne $length)) { Stop-DsrInstall 'Incomplete Go distribution download' 7 }
+                        $outgoing.Flush($true)
+                    } finally { $outgoing.Dispose() }
+                } finally { $incoming.Dispose() }
+                return
+            } finally {
+                if ($null -ne $response) { $response.Dispose() }
+                $request.Dispose()
+            }
+        }
+    } catch [OperationCanceledException] {
+        Stop-DsrInstall 'Go distribution download was cancelled or exceeded its complete-transfer deadline' 5
+    } catch [Net.Http.HttpRequestException], [Net.Http.HttpIOException] {
+        $pending = [Collections.Generic.Stack[Exception]]::new()
+        $pending.Push($_.Exception)
+        while ($pending.Count -gt 0) {
+            $failure = $pending.Pop()
+            if ($failure -is [OperationCanceledException] -or $failure -is [Management.Automation.PipelineStoppedException]) {
+                Stop-DsrInstall 'Go distribution download was cancelled' 5
+            }
+            if ($failure -is [AggregateException]) {
+                foreach ($inner in $failure.InnerExceptions) { $pending.Push($inner) }
+            } elseif ($null -ne $failure.InnerException) { $pending.Push($failure.InnerException) }
+        }
+        Stop-DsrInstall 'Go distribution failed during HTTPS transport' 8
+    } finally { $deadline.Dispose(); $client.Dispose() }
+    Stop-DsrInstall 'Go distribution download did not complete' 8
+}
+
+function Select-DsrGoBootstrapDistribution {
+    param($Metadata, [string]$Requested, [string]$Platform)
+    if ($Metadata -isnot [array] -or $Metadata.Count -lt 1 -or $Metadata.Count -gt 10000 -or
+        $Platform -cnotin @('windows/amd64', 'windows/arm64', 'windows/386') -or -not $Requested.StartsWith('go', [StringComparison]::Ordinal)) {
+        Stop-DsrInstall 'Invalid official Go distribution metadata or target' 7
+    }
+    $required = ConvertTo-DsrGoNumericVersion ($Requested.Substring(2))
+    $exact = $Requested.Split('.').Count -eq 3
+    $versions = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $selected = $null
+    $selectedVersion = $null
+    foreach ($release in $Metadata) {
+        if ($release -isnot [Collections.IDictionary] -or -not $release.Contains('version') -or
+            $release.version -isnot [string] -or -not $release.Contains('stable') -or $release.stable -isnot [bool]) {
+            Stop-DsrInstall 'Malformed official Go release metadata' 7
+        }
+        if (-not $release.stable -or $release.version -cnotmatch '^go[1-9][0-9]*\.[0-9]+(?:\.[0-9]+)?$') { continue }
+        if (-not $versions.Add($release.version)) { Stop-DsrInstall 'Duplicate official Go release version' 7 }
+        $version = ConvertTo-DsrGoNumericVersion ($release.version.Substring(2))
+        if (($exact -and $release.version -cne $Requested) -or
+            (-not $exact -and ($version.Major -ne $required.Major -or $version.Minor -ne $required.Minor))) { continue }
+        if ($null -eq $selectedVersion -or $version -gt $selectedVersion) { $selected = $release; $selectedVersion = $version }
+    }
+    if ($null -eq $selected -or -not $selected.Contains('files') -or $selected.files -isnot [array] -or $selected.files.Count -gt 256) {
+        Stop-DsrInstall 'Requested Go release has no valid official distribution inventory' 7
+    }
+    $arch = $Platform.Substring('windows/'.Length)
+    $matches = @()
+    foreach ($file in $selected.files) {
+        if ($file -isnot [Collections.IDictionary] -or -not $file.Contains('os') -or -not $file.Contains('arch') -or
+            -not $file.Contains('kind')) { Stop-DsrInstall 'Malformed Go distribution inventory' 7 }
+        if ($file.os -ceq 'windows' -and $file.arch -ceq $arch -and $file.kind -ceq 'archive') { $matches += $file }
+    }
+    $filename = $selected.version + '.windows-' + $arch + '.zip'
+    if ($matches.Count -ne 1) { Stop-DsrInstall 'Go release must contain exactly one selected Windows archive' 7 }
+    $file = $matches[0]
+    if (-not $file.Contains('filename') -or -not $file.Contains('sha256') -or -not $file.Contains('size') -or
+        $file.filename -isnot [string] -or $file.filename -cne $filename -or $file.sha256 -isnot [string] -or
+        $file.sha256 -cnotmatch '^[0-9a-f]{64}$' -or ($file.size -isnot [long] -and $file.size -isnot [int]) -or
+        $file.size -lt 1 -or $file.size -gt 1073741824) { Stop-DsrInstall 'Invalid official Go archive checksum, name or size' 7 }
+    return @{ version = $selected.version; filename = $filename; sha256 = $file.sha256;
+        size_bytes = $file.size; url = 'https://go.dev/dl/' + $filename }
+}
+
+function Expand-DsrGoBootstrapArchive {
+    param([string]$Archive, [string]$Destination, [int]$Timeout, [string]$Sha256, [long]$Size)
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $deadline = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds($Timeout))
+    $stream = Open-DsrReadFile $Archive
+    $zip = $null
+    try {
+        if ($stream.Length -ne $Size -or $Size -gt 1073741824 -or
+            [Convert]::ToHexString([Security.Cryptography.SHA256]::HashDataAsync($stream, $deadline.Token).GetAwaiter().GetResult()).ToLowerInvariant() -cne $Sha256) {
+            Stop-DsrInstall 'Official Go archive checksum or size mismatch' 7
+        }
+        $stream.Position = 0
+        $zip = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Read, $true)
+        if ($zip.Entries.Count -lt 1 -or $zip.Entries.Count -gt 100000) { Stop-DsrInstall 'Go archive entry limit exceeded' 7 }
+        $explicitNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $nodes = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $members = [Collections.Generic.List[object]]::new()
+        $total = 0L
+        $hasCompiler = $false
+        # Admit every member before writing any archive content, including
+        # unselected files and case collisions on a case-sensitive test host.
+        foreach ($entry in $zip.Entries) {
+            if ($clock.Elapsed.TotalSeconds -ge $Timeout) { Stop-DsrInstall 'Go archive validation exceeded its deadline' 5 }
+            $directory = $entry.FullName.EndsWith('/', [StringComparison]::Ordinal)
+            $path = if ($directory) { $entry.FullName.Substring(0, $entry.FullName.Length - 1) } else { $entry.FullName }
+            if (-not (Test-DsrSourceRelativePath $path) -or
+                (-not $path.StartsWith('go/', [StringComparison]::Ordinal) -and ($path -cne 'go' -or -not $directory)) -or
+                -not $explicitNames.Add($path)) { Stop-DsrInstall 'Unsafe or duplicate Go archive member' 7 }
+            $attributes = [long]$entry.ExternalAttributes -band 4294967295L
+            $unixKind = ($attributes -shr 16) -band 0xf000
+            if (($attributes -band [long][IO.FileAttributes]::ReparsePoint) -ne 0 -or
+                $unixKind -notin @(0, 0x8000, 0x4000) -or
+                ($unixKind -eq 0x4000 -and -not $directory) -or ($unixKind -eq 0x8000 -and $directory) -or
+                (($attributes -band [long][IO.FileAttributes]::Directory) -ne 0 -and -not $directory) -or
+                ($directory -and $entry.Length -ne 0) -or $entry.Length -lt 0 -or $entry.Length -gt 1073741824) {
+                Stop-DsrInstall 'Go archive contains a link, special member or invalid size' 7
+            }
+            $parts = $path.Split('/')
+            $cursor = ''
+            for ($index = 0; $index -lt $parts.Count; $index++) {
+                $cursor = if ($cursor) { $cursor + '/' + $parts[$index] } else { $parts[$index] }
+                $kind = if ($index -lt $parts.Count - 1 -or $directory) { 'directory' } else { 'file' }
+                if ($nodes.ContainsKey($cursor)) {
+                    if ($nodes[$cursor] -cne ('directory:' + $cursor) -or $kind -cne 'directory') {
+                        Stop-DsrInstall 'Case collision or file/directory conflict in Go archive' 7
+                    }
+                } else { $nodes.Add($cursor, $kind + ':' + $cursor) }
+            }
+            $total += $entry.Length
+            if ($total -gt 4294967296L) { Stop-DsrInstall 'Go archive exceeds its expanded size limit' 7 }
+            if ($path -ceq 'go/bin/go.exe' -and -not $directory -and $entry.Length -gt 0) { $hasCompiler = $true }
+            $members.Add(@{ entry = $entry; path = $path; directory = $directory })
+        }
+        if (-not $hasCompiler) { Stop-DsrInstall 'Go archive has no selected compiler executable' 7 }
+        $buffer = [byte[]]::new(1048576)
+        foreach ($member in $members) {
+            if ($clock.Elapsed.TotalSeconds -ge $Timeout) { Stop-DsrInstall 'Go archive extraction exceeded its deadline' 5 }
+            $path = [IO.Path]::Combine($Destination, $member.path)
+            if ($member.directory) { $null = New-DsrDirectoryChain $path; continue }
+            $null = New-DsrDirectoryChain ([IO.Path]::GetDirectoryName($path))
+            $inputStream = $member.entry.Open()
+            try {
+                $outputStream = New-DsrPrivateFile $path
+                try {
+                    $written = 0L
+                    while (($count = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                        if ($clock.Elapsed.TotalSeconds -ge $Timeout) { Stop-DsrInstall 'Go archive extraction exceeded its deadline' 5 }
+                        $written += $count
+                        if ($written -gt $member.entry.Length) { Stop-DsrInstall 'Go archive expanded beyond its declared size' 7 }
+                        $outputStream.Write($buffer, 0, $count)
+                    }
+                    if ($written -ne $member.entry.Length) { Stop-DsrInstall 'Incomplete Go archive member' 7 }
+                    $outputStream.Flush($true)
+                } finally { $outputStream.Dispose() }
+            } finally { $inputStream.Dispose() }
+        }
+    } catch [OperationCanceledException] {
+        Stop-DsrInstall 'Go archive verification was cancelled or exceeded its deadline' 5
+    } finally { if ($null -ne $zip) { $zip.Dispose() }; $stream.Dispose(); $deadline.Dispose() }
+    return Get-DsrPlainPath ([IO.Path]::Combine($Destination, 'go', 'bin', 'go.exe')) -File
+}
+
+function Select-DsrGoSourceCompiler {
+    param([string]$Installed, $Requirement, [string]$Platform, [string]$Work, [string]$Logs, [int]$Timeout)
+    $environment = @{ GOENV = 'off'; GOWORK = 'off'; GOTOOLCHAIN = 'local'; GOFLAGS = ''; GOROOT = $null }
+    $required = ConvertTo-DsrGoNumericVersion ($Requirement.requested_version.Substring(2))
+    if ($Installed) {
+        $identity = ''
+        try {
+            $identity = (Invoke-DsrSourceCommand $Installed @('version') $Work ([IO.Path]::Combine($Logs, 'go-installed')) `
+                $Timeout $environment -FailureCode 3 -Capture).Trim()
+        } catch {
+            # A failed compiler probe can select the explicitly consented
+            # bootstrap. Timeouts, cancellation and unknown errors retain
+            # their original failure rather than starting a second compiler.
+            if (-not $_.Exception.Data.Contains('DsrExitCode') -or $_.Exception.Data['DsrExitCode'] -ne 3) { throw }
+        }
+        if ($identity -cmatch '^go version go([1-9][0-9]*\.[0-9]+(?:\.[0-9]+)?) [a-z0-9]+/[a-z0-9]+$') {
+            if ((ConvertTo-DsrGoNumericVersion $Matches[1]) -ge $required) {
+                return @{ executable = $Installed; environment = $environment; receipt = $null }
+            }
+        }
+    }
+    $private = New-DsrPrivateDirectory ([IO.Path]::Combine($Work, 'toolchain'))
+    $metadata = [IO.Path]::Combine($private, 'go-releases.json')
+    Write-DsrInstallLog ('Preparing a private Windows Go compiler for ' + $Requirement.requested_version)
+    Invoke-DsrGoBootstrapDownload 'https://go.dev/dl/?mode=json&include=all' $metadata 8388608 $Timeout
+    $distribution = Select-DsrGoBootstrapDistribution (ConvertFrom-DsrJson (Read-DsrTextFile $metadata)) $Requirement.requested_version $Platform
+    $archive = [IO.Path]::Combine($private, $distribution.filename)
+    Invoke-DsrGoBootstrapDownload $distribution.url $archive $distribution.size_bytes $Timeout
+    $compiler = Expand-DsrGoBootstrapArchive $archive $private $Timeout $distribution.sha256 $distribution.size_bytes
+    Assert-DsrPeMachine $compiler $Platform
+    $environment.GOROOT = Get-DsrPlainPath ([IO.Path]::Combine($private, 'go')) -Directory
+    $environment.GOPATH = New-DsrPrivateDirectory ([IO.Path]::Combine($private, 'go-work'))
+    $environment.GOCACHE = New-DsrPrivateDirectory ([IO.Path]::Combine($private, 'go-cache'))
+    $identity = (Invoke-DsrSourceCommand $compiler @('version') $Work ([IO.Path]::Combine($Logs, 'go-bootstrap')) `
+        $Timeout $environment -Capture).Trim()
+    if ($identity -cne ('go version ' + $distribution.version + ' ' + $Platform)) {
+        Stop-DsrInstall 'Verified Go distribution returned an unexpected compiler identity' 7
+    }
+    $receipt = @{ schema_version = 1; method = 'isolated-bootstrap'; language = 'go'; platform = $Platform;
+        version = $distribution.version; observed_version = $identity; requirements = $Requirement;
+        url = $distribution.url; sha256 = $distribution.sha256; size_bytes = $distribution.size_bytes;
+        executable_sha256 = (Get-DsrFileEvidence $compiler).sha256 }
+    return @{ executable = $compiler; environment = $environment; receipt = $receipt }
+}
+
 function Build-DsrSourceFamily {
-    param($Policy, $Selection, [string]$Platform, [string]$Reference, [string]$Work, [int]$Timeout)
+    param($Policy, $Selection, [string]$Platform, [string]$Reference, [string]$Work, [int]$Timeout, [switch]$InstallToolchain)
     Assert-DsrSourcePolicy $Policy.source
+    if ($InstallToolchain -and $Policy.source.language -cne 'go') { Stop-DsrInstall '-InstallToolchain currently supports Go source builds only' 4 }
     if ($Reference -cnotmatch '^(HEAD|[0-9a-fA-F]{40}|[0-9a-fA-F]{64}|refs/(heads|tags)/[A-Za-z0-9][A-Za-z0-9._/+\-]*)$' -or
         $Reference.Contains('..') -or $Reference.EndsWith('/') -or $Reference.EndsWith('.')) {
         Stop-DsrInstall 'Use HEAD, a full commit SHA, refs/heads/BRANCH or refs/tags/TAG for -SourceRef'
@@ -1090,7 +1406,7 @@ function Build-DsrSourceFamily {
     }
     $compilerTool = Get-Command $compilerName -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     $rustc = if ($Policy.source.language -ceq 'rust') { Get-Command rustc -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 } else { $null }
-    if ($null -eq $git -or $null -eq $compilerTool -or ($Policy.source.language -ceq 'rust' -and $null -eq $rustc)) {
+    if ($null -eq $git -or ($null -eq $compilerTool -and -not $InstallToolchain) -or ($Policy.source.language -ceq 'rust' -and $null -eq $rustc)) {
         Stop-DsrInstall ('Source installation requires existing Git and ' + $compilerName + ' tools; no toolchain is installed automatically') 3
     }
     $logs = New-DsrPrivateDirectory ([IO.Path]::Combine($Work, 'logs'))
@@ -1134,8 +1450,16 @@ function Build-DsrSourceFamily {
         $environment.GO111MODULE = 'on'
         $environment.GOOS = 'windows'
         $environment.GOARCH = $Platform.Substring('windows/'.Length)
-        $goBase = @{ Executable = $compilerTool.Source; Directory = $buildRoot; Timeout = $Timeout; Environment = $environment }
-        $compiler = (Invoke-DsrSourceCommand $compilerTool.Source @('version') $buildRoot ([IO.Path]::Combine($logs, 'compiler')) $Timeout $environment -Capture).Trim()
+        $compilerPath = if ($null -ne $compilerTool) { $compilerTool.Source } else { '' }
+        $toolchain = $null
+        if ($InstallToolchain) {
+            $requirement = Get-DsrGoBootstrapRequirement $source $buildRoot $files
+            $toolchain = Select-DsrGoSourceCompiler $compilerPath $requirement $Platform $Work $logs $Timeout
+            $compilerPath = $toolchain.executable
+            foreach ($name in $toolchain.environment.Keys) { $environment[$name] = $toolchain.environment[$name] }
+        }
+        $goBase = @{ Executable = $compilerPath; Directory = $buildRoot; Timeout = $Timeout; Environment = $environment }
+        $compiler = (Invoke-DsrSourceCommand $compilerPath @('version') $buildRoot ([IO.Path]::Combine($logs, 'compiler')) $Timeout $environment -Capture).Trim()
         if (-not $compiler -or $compiler.Length -gt 4096) { Stop-DsrInstall 'Invalid installed Go compiler identity' 6 }
         $goContext = Get-DsrGoSourceContext $source $buildRoot $files $goBase $logs
         $environment.GOWORK = $goContext.workspace
@@ -1156,6 +1480,7 @@ function Build-DsrSourceFamily {
         }
         $compilerDetails = @{ compiler = $compiler; go_target = @{ os = 'windows'; arch = $environment.GOARCH };
             source_entry = $Policy.source.entry; source_entries = @($sourceEntries) }
+        if ($null -ne $toolchain -and $null -ne $toolchain.receipt) { $compilerDetails.toolchain = $toolchain.receipt }
         if ($null -ne $goContext.receipt) { $compilerDetails.go_workspace = $goContext.receipt }
         if ($goContext.Contains('module_receipt')) { $compilerDetails.go_module = $goContext.module_receipt }
     } elseif ($Policy.source.language -ceq 'rust') {

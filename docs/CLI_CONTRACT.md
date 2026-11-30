@@ -2793,8 +2793,9 @@ separate explicit mode:
 .\install.ps1 -FromSource -SourceRef refs/tags/v1.2.3 -Yes -Json
 ```
 
-It requires existing Git and the selected compiler, executes repository/dependency
-build code, and never installs a compiler automatically. `-SourceRef` accepts `HEAD`
+It requires existing Git and executes repository/dependency build code. The
+selected compiler must already be available unless a Go source installation
+also receives explicit `-InstallToolchain` consent. `-SourceRef` accepts `HEAD`
 (the default), a full commit SHA, `refs/heads/BRANCH` or `refs/tags/TAG`. The
 fetched ref is resolved once to a commit in a private detached checkout; an
 explicit SHA must match exactly. Recursive submodules are fetched at each
@@ -2806,6 +2807,32 @@ refused. Go settings
 cannot inherit a different `GOOS`, `GOARCH`, `GOFLAGS`, `GOENV`, `GOWORK` or an
 automatic toolchain download. Existing dependency access and caches otherwise
 remain the installing user's Go environment.
+
+`-InstallToolchain` requires a Go source policy and `-FromSource` or
+`-AllowSourceBuild`. It is rejected for other languages and during recovery;
+`-Yes` alone does not authorize it. The option also follows an explicitly
+authorized stale-release or unavailable-release source fallback, but does not
+download a compiler when a verified release is used.
+
+The nearest committed `go.work`, or the selected module's `go.mod`, supplies
+the numeric `go` requirement and optional numeric `toolchain` preference. A
+compatible installed Go is reused, including a newer compiler. Otherwise an
+exact patch requirement selects that official release; a minor-only requirement
+selects its newest stable patch. Duplicate or malformed directives, untracked
+requirements and unavailable Windows distributions fail before compilation.
+Official HTTPS metadata, the advertised size and SHA-256, the complete confined
+ZIP inventory, the compiler's PE architecture and its reported version are
+checked before use. Downloads share a complete-transfer deadline across
+redirects and body reads and never receive GitHub credentials.
+
+The compiler and its Go homes stay under the private source attempt, with
+environment overrides applied only to child processes. No global installation,
+profile or caller environment is changed. Rust and Bun still require installed
+compilers, and Git, native linkers and operating-system dependencies are never
+provisioned. A bootstrapped source receipt adds `toolchain` with
+`method: "isolated-bootstrap"`, the controlling requirement path/hash, compiler
+version/platform, official archive URL/hash/size and executable SHA-256. The
+result remains an unsigned source build.
 
 For Go, the source policy uses `source_subdir` and `source_entry`. An explicit
 entry selects the primary package; otherwise it uses `cmd/<primary>` when present and
@@ -3219,8 +3246,9 @@ and never retry a different reference or silently install an older release.
 the selected source build. It requires `--from-source` or
 `--allow-source-build`; `--yes` alone does not enable it. Rust, Go and Bun use
 private toolchain directories and verified official distributions on Linux or
-macOS, x64 or ARM64. Existing usable compilers remain in use. Windows source
-builds require a preinstalled compiler. Safe, offline, and required-signature
+macOS, x64 or ARM64. Existing usable compilers remain in use. Generated Windows
+installers offer `-InstallToolchain` for Go as described above; other Windows
+source languages require installed compilers. Safe, offline, and required-signature
 source restrictions still apply. The source receipt records the selected
 toolchain and distribution evidence when provisioning occurs. See
 [installer generation](INSTALLER_GENERATION.md) for pinning and verification.
