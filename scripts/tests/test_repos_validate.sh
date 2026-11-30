@@ -154,6 +154,86 @@ test_validate_ok_with_matching_goreleaser() {
   return 1
 }
 
+test_native_and_source_symlink_boundaries() {
+  command -v yq >/dev/null && command -v jq >/dev/null || return 2
+  local cli="${DSR_REPOS_INSPECTION_DSR:-$PROJECT_ROOT/dsr}"
+  local base mode leaf action tool_name repo_dir recipe_path registry_path link_path link_target
+  local before status result_ok checks=0 errors=0
+  local DSR_CONFIG_DIR
+  local -a arguments=()
+  base="$(harness_tmpdir)/symlink-boundaries"
+
+  for mode in native source; do
+    for leaf in recipe registry; do
+      DSR_CONFIG_DIR="$base/$mode-$leaf/config"
+      repo_dir="$base/$mode-$leaf/checkout"
+      mkdir -p "$DSR_CONFIG_DIR/repos.d" "$repo_dir" || return 1
+      if [[ "$mode" == native ]]; then
+        tool_name=testtool
+        write_goreleaser_config "$repo_dir" \
+          "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}" "tar.gz" "linux" "amd64"
+        write_repos_yaml "$tool_name" "$repo_dir" '${name}_${version}_${os}_${arch}' \
+          "tar.gz" "tar.gz" "linux/amd64"
+        write_matching_repos_d "$tool_name" "$repo_dir" '${name}_${version}_${os}_${arch}' \
+          "tar.gz" "tar.gz" "linux/amd64"
+      else
+        tool_name=source-tool
+        jq -n --arg path "$repo_dir" '{tool_name:"source-tool",repo:"example/source-tool",
+          local_path:$path,publication_mode:"source-only"}' \
+          > "$DSR_CONFIG_DIR/repos.d/$tool_name.yaml" || return 1
+        printf 'tools: {}\n' > "$DSR_CONFIG_DIR/repos.yaml" || return 1
+      fi
+      recipe_path="$DSR_CONFIG_DIR/repos.d/$tool_name.yaml"
+      registry_path="$DSR_CONFIG_DIR/repos.yaml"
+      if [[ "$leaf" == recipe ]]; then link_path="$recipe_path"; else link_path="$registry_path"; fi
+      link_target="$base/$mode-$leaf/retained-$leaf.yaml"
+      mv "$link_path" "$link_target" || return 1
+      ln -s "$link_target" "$link_path" || return 1
+      before=$(cksum "$recipe_path" "$registry_path") || return 1
+
+      for action in info validate validate-all; do
+        if [[ "$action" == validate-all ]]; then arguments=(validate)
+        else arguments=("$action" "$tool_name"); fi
+        exec_run env DSR_CONFIG_DIR="$DSR_CONFIG_DIR" \
+          DSR_CONFIG_FILE="$DSR_CONFIG_DIR/config.yaml" DSR_REPOS_FILE="$registry_path" \
+          DSR_HOSTS_FILE="$DSR_CONFIG_DIR/hosts.yaml" ACT_REPOS_DIR="$DSR_CONFIG_DIR/repos.d" \
+          "$cli" --json repos "${arguments[@]}" || true
+        status=$(exec_status)
+        result_ok=false
+        if [[ "$mode" == source ]]; then
+          # Native compatibility must never admit source-only recipe or
+          # registry links across the publication authority boundary.
+          [[ "$status" -ne 0 ]] && result_ok=true
+        elif [[ "$status" -eq 0 ]]; then
+          if [[ "$action" == info ]]; then
+            if exec_stdout | jq -e --arg name "$tool_name" '.status == "success" and
+              .details.action == "info" and (.details.repos | length == 1) and
+              .details.repos[0].name == $name and .details.repos[0].repo == ("example/" + $name)' \
+              >/dev/null; then result_ok=true; fi
+          elif exec_stdout | jq -e --arg name "$tool_name" '.status == "success" and
+            .details.action == "validate" and (.details.validated | length == 1) and
+            .details.validated[0].repo == $name and .details.validated[0].status == "ok"' \
+            >/dev/null; then result_ok=true
+          fi
+        fi
+        checks=$((checks + 1))
+        if ! $result_ok; then
+          echo "FAIL: $mode $leaf symlink $action returned $status" >&2
+          errors=$((errors + 1))
+        fi
+        checks=$((checks + 1))
+        if [[ ! -L "$link_path" || "$(readlink "$link_path")" != "$link_target" ||
+              "$(cksum "$recipe_path" "$registry_path")" != "$before" ]]; then
+          echo "FAIL: $mode $leaf symlink $action modified configuration inputs" >&2
+          errors=$((errors + 1))
+        fi
+      done
+    done
+  done
+  echo "Symlink boundaries: $checks assertions, $errors failures"
+  [[ "$errors" == 0 ]]
+}
+
 test_validate_windows_arm64_target_triple() {
   if ! require_command yq "yq" "Install yq: brew install yq" 2>/dev/null; then
     return 2
@@ -795,12 +875,18 @@ PY
 }
 
 main() {
+  if [[ "${1:-}" == --symlinks ]]; then
+    run_test "native_and_source_symlink_boundaries" test_native_and_source_symlink_boundaries
+    [[ "$TESTS_FAILED" == 0 && "$TESTS_SKIPPED" == 0 ]]
+    return $?
+  fi
   if [[ "${1:-}" == --source-only ]]; then
     run_test "source_only_recipe_inspection" test_source_only_recipe_inspection
     [[ "$TESTS_FAILED" == 0 ]]
     return $?
   fi
   run_test "validate_ok_with_matching_goreleaser" test_validate_ok_with_matching_goreleaser
+  run_test "native_and_source_symlink_boundaries" test_native_and_source_symlink_boundaries
   run_test "validate_windows_arm64_target_triple" test_validate_windows_arm64_target_triple
   run_test "validate_target_mismatch_warns" test_validate_target_mismatch_warns
   run_test "validate_archive_format_mismatch_warns" test_validate_archive_format_mismatch_warns
