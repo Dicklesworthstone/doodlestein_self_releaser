@@ -3385,10 +3385,10 @@ incompatible compiler for the selected source build. It requires `--from-source`
 `--allow-source-build`; `--yes` alone does not enable it. Rust, Go and Bun use
 private toolchain directories and verified official distributions on Linux or
 macOS, x64 or ARM64. Installed compilers are reused when compatibility can be
-established. Generated Windows
-installers offer `-InstallToolchain` for Rust, Go, Bun and TypeScript as described above;
-Windows Rust source builds require an installed compiler. Safe, offline, and required-signature
-source restrictions still apply. The source receipt records the selected
+established. Generated Windows installers offer `-InstallToolchain` for Rust,
+Go, Bun and TypeScript as described above; Windows Rust builds still require
+the selected target's native linker and SDK dependencies. Safe, offline and
+required-signature source restrictions still apply. The source receipt records the selected
 toolchain and distribution evidence when provisioning occurs. See
 [installer generation](INSTALLER_GENERATION.md) for pinning and verification.
 
@@ -3399,6 +3399,14 @@ released pins require an exact match; named channels use installed Rustup
 selection with automatic installation disabled. A private replacement must pass
 the same source and version admission before compilation. A failed, interrupted
 or still-incompatible replacement cannot modify the installed executable family.
+
+On Linux and macOS, private Rust provisioning and compiler activation clear
+inherited Rustup mode, trace, fallback-settings and recursion overrides. The
+attempt uses its own empty fallback settings, compiler homes and official
+distribution roots. Manager self-update is disabled, and the manager's bytes
+must continue to match its verified download before bootstrap evidence is issued.
+These settings stay inside the source attempt; compatible installed compilers
+retain their normal policy.
 
 ---
 

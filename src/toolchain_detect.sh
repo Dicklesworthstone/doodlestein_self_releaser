@@ -796,6 +796,31 @@ _tc_bootstrap_go() {
     _TC_BOOTSTRAP_SHA="$digest"
 }
 
+# Reset Rustup's process policy whenever a private compiler is activated.
+# Homes alone do not isolate Rustup: FORCE_ARG0 changes executable dispatch,
+# TRACE_DIR writes elsewhere, and Unix fallback settings are read separately
+# from RUSTUP_HOME. This helper is called only within the source attempt's
+# subshell; an existing installed compiler keeps the caller's normal policy.
+_tc_private_rust_environment() {
+    local root="$1" name fallback="$1/rustup-fallback.toml"
+    [[ "$root" == /* && -d "$root" && ! -L "$root" ]] || return 4
+    if [[ -e "$fallback" || -L "$fallback" ]]; then
+        [[ -f "$fallback" && ! -L "$fallback" && ! -s "$fallback" ]] || {
+            _tc_log_error 'Private Rustup fallback settings must remain an empty regular file'
+            return 7
+        }
+    else
+        (umask 077; set -C; : > "$fallback") || return 1
+    fi
+    for name in "${!RUSTUP_@}"; do unset "$name" || return 4; done
+    unset RUST_RECURSION_COUNT || return 4
+    export CARGO_HOME="$root/cargo" RUSTUP_HOME="$root/rustup" RUSTUP_AUTO_INSTALL=0 || return 4
+    export RUSTUP_DIST_SERVER=https://static.rust-lang.org RUSTUP_UPDATE_ROOT=https://static.rust-lang.org/rustup || return 4
+    # An empty fallback TOML file has no default_toolchain. Do not let a
+    # system/user fallback file select or prevent this isolated compiler.
+    export RUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS="$fallback" || return 4
+}
+
 _tc_bootstrap_rust() {
     local tree="$1" root="$2" platform="$3" host libc expected actual cursor boundary pinned=false
     cursor="$tree"; boundary="$tree"
@@ -816,13 +841,16 @@ _tc_bootstrap_rust() {
     actual=$(_tc_bootstrap_sha256 "$root/rustup-init") || return $?
     [[ "$actual" == "$expected" ]] || { _tc_log_error 'Rustup distribution checksum mismatch'; return 7; }
     chmod 700 "$root/rustup-init" || return 1
-    export CARGO_HOME="$root/cargo" RUSTUP_HOME="$root/rustup" RUSTUP_AUTO_INSTALL=0
-    export RUSTUP_DIST_SERVER=https://static.rust-lang.org RUSTUP_UPDATE_ROOT=https://static.rust-lang.org/rustup
+    _tc_private_rust_environment "$root" || return $?
     export RUSTUP_INIT_SKIP_PATH_CHECK=yes
-    unset RUSTUP_TOOLCHAIN
     export PATH="$CARGO_HOME/bin:$PATH"
     "$root/rustup-init" -y --no-modify-path --profile minimal --default-toolchain none --default-host "$host" >&2 || return 7
-    [[ -x "$CARGO_HOME/bin/rustup" ]] || return 7
+    [[ -x "$CARGO_HOME/bin/rustup" ]] &&
+        [[ "$(_tc_bootstrap_sha256 "$CARGO_HOME/bin/rustup")" == "$expected" ]] || {
+        _tc_log_error 'Private Rustup manager does not match its verified distribution'
+        return 7
+    }
+    "$CARGO_HOME/bin/rustup" set auto-self-update disable >&2 || return 7
     # Let rustup parse the repository's own TOML/legacy toolchain file. Search
     # only up to the isolated Git root, so an ambient parent override cannot
     # become a bootstrap requirement for an otherwise unpinned repository.
@@ -843,15 +871,19 @@ _tc_bootstrap_rust() {
         cursor="${cursor%/*}"; cursor="${cursor:-/}"
     done
     if $pinned; then
-        (cd "$tree" && "$CARGO_HOME/bin/rustup" toolchain install --profile minimal) >&2 || return 7
+        (cd "$tree" && "$CARGO_HOME/bin/rustup" toolchain install --profile minimal --no-self-update) >&2 || return 7
     else
         export RUSTUP_TOOLCHAIN=stable
         _TC_BOOTSTRAP_RUSTUP_TOOLCHAIN=stable
-        "$CARGO_HOME/bin/rustup" default stable >&2 || return 7
+        "$CARGO_HOME/bin/rustup" toolchain install stable --profile minimal --no-self-update >&2 || return 7
     fi
     _TC_BOOTSTRAP_BIN="$CARGO_HOME/bin"
     _TC_BOOTSTRAP_VERSION=$(cd "$tree" && "$_TC_BOOTSTRAP_BIN/rustc" --version) || return 7
     [[ "$_TC_BOOTSTRAP_VERSION" == rustc\ * && -x "$_TC_BOOTSTRAP_BIN/cargo" ]] || return 7
+    [[ "$(_tc_bootstrap_sha256 "$CARGO_HOME/bin/rustup")" == "$expected" ]] || {
+        _tc_log_error 'Private Rustup manager changed during compiler installation'
+        return 7
+    }
     _TC_BOOTSTRAP_SHA="$expected"
 }
 

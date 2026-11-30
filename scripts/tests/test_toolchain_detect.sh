@@ -749,27 +749,54 @@ GO
   bootstrap_go_metadata || return 1
   cat > "$BOOT_CASE/rustup-init" <<'RUSTUP'
 #!/usr/bin/env bash
-printf 'rustup-init %s\n' "$*" >> "$BOOT_CALLS"
-printf 'Rustup installer informational stdout\n'
-touch "$BOOT_CASE/executed"
-[[ "$*" == '-y --no-modify-path --profile minimal --default-toolchain none --default-host x86_64-unknown-linux-gnu' ]] || exit 71
-[[ "$CARGO_HOME" == "$BOOT_ROOT/cargo" && "$RUSTUP_HOME" == "$BOOT_ROOT/rustup" && "$RUSTUP_AUTO_INSTALL" == 0 ]] || exit 72
-[[ "$RUSTUP_DIST_SERVER" == https://static.rust-lang.org && "$RUSTUP_UPDATE_ROOT" == https://static.rust-lang.org/rustup ]] || exit 73
-mkdir -p "$CARGO_HOME/bin" "$RUSTUP_HOME" || exit 74
-cp "$BOOT_CASE/rust/"* "$CARGO_HOME/bin/" || exit 74
-RUSTUP
-  cat > "$BOOT_CASE/rust/rustup" <<'RUSTUP'
-#!/usr/bin/env bash
-printf 'rustup %s %s\n' "$PWD" "$*" >> "$BOOT_CALLS"
-printf 'Selected toolchain installation summary\n'
-case "$*" in
-    'toolchain install --profile minimal') [[ -z "${RUSTUP_TOOLCHAIN:-}" ]] ;;
-    'default stable') [[ "${RUSTUP_TOOLCHAIN:-}" == stable ]] ;;
+# This is the explicit SDK-delivery adapter, not a downloaded compiler. Like
+# Rustup, one unchanged executable handles installer and manager dispatch.
+# Optional local Rustup exercises its real mode/settings/environment parsing
+# in these private homes without requesting any toolchain distribution.
+if [[ -n "${BOOT_REAL_RUSTUP_BIN:-}" ]]; then
+    printf 'real-rustup %s\n' "${0##*/}" >> "$BOOT_CALLS"
+    "$BOOT_REAL_RUSTUP_BIN" set auto-self-update disable >&2 || exit 79
+fi
+case "${0##*/}" in
+    rustup-init)
+        printf 'rustup-init %s\n' "$*" >> "$BOOT_CALLS"
+        printf 'Rustup installer informational stdout\n'
+        touch "$BOOT_CASE/executed"
+        [[ "$*" == '-y --no-modify-path --profile minimal --default-toolchain none --default-host x86_64-unknown-linux-gnu' ]] || exit 71
+        [[ "$CARGO_HOME" == "$BOOT_ROOT/cargo" && "$RUSTUP_HOME" == "$BOOT_ROOT/rustup" && "$RUSTUP_AUTO_INSTALL" == 0 ]] || exit 72
+        [[ "$RUSTUP_DIST_SERVER" == https://static.rust-lang.org && "$RUSTUP_UPDATE_ROOT" == https://static.rust-lang.org/rustup ]] || exit 73
+        mkdir -p "$CARGO_HOME/bin" "$RUSTUP_HOME" || exit 74
+        cp "$0" "$CARGO_HOME/bin/rustup" || exit 74
+        cp "$BOOT_CASE/rust/"* "$CARGO_HOME/bin/" || exit 74
+        if [[ "${BOOT_RUSTUP_MUTATION:-}" == setup ]]; then
+            printf '\n# replaced during setup\n' >> "$CARGO_HOME/bin/rustup" || exit 74
+        fi
+        ;;
+    rustup)
+        printf 'rustup %s %s\n' "$PWD" "$*" >> "$BOOT_CALLS"
+        printf 'Selected toolchain installation summary\n'
+        case "$*" in
+            'set auto-self-update disable') touch "$BOOT_CASE/self-update-disabled" || exit 75 ;;
+            'toolchain install --profile minimal'|'toolchain install --profile minimal --no-self-update')
+                [[ -z "${RUSTUP_TOOLCHAIN:-}" ]] || exit 75 ;;
+            'default stable'|'toolchain install stable --profile minimal --no-self-update')
+                [[ "${RUSTUP_TOOLCHAIN:-}" == stable ]] || exit 75 ;;
+            *) exit 75 ;;
+        esac
+        if [[ "$1 $2" == 'toolchain install' && "${BOOT_RUSTUP_MUTATION:-}" == install ]]; then
+            printf '\n# replaced during compiler installation\n' >> "$0" || exit 75
+        fi
+        ;;
     *) exit 75 ;;
 esac
+exit 0
 RUSTUP
   cat > "$BOOT_CASE/rust/rustc" <<'RUSTC'
 #!/usr/bin/env bash
+if [[ -n "${BOOT_REAL_RUSTUP_BIN:-}" ]]; then
+    printf 'real-rustup rustc\n' >> "$BOOT_CALLS"
+    "$BOOT_REAL_RUSTUP_BIN" set auto-self-update disable >&2 || exit 79
+fi
 printf 'rustc %s\n' "${RUSTUP_TOOLCHAIN:-repository}" >> "$BOOT_CALLS"
 printf 'rustc 1.82.0 (fixture)\n'
 RUSTC
@@ -1323,8 +1350,10 @@ test_bootstrap_rust_pinned() (
   RUSTUP_TOOLCHAIN=ambient CARGO_HOME="$BOOT_CASE/untouched-cargo" RUSTUP_HOME="$BOOT_CASE/untouched-rustup" bootstrap_run rust
   [[ "$BOOT_STATUS" == 0 && ! -e "$BOOT_CASE/untouched-cargo" && ! -e "$BOOT_CASE/untouched-rustup" ]] || return 1
   grep -q '^rustup-init .*--no-modify-path .*--default-toolchain none' "$BOOT_CALLS" &&
-    grep -q "^rustup $BOOT_CASE/tree toolchain install --profile minimal$" "$BOOT_CALLS" &&
+    grep -q '^rustup .* set auto-self-update disable$' "$BOOT_CALLS" &&
+    grep -q "^rustup $BOOT_CASE/tree toolchain install --profile minimal --no-self-update$" "$BOOT_CALLS" &&
     grep -q '^rustc repository$' "$BOOT_CALLS" &&
+    [[ "$(_tc_bootstrap_sha256 "$BOOT_ROOT/cargo/bin/rustup")" == "$(jq -r '.distribution_sha256' "$BOOT_CASE/result.json")" ]] &&
     jq -es 'length == 1 and .[0].method == "isolated-bootstrap"' "$BOOT_CASE/result.json" >/dev/null &&
     grep -q 'Rustup installer informational stdout' "$BOOT_CASE/result.log"
 )
@@ -1334,6 +1363,7 @@ test_bootstrap_rust_unpinned() (
   printf '[toolchain]\nchannel = "nightly"\n' > "$BOOT_CASE/rust-toolchain.toml"
   bootstrap_run rust
   [[ "$BOOT_STATUS" == 0 ]] && grep -q '^rustc stable$' "$BOOT_CALLS" &&
+    grep -q '^rustup .* toolchain install stable --profile minimal --no-self-update$' "$BOOT_CALLS" &&
     jq -e '.rustup_toolchain == "stable"' "$BOOT_CASE/result.json" >/dev/null
 )
 
@@ -1342,6 +1372,20 @@ test_bootstrap_rust_bad_hash() (
   printf '%064d  rustup-init\n' 0 > "$BOOT_CASE/rustup-init.sha256"
   bootstrap_run rust
   [[ "$BOOT_STATUS" == 7 && ! -e "$BOOT_CASE/executed" && ! -e "$BOOT_CASE/output/cargo" ]]
+)
+
+test_bootstrap_rust_manager_identity() (
+  local phase="$1"
+  bootstrap_fixture || return 1
+  export BOOT_RUSTUP_MUTATION="$phase"
+  printf '[toolchain]\nchannel = "1.82.0"\n' > "$BOOT_CASE/tree/rust-toolchain.toml"
+  bootstrap_run rust
+  [[ "$BOOT_STATUS" == 7 && ! -e "$BOOT_ROOT/receipt.json" ]] || return 1
+  if [[ "$phase" == setup ]]; then
+    ! grep -q '^rustup ' "$BOOT_CALLS"
+  else
+    grep -q "^rustup $BOOT_CASE/tree toolchain install --profile minimal --no-self-update$" "$BOOT_CALLS"
+  fi
 )
 
 bootstrap_rust_proxies() {
@@ -1380,6 +1424,63 @@ test_bootstrap_rust_missing_proxy_toolchain() (
      ! -e "$BOOT_CASE/existing-cargo" && ! -e "$BOOT_CASE/existing-rustup" &&
      "$(_tc_bootstrap_sha256 "$BOOT_CASE/proxies/rustc")" == "$original" ]] || return 1
   [[ "$(rustc --version)" == 'rustc 1.82.0 (fixture)' && -f "$BOOT_ROOT/receipt.json" ]]
+)
+
+# Capture declarations, including export state, without printing caller values.
+bootstrap_rust_environment_snapshot() {
+  local name
+  for name in "${!RUSTUP_@}"; do declare -p "$name"; done
+  declare -p PATH CARGO_HOME
+  declare -p RUST_RECURSION_COUNT 2>/dev/null || true
+}
+
+# The HTTP and SDK artifacts remain explicit bootstrap_fixture adapters. The
+# local, real Rustup manager must parse every poisoned environment through its
+# actual executable dispatch and settings code, without a compiler download.
+# Test both toolchain_bootstrap's subshell and the later source-build activation
+# so inherited overrides cannot reappear after successful acquisition.
+test_bootstrap_rust_real_policy() (
+  local route="$1" mode="$2" real_rustup="$3" before after fallback_digest
+  if [[ "$route" == activation ]]; then
+    bootstrap_rust_proxies missing || return 1
+  else
+    bootstrap_fixture || return 1
+    export CARGO_HOME="$BOOT_CASE/existing-cargo" RUSTUP_HOME="$BOOT_CASE/existing-rustup"
+  fi
+  export BOOT_REAL_RUSTUP_BIN="$real_rustup"
+  mkdir "$BOOT_CASE/ambient-trace" || return 1
+  printf 'this is not valid TOML = [\n' > "$BOOT_CASE/invalid-fallback.toml"
+  fallback_digest=$(_tc_bootstrap_sha256 "$BOOT_CASE/invalid-fallback.toml") || return 1
+  case "$mode" in
+    force-mode) export RUSTUP_FORCE_ARG0=rustc ;;
+    trace) export RUSTUP_TRACE_DIR="$BOOT_CASE/ambient-trace" ;;
+    fallback) export RUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS="$BOOT_CASE/invalid-fallback.toml" ;;
+    recursion) export RUST_RECURSION_COUNT=9000 ;;
+    *) return 1 ;;
+  esac
+  before=$(bootstrap_rust_environment_snapshot) || return 1
+  if [[ "$route" == activation ]]; then
+    (
+      _isb_prepare_toolchain rust "$BOOT_CASE/tree" "$BOOT_CASE/build" 15 || exit $?
+      [[ "$(command -v rustc)" == "$BOOT_ROOT/cargo/bin/rustc" &&
+         "$CARGO_HOME" == "$BOOT_ROOT/cargo" && "$RUSTUP_HOME" == "$BOOT_ROOT/rustup" ]] || exit 1
+      [[ "$(rustc --version)" == 'rustc 1.82.0 (fixture)' ]]
+    ) > "$BOOT_CASE/activation.out" 2> "$BOOT_CASE/activation.log" || return 1
+  else
+    bootstrap_run rust
+    [[ "$BOOT_STATUS" == 0 ]] || return 1
+  fi
+  after=$(bootstrap_rust_environment_snapshot) || return 1
+  [[ "$before" == "$after" && ! -e "$BOOT_CASE/existing-cargo" && ! -e "$BOOT_CASE/existing-rustup" &&
+     -f "$BOOT_ROOT/receipt.json" && -f "$BOOT_ROOT/rustup-fallback.toml" &&
+     ! -L "$BOOT_ROOT/rustup-fallback.toml" && ! -s "$BOOT_ROOT/rustup-fallback.toml" &&
+     "$(_tc_bootstrap_sha256 "$BOOT_CASE/invalid-fallback.toml")" == "$fallback_digest" ]] || return 1
+  ! compgen -G "$BOOT_CASE/ambient-trace/*" >/dev/null || return 1
+  grep -q '^real-rustup rustup-init$' "$BOOT_CALLS" &&
+    grep -q '^real-rustup rustup$' "$BOOT_CALLS" &&
+    grep -q '^real-rustup rustc$' "$BOOT_CALLS" &&
+    grep -q '^auto_self_update = "disable"$' "$BOOT_ROOT/rustup/settings.toml" &&
+    [[ "$(_tc_bootstrap_sha256 "$BOOT_ROOT/cargo/bin/rustup")" == "$(jq -r '.distribution_sha256' "$BOOT_ROOT/receipt.json")" ]]
 )
 
 test_bootstrap_rust_working_proxy_preserved() (
@@ -1502,10 +1603,12 @@ run_rust_bootstrap_tests() {
   run_test "bootstrap_rust_pinned" test_bootstrap_rust_pinned
   run_test "bootstrap_rust_unpinned" test_bootstrap_rust_unpinned
   run_test "bootstrap_rust_bad_hash" test_bootstrap_rust_bad_hash
+  run_test "bootstrap_rust_manager_changed_at_setup" test_bootstrap_rust_manager_identity setup
+  run_test "bootstrap_rust_manager_changed_during_install" test_bootstrap_rust_manager_identity install
   run_test "bootstrap_rust_missing_proxy_toolchain" test_bootstrap_rust_missing_proxy_toolchain
   run_test "bootstrap_rust_working_proxy_preserved" test_bootstrap_rust_working_proxy_preserved
   run_test "bootstrap_rust_probe_timeout_refused" test_bootstrap_rust_probe_timeout_refused
-  local mode
+  local mode route real_rustup
   for mode in exact-old exact-newer exact-compatible legacy-precedence wrong-private \
       duplicate-profile duplicate-components duplicate-targets commented-legacy interrupted no-consent; do
     run_test "bootstrap_rust_$mode" test_bootstrap_rust_requirement "$mode"
@@ -1514,6 +1617,17 @@ run_rust_bootstrap_tests() {
     run_test "bootstrap_rust_requirement_$mode" test_bootstrap_rust_requirement_boundaries "$mode"
   done
   run_test "bootstrap_rust_named_dispatch" test_bootstrap_rust_named_dispatch
+  real_rustup=$(type -P rustup || true)
+  if [[ -n "$real_rustup" && -f "$real_rustup" && -x "$real_rustup" ]]; then
+    real_rustup="$(cd "$(dirname "$real_rustup")" && pwd -P)/$(basename "$real_rustup")"
+    for route in bootstrap activation; do
+      for mode in force-mode trace fallback recursion; do
+        run_test "bootstrap_rust_real_policy_${route}_${mode}" test_bootstrap_rust_real_policy "$route" "$mode" "$real_rustup"
+      done
+    done
+  else
+    echo "  SKIP: real Rustup policy controls require a local rustup executable; SDK adapter controls still run"
+  fi
 }
 
 test_bootstrap_bun_pinned() (

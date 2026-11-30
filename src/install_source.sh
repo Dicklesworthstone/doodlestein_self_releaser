@@ -1239,8 +1239,10 @@ _isb_prepare_toolchain() {
     hash -r
     case "$language" in
         rust)
-            export CARGO_HOME="$root/cargo" RUSTUP_HOME="$root/rustup" RUSTUP_AUTO_INSTALL=0
-            unset RUSTUP_TOOLCHAIN
+            # Bootstrap runs in its own supervised subshell. Reapply its
+            # private Rustup policy here before probing/using the installed
+            # proxies, rather than restoring inherited mode/trace overrides.
+            _tc_private_rust_environment "$root" || return $?
             if [[ "$(jq -r '.rustup_toolchain // ""' "$root/receipt.json")" == stable ]]; then
                 export RUSTUP_TOOLCHAIN=stable
             fi

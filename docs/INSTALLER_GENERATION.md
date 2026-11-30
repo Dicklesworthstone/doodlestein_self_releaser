@@ -1559,6 +1559,21 @@ supervision as source compilation. Failures retain diagnostics and cannot replac
 an installed application; successful temporary state follows the installer's
 existing cleanup policy. Source code execution is not sandboxed.
 
+Private Rust provisioning clears inherited Rustup mode, tracing, configuration
+and recursion overrides before invoking its verified manager. Its Unix fallback
+settings are an empty regular TOML file inside the attempt, alongside private
+Cargo and Rustup homes and explicit official distribution roots. The same policy
+is applied again when the source installer activates the returned compiler, so
+ambient overrides cannot reappear across the supervised bootstrap boundary.
+Compatible existing compilers retain their existing selection policy.
+
+Rustup self-update is disabled in the private settings and each toolchain install
+uses `--no-self-update`. The installed manager must match the SHA-256-verified
+download before it is used and after compiler installation and version probes.
+A changed manager fails before successful bootstrap evidence is issued. These
+checks preserve the verified manager identity; they do not add an independent
+signature over upstream distribution metadata.
+
 Successful source receipts include a `toolchain` object when bootstrap was used,
 recording the compiler version, platform, distribution URL and verified hash.
 Temporary compiler paths are excluded from the public source receipt.
