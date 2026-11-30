@@ -8,6 +8,8 @@
 # --host-capacity-only covers the same queue with real one-slot host leases.
 # --coordinator-cancellation-only stops queued targets after a cancelled backend,
 # drains active peers and preserves successful receipts despite late cleanup death.
+# --workflow-backend-cancellation-only sends actual signals from the external
+# act endpoint through workflow execution, worker receipts and the same queue.
 # --native-preparation-cancellation-only exercises production Rust preparation
 # through that coordinator using actual signal-terminated remote children.
 # --go-output-ownership-only verifies that command-selected absolute Go outputs
@@ -2623,11 +2625,13 @@ if mode == 'readiness':
     # structured result. No compiler or successful artifact is simulated.
     raise SystemExit(1)
 if mode.startswith('backend-cancel-'):
+    if os.environ.get('DSR_STDIN_ACT_ARTIFACTS'):
+        (Path(os.environ['DSR_STDIN_ACT_ARTIFACTS']) / 'partial.bin').write_bytes(b'interrupted act output\n')
     if target == 'linux/amd64':
         while not (case / 'cancel-ready').is_file():
             time.sleep(0.02)
         code = int(mode.rsplit('-', 1)[1])
-        if mode.startswith('backend-cancel-native-'):
+        if mode.startswith(('backend-cancel-native-', 'backend-cancel-workflow-')):
             selected_signal = signal.SIGINT if code == 130 else signal.SIGTERM
             signal.signal(selected_signal, signal.SIG_DFL)
             os.kill(os.getpid(), selected_signal)
@@ -2648,12 +2652,31 @@ if mode == 'failure' and target == 'linux/amd64':
 if mode in ('child-malformed-zero', 'child-malformed-exit'):
     print('{unfinished-result}', flush=True)
     raise SystemExit(0)
-artifact = case / 'output' / (slug + '.bin')
+artifact = Path(os.environ.get('DSR_STDIN_ACT_ARTIFACTS', str(case / 'output'))) / (slug + '.bin')
 artifact.write_bytes(('artifact for ' + target + '\n').encode())
 status = 'ok' if mode == 'child-ok-exit' else 'passed' if mode == 'child-passed-exit' else 'success'
 print(json.dumps(dict(platform=target, method='native', host=host, status=status, exit_code=0,
                      artifact_path=str(artifact), artifact_paths=[str(artifact)])), flush=True)
 ''')
+
+workflow_tools = root / 'workflow-tools'
+workflow_tools.mkdir()
+workflow_runner = workflow_tools / 'act'
+workflow_runner.write_text(r'''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+job = args[args.index('-j') + 1]
+target = job.removeprefix('build_').replace('_', '/')
+os.environ['DSR_STDIN_ACT_ARTIFACTS'] = args[args.index('--artifact-server-path') + 1]
+case = os.environ['DSR_STDIN_CASE']
+history = Path(case) / 'invocations.jsonl'
+attempt = 1 + sum(json.loads(line)['target'] == target
+                  for line in history.read_text().splitlines()) if history.exists() else 1
+os.execv(sys.executable, [sys.executable, os.environ['DSR_STDIN_WORKER'],
+         case, target, str(attempt), os.environ['DSR_STDIN_MODE'], 'act-local'])
+''')
+workflow_runner.chmod(0o755)
 
 driver = root / 'driver.sh'
 driver.write_text(r'''#!/usr/bin/env bash
@@ -2662,6 +2685,11 @@ source "$DSR_STDIN_PROJECT/src/logging.sh"
 source "$DSR_STDIN_PROJECT/src/config.sh"
 source "${DSR_TEST_BUILD_STATE:-$DSR_STDIN_PROJECT/src/build_state.sh}"
 source "$DSR_STDIN_MODULE"
+# External workflow execution is the only substituted act boundary. Keep
+# act_run_workflow, its owned watchdog and every orchestration layer intact.
+if [[ -f "$DSR_STDIN_CASE/source/workflow.yml" ]]; then
+    act_check() { return 0; }
+fi
 if [[ "$DSR_STDIN_MODE" == source-sync-recovery || "$DSR_STDIN_MODE" == readiness-recovery ]]; then
     # Keep the real state updater. Pause its caller at two precise durable
     # boundaries so SIGKILL leaves an authentic coordinator-loss checkpoint.
@@ -2908,6 +2936,14 @@ def fixture(jobs, mode):
                                              for target, host in hosts.items()}}
     if mode.startswith('backend-cancel-native-'):
         configuration.update(language='rust', build_cmd='cargo build --release', linux_glibc_floor='native')
+    if mode.startswith('backend-cancel-workflow-'):
+        configuration.update(workflow='workflow.yml',
+                             act_job_map={target: 'build_' + target.replace('/', '_') for target in targets},
+                             act_overrides={'platform_image': 'fixture'})
+        (case / 'source/workflow.yml').write_text(json.dumps({
+            'name': 'workflow signal fixture', 'on': 'push',
+            'jobs': {job: {'runs-on': 'ubuntu-latest', 'steps': [{'run': 'echo fixture'}]}
+                     for job in configuration['act_job_map'].values()}}))
     (case / 'config/repos.d/stdinfixture.yaml').write_text(json.dumps(configuration))
     return case, str(uuid.uuid4())
 
@@ -2920,6 +2956,8 @@ def invocation_env(case, identity, jobs, mode, phase, retry_max=3):
                DSR_STDIN_WORKER=str(worker), DSR_STDIN_CASE=str(case), DSR_STDIN_RUN=identity,
                DSR_STDIN_JOBS=str(jobs), DSR_STDIN_MODE=mode, DSR_STDIN_PHASE=phase,
                DSR_DISABLE_HOST_SELECTOR='1', DSR_RETRY_MAX=str(retry_max), NO_COLOR='1')
+    if (case / 'source/workflow.yml').is_file():
+        env['PATH'] = str(workflow_tools) + os.pathsep + os.environ['PATH']
     env.pop('DSR_BUILD_LOCK_HELD_BY_CALLER', None)
     return env
 
@@ -2978,18 +3016,19 @@ def invoke(case, identity, jobs, mode, phase, retry_max=3, expected_code=None):
             'missing-receipt': 6, 'killed-worker': 6,
             'coordinator-exit': 6, 'coordinator-stream': 6, 'coordinator-identity': 6}[mode]
     check(case.name + '/' + phase + ': aggregate preserves the real exit status', code == expected_code)
-    check(case.name + '/' + phase + ': exactly six ordered target rows',
-          value['run_id'] == identity and value['summary']['total'] == 6 and
+    check(case.name + '/' + phase + ': exactly %d ordered target rows' % len(targets),
+          value['run_id'] == identity and value['summary']['total'] == len(targets) and
           [row['platform'] for row in value['targets']] == targets)
     return value, state
 
 
 def verify_attempts(case, value, state, expected_counts, expected_codes, label, dispatch_counts=None):
     seen = events(case)
+    target_count = len(targets)
     successes = sum(target in expected_counts and target not in expected_codes for target in targets)
     check(label + ': aggregate counts match completed and unsuccessful targets',
-          value['summary'] == {'total': 6, 'success': successes, 'failed': 6 - successes} and
-          value['status'] == ('success' if successes == 6 else 'partial' if successes else 'failed'))
+          value['summary'] == {'total': target_count, 'success': successes, 'failed': target_count - successes} and
+          value['status'] == ('success' if successes == target_count else 'partial' if successes else 'failed'))
     check(label + ': actual invocations match each configured target exactly',
           Counter(event['target'] for event in seen) == Counter(expected_counts))
     check(label + ': worker prelude and descendant receive isolated stdin',
@@ -3100,6 +3139,46 @@ if sys.argv[3] == '--native-preparation-cancellation-only':
               not list((case / 'output').glob('*.bin')) and
               all(not row.get('resume_artifacts') for row in first['targets']))
     print('Native preparation coordinator cancellation: %d checks passed' % checks, flush=True)
+    raise SystemExit(0)
+
+if sys.argv[3] == '--workflow-backend-cancellation-only':
+    configured_targets = targets
+    for jobs, code in ((1, 130), (3, 143)):
+        # Keep one queued target beyond the admitted wave. The parallel case
+        # also owns two active peers that must stop before explicit resume.
+        targets = configured_targets[:jobs + 1]
+        mode = 'backend-cancel-workflow-' + str(code)
+        case, identity = fixture(jobs, mode)
+        first, state = invoke(case, identity, jobs, mode, 'first', expected_code=130)
+        counts = {target: 1 for target in targets[:jobs]}
+        codes = {target: code if index == 0 else 130
+                 for index, target in enumerate(targets[:jobs])}
+        verify_attempts(case, first, state, counts, codes, case.name + '/cancel')
+        check(case.name + ': actual act endpoint signal stops queued workflow tasks',
+              len(events(case)) == jobs and first['targets'][0]['exit_code'] == code and
+              first['targets'][0]['method'] == 'act' and
+              all(row['status'] == 'skipped' and row['attempt'] == 0
+                  for row in first['targets'][jobs:]) and state['status'] == 'failed')
+        check(case.name + ': interrupted uploaded bytes never become reusable artifacts',
+              len(list((case / 'artifacts').glob('*/partial.bin'))) == jobs and
+              all(not row.get('resume_artifacts') and not row.get('artifact_dir') and
+                  not row.get('artifact_paths') for row in first['targets']))
+        for event in events(case):
+            probe = subprocess.run(['ps', '-p', str(event['pid']), '-o', 'stat='],
+                                   capture_output=True, timeout=2)
+            check(case.name + ': actual workflow peer is drained before return',
+                  probe.returncode != 0 or probe.stdout.strip().startswith(b'Z'))
+        workspace = case / 'state/builds/stdinfixture/1.0.0' / identity
+        immutable = {path: path.read_bytes() for directory in ('artifacts', 'logs', 'results')
+                     for path in ((case / directory) if directory == 'artifacts' else
+                                  workspace / directory).rglob('*') if path.is_file()}
+        resumed, resumed_state = invoke(case, identity, 3, 'success', 'resume')
+        expected_counts = {target: counts.get(target, 0) + 1 for target in targets}
+        verify_attempts(case, resumed, resumed_state, expected_counts, {}, case.name + '/resume')
+        check(case.name + ': explicit retry completes without rewriting interrupted evidence',
+              all(not row.get('resume_reused') for row in resumed['targets']) and
+              all(path.read_bytes() == data for path, data in immutable.items()))
+    print('Workflow backend coordinator cancellation: %d checks passed' % checks, flush=True)
     raise SystemExit(0)
 
 if sys.argv[3] == '--coordinator-cancellation-only':
@@ -6947,6 +7026,7 @@ if [[ "${1:-}" == --worker-lifecycle-only ]]; then
 fi
 
 if [[ "${1:-}" == --coordinator-cancellation-only || "${1:-}" == --native-preparation-cancellation-only ||
+      "${1:-}" == --workflow-backend-cancellation-only ||
       "${1:-}" == --native-cancellation-receipt-failure-only ||
       "${1:-}" == --stdin-isolation-only || "${1:-}" == --coordinator-receipt-only ||
       "${1:-}" == --sidecar-recovery-only || "${1:-}" == --worker-completion-only ||

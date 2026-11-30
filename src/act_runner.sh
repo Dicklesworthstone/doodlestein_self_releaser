@@ -3546,13 +3546,20 @@ act_run_workflow() {
             2>&1 | tee -a "$log_file" >&2
     fi
     local exit_code=${PIPESTATUS[0]}
-    local source_valid=true
-    if [[ "$source_layout" != null ]] && ! act_source_verify "$source_layout"; then
+    local source_valid=true workflow_interrupted=false
+    if _act_artifact_transfer_interrupted "$exit_code"; then
+        # A stopped runner can leave uploads and damaged control files behind.
+        # Preserve its actual signal before any later verification or receipt
+        # failure can turn cancellation into a retryable compilation failure.
+        # The coordinator uses this outcome to stop queued work and drain peers.
+        workflow_interrupted=true
+    fi
+    if ! $workflow_interrupted && [[ "$source_layout" != null ]] && ! act_source_verify "$source_layout"; then
         _log_error "Pinned workflow source evidence changed during execution"
         source_valid=false
         exit_code=4
     fi
-    if [[ "$event_plan" != null ]] &&
+    if ! $workflow_interrupted && [[ "$event_plan" != null ]] &&
        { [[ ! -f "$event_file" || -L "$event_file" ]] ||
          [[ "$(_act_sha256 "$event_file")" != "$(jq -r .payload_sha256 <<< "$event_plan")" ]]; }; then
         _log_error "Admitted workflow event changed during execution"
@@ -3566,9 +3573,18 @@ act_run_workflow() {
 
     # Output results as JSON (to stdout)
     local artifact_count status
-    artifact_count=$(find "$artifact_dir" -type f 2>/dev/null | wc -l)
+    artifact_count=0
+    if ! $workflow_interrupted; then
+        artifact_count=$(find "$artifact_dir" -type f 2>/dev/null | wc -l)
+    fi
 
-    if ! $source_valid; then
+    if $workflow_interrupted; then
+        _log_error "Workflow interrupted (exit $exit_code); explicit retry is required"
+        status="failed"
+        # Keep incomplete bytes at their logged location for diagnosis, but
+        # never advertise them as this invocation's reusable build inventory.
+        artifact_dir=""
+    elif ! $source_valid; then
         status="failed"
     elif [[ "$exit_code" -eq 0 ]]; then
         _log_ok "Workflow completed successfully in ${duration}s"
@@ -3608,7 +3624,10 @@ act_run_workflow() {
             log_file: $log_file
         } + (if $source_layout == null then {} else {source_layout:$source_layout} end) +
         (if $workflow_event[0] == null then {} else {workflow_event:$workflow_event[0]} end)' \
-        3<<< "$event_plan" || return 4
+        3<<< "$event_plan" || {
+            $workflow_interrupted && return "$exit_code"
+            return 4
+        }
 
     return "$exit_code"
 }

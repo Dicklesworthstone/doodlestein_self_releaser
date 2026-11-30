@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # test_act_runner.sh - Unit tests for act_runner.sh module
 #
-# Usage: ./test_act_runner.sh [--tag-event-only | --workflow-isolation-only | --worker-admission-cancel-only | --typed-companions-only | --shared-matrix-only | --workflow-variants-only | --variant-companions-only]
+# Usage: ./test_act_runner.sh [--tag-event-only | --workflow-isolation-only | --workflow-backend-cancellation-only | --worker-admission-cancel-only | --typed-companions-only | --shared-matrix-only | --workflow-variants-only | --variant-companions-only]
 #
 # Tests act integration functions without actually running Docker
 
@@ -2981,6 +2981,148 @@ PY
     fi
 }
 
+test_workflow_backend_cancellation() {
+    log_test "Actual workflow endpoint signals survive post-run diagnostics"
+    if python3 - "${DSR_TEST_ACT_RUNNER:-$SRC_DIR/act_runner.sh}" <<'PY'
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+module = sys.argv[1]
+root = Path(tempfile.mkdtemp(prefix='dsr-workflow-backend-signal-'))
+print('Retained workflow endpoint fixtures: ' + str(root), flush=True)
+checks, failures = 0, []
+
+def check(label, value):
+    global checks
+    checks += 1
+    print(('PASS ' if value else 'FAIL ') + label, flush=True)
+    if not value:
+        failures.append(label)
+
+# Only act's external execution is simulated. The owned watchdog, process
+# status, event bytes, production workflow runner and JSON receipt are real.
+runner = root / 'act'
+runner.write_text(r'''#!/usr/bin/env python3
+import os, signal, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+case = Path(os.environ['DSR_WORKFLOW_SIGNAL_CASE'])
+artifacts = Path(args[args.index('--artifact-server-path') + 1])
+(artifacts / 'partial.bin').write_bytes(b'retained workflow output\n')
+(case / 'started').write_text('actual runner started\n')
+if os.environ['DSR_WORKFLOW_EVENT_DAMAGE'] == '1':
+    Path(args[args.index('--eventpath') + 1]).write_text('{}\n')
+code = os.environ['DSR_WORKFLOW_SIGNAL_CODE']
+if code == 'deadline':
+    while True:
+        time.sleep(0.05)
+if code in ('130', '143', '137'):
+    selected = {'130': signal.SIGINT, '143': signal.SIGTERM, '137': signal.SIGKILL}[code]
+    if selected != signal.SIGKILL:
+        signal.signal(selected, signal.SIG_DFL)
+    os.kill(os.getpid(), selected)
+    raise SystemExit('signal unexpectedly returned')
+raise SystemExit(int(code))
+''')
+runner.chmod(0o755)
+program = r'''source "$1" || exit 3
+act_check() { return 0; }
+_ACT_WORKFLOW_EVENT_PLAN=$(_act_workflow_event_plan_from_json v1.2.3 <<< '{}') || exit 4
+if [[ "$DSR_WORKFLOW_SOURCE_FAILURE" == 1 ]]; then
+    # Inject a post-execution source-verifier refusal, while keeping its
+    # initial admission successful. It must never run after a stopped endpoint.
+    _ACT_WORKFLOW_SOURCE_TOOL=fixture
+    _act_release_source_dependency_checkouts_json() { printf '[{}]\n'; }
+    _act_load_source_layout() { return 0; }
+    act_source_plan() { printf '{"identity":{}}\n'; }
+    act_source_materialize() {
+        command jq -nc --arg root "$DSR_WORKFLOW_SIGNAL_CASE" \
+            '{root:$root,projected_workflow:"workflow.yml"}'
+    }
+    act_source_verify() {
+        if [[ -f "$DSR_WORKFLOW_SIGNAL_CASE/source-before" ]]; then
+            printf 'post-run verifier reached\n' > "$DSR_WORKFLOW_SIGNAL_CASE/source-after"
+            return 4
+        fi
+        printf 'pre-run source admitted\n' > "$DSR_WORKFLOW_SIGNAL_CASE/source-before"
+    }
+fi
+if [[ "$DSR_WORKFLOW_RECEIPT_FAILURE" == 1 ]]; then
+    jq() {
+        if [[ "${FUNCNAME[1]:-}" == act_run_workflow && "$#" -ge 3 &&
+              "$1" == -nc && "$2" == --arg && "$3" == run_id ]]; then
+            printf 'terminal receipt serializer failed\n' > "$DSR_WORKFLOW_SIGNAL_CASE/receipt-failure"
+            return 23
+        fi
+        command jq "$@"
+    }
+fi
+act_run_workflow "$2" workflow.yml build push v1.2.3 -P ubuntu-latest=fixture
+'''
+cases = (
+    ('success', '0', False, False, False, 0),
+    ('ordinary-failure', '19', False, False, False, 6),
+    ('deadline', 'deadline', False, False, False, 5),
+    ('killed', '137', False, False, False, 6),
+    ('interrupt', '130', False, False, False, 130),
+    ('terminate', '143', False, False, False, 143),
+    ('interrupt-event-damage', '130', True, False, False, 130),
+    ('terminate-source-failure', '143', False, True, False, 143),
+    ('interrupt-receipt-failure', '130', False, False, True, 130),
+    ('terminate-event-receipt-failure', '143', True, False, True, 143),
+    ('success-event-damage', '0', True, False, False, 4),
+    ('success-source-failure', '0', False, True, False, 4),
+)
+for label, code, event_damage, source_failure, receipt_failure, expected in cases:
+    case = root / label
+    case.mkdir()
+    (case / 'workflow.yml').write_text('name: fixture\non: push\njobs: {}\n')
+    env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH'],
+               ACT_ARTIFACTS_DIR=str(case / 'artifacts'), ACT_LOGS_DIR=str(case / 'logs'),
+               ACT_TIMEOUT='1' if code == 'deadline' else '20',
+               DSR_WORKFLOW_SIGNAL_CASE=str(case), DSR_WORKFLOW_SIGNAL_CODE=code,
+               DSR_WORKFLOW_EVENT_DAMAGE=str(int(event_damage)),
+               DSR_WORKFLOW_SOURCE_FAILURE=str(int(source_failure)),
+               DSR_WORKFLOW_RECEIPT_FAILURE=str(int(receipt_failure)))
+    result = subprocess.run(['bash', '-c', program, '_', module, str(case)], env=env,
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+    (case / 'stdout.json').write_bytes(result.stdout)
+    (case / 'stderr.log').write_bytes(result.stderr)
+    check(label + ': actual runner executed', (case / 'started').is_file())
+    check(label + ': original signal or existing failure class reaches caller', result.returncode == expected)
+    interrupted = code in ('130', '143')
+    if receipt_failure:
+        check(label + ': failed serializer emits no accepted receipt',
+              (case / 'receipt-failure').is_file() and not result.stdout)
+    else:
+        receipt = json.loads(result.stdout)
+        check(label + ': receipt agrees with the observed process status', receipt['exit_code'] == expected)
+        if interrupted:
+            check(label + ': interruption withdraws reusable upload authority',
+                  receipt['status'] == 'failed' and receipt['artifact_dir'] == '' and receipt['artifact_count'] == 0)
+    if source_failure:
+        check(label + ': source admission precedes execution and postcheck never replaces cancellation',
+              (case / 'source-before').is_file() and
+              (case / 'source-after').exists() == (not interrupted))
+    payloads = list((case / 'artifacts').glob('*/partial.bin'))
+    check(label + ': original diagnostic bytes are retained unchanged',
+          len(payloads) == 1 and payloads[0].read_bytes() == b'retained workflow output\n')
+
+(root / 'summary.json').write_text(json.dumps(dict(checks=checks, failures=failures)) + '\n')
+print('Workflow endpoint outcomes: %d checks, %d failures' % (checks, len(failures)), flush=True)
+raise SystemExit(bool(failures))
+PY
+    then
+        log_pass "Backend signals remain terminal despite source, event and receipt failures"
+    else
+        log_fail "Workflow endpoint cancellation regression"
+    fi
+}
+
 test_workflow_process_cancellation() {
     log_test "Real workflow cancellation and bounded timeout escalation"
     if python3 - "$SRC_DIR/act_runner.sh" <<'PY'
@@ -3629,6 +3771,11 @@ main() {
         [[ "$FAIL_COUNT" -eq 0 ]]
         return
     fi
+    if [[ "${1:-}" == "--workflow-backend-cancellation-only" ]]; then
+        test_workflow_backend_cancellation
+        [[ "$FAIL_COUNT" -eq 0 ]]
+        return
+    fi
     if [[ "${1:-}" == "--native-guard-only" ]]; then
         test_unix_native_build_guard
         [[ "$FAIL_COUNT" -eq 0 ]]
@@ -3672,6 +3819,7 @@ main() {
     test_timeout_descendant_cancellation
     test_timeout_owned_groups
     test_workflow_process_cancellation
+    test_workflow_backend_cancellation
     test_worker_admission_cancellation
     test_unix_native_build_guard
 
