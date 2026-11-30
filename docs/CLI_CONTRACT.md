@@ -2689,6 +2689,12 @@ must explicitly select `publication_mode: source-only` in its `repos.d` entry,
 with `tool_name`, `repo` and `local_path`; binary build configuration and a
 conflicting legacy registry entry are refused.
 
+The optional `enabled` field must be a YAML boolean. `enabled: false`, including
+the selection retained by `repos remove`, disables automation while preserving
+explicit `release source-only` requests. Strings, numbers, null and structured
+values are refused. This setting remains part of the exact configuration
+fingerprint bound to publication and recovery receipts.
+
 ```bash
 dsr release source-only <tool> <version> --notes-file <file> --no-dispatch
 dsr release source-only <tool> --tag <exact-tag> --notes-file <file> --no-dispatch

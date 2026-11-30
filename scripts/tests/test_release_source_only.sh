@@ -20,7 +20,8 @@ import tempfile
 root = Path(sys.argv[1])
 os.umask(0o077)
 work = Path(tempfile.mkdtemp(prefix='dsr-source-release-'))
-source = Path(os.environ.get('DSR_TEST_COMMAND_FILE', str(root / 'dsr'))).read_text()
+command_file = Path(os.environ.get('DSR_TEST_COMMAND_FILE', str(root / 'dsr')))
+source = command_file.read_text()
 names = ['_source_release_identity', '_source_release_metadata_matches',
          '_source_release_observe', '_source_release_restore_draft',
          '_source_release_inputs_match',
@@ -214,6 +215,114 @@ export DSR_SOURCE_TEST_CONTROLLER_PID="$BASHPID"
     return proc, requests
 
 
+def prepare_real_cli():
+    cli = work / 'cli'
+    if cli.exists():
+        return cli
+    (cli / 'src').mkdir(parents=True)
+    shutil.copyfile(command_file, cli / 'dsr')
+    for module in (root / 'src').glob('*.sh'):
+        shutil.copyfile(module, cli / 'src' / module.name)
+    # Keep option parsing, source admission and custody real. Only the GitHub
+    # authentication and HTTP boundary are replaced with the existing fixture.
+    with (cli / 'src' / 'github.sh').open('a') as handle:
+        handle.write('\ngh_check() { return 0; }\ngh_check_token() { return 0; }\n'
+                     'gh_api() { python3 "$CASE/api.py" < <(printf \'%s\\0\' "$@"); }\n')
+    return cli
+
+
+def test_removed_source_only_release():
+    cli = prepare_real_cli()
+
+    def run(case, label, arguments):
+        env = dict(os.environ, CASE=str(case), DSR_CONFIG_DIR=str(case),
+                   DSR_CONFIG_FILE=str(case / 'config.yaml'),
+                   DSR_REPOS_FILE=str(case / 'repos.yaml'),
+                   DSR_HOSTS_FILE=str(case / 'hosts.yaml'),
+                   DSR_STATE_DIR=str(case / 'state'), DSR_CACHE_DIR=str(case / 'cache'),
+                   DSR_LOG_FILE=str(case / 'state' / 'run.log'),
+                   ACT_REPOS_DIR=str(case / 'repos.d'), NO_COLOR='1')
+        proc = subprocess.run(['bash', str(cli / 'dsr'), '--json'] + arguments,
+                              env=env, capture_output=True, text=True, timeout=60)
+        (case / (label + '.stdout')).write_text(proc.stdout)
+        (case / (label + '.stderr')).write_text(proc.stderr)
+        return proc
+
+    def release_arguments(case, dry=True):
+        return (['--dry-run'] if dry else []) + [
+            'release', 'source-only', 'app', '1.2.3',
+            '--notes-file', str(case / 'notes.md'), '--no-dispatch']
+
+    case, repo, config = setup('removed-source-only-cli')
+    removed = run(case, 'remove', ['repos', 'remove', 'app'])
+    assert_ok('real CLI removes source-only automation with no legacy registry',
+              removed.returncode == 0 and not (case / 'repos.yaml').exists())
+    recipe = case / 'repos.d' / 'app.yaml'
+    disabled = json.loads(subprocess.check_output(['yq', '-o=json', '.', str(recipe)], text=True))
+    assert_ok('source-only removal preserves its recipe and sets boolean enabled false',
+              disabled == dict(config, enabled=False))
+    disabled_bytes = recipe.read_bytes()
+    preview = run(case, 'preview', release_arguments(case))
+    assert_ok('real CLI permits explicit source-only preview after automation removal',
+              preview.returncode == 0)
+    envelope = json.loads(preview.stdout)
+    requests = [json.loads(line) for line in (case / 'requests.jsonl').read_text().splitlines()]
+    assert_ok('removed source-only preview has a truthful result and no publication effects',
+              envelope['command'] == 'release source-only' and envelope['exit_code'] == 0 and
+              not any('--post' in request or '--method' in request for request in requests) and
+              not (case / 'state' / 'source-only').exists() and recipe.read_bytes() == disabled_bytes)
+    published = run(case, 'publish', release_arguments(case, dry=False))
+    assert_ok('real CLI can explicitly publish the removed source-only recipe', published.returncode == 0)
+    envelope = json.loads(published.stdout)
+    receipt = json.loads(Path(envelope['details']['receipt']).read_text())
+    remote = json.loads((case / 'remote.json').read_text())
+    requests = [json.loads(line) for line in (case / 'requests.jsonl').read_text().splitlines()]
+    assert_ok('manual publication keeps the automation opt-out and binds its exact recipe',
+              recipe.read_bytes() == disabled_bytes and receipt['status'] == 'success' and
+              receipt['config_sha256'] == hashlib.sha256(disabled_bytes).hexdigest() and
+              receipt['git_sha'] == (case / 'sha').read_text().strip() and
+              envelope['details']['draft'] is False and remote['draft'] is False and remote['assets'] == [] and
+              sum('--post' in request for request in requests) == 1 and
+              sum('/assets?' in request[0] for request in requests) >= 2)
+
+    case, repo, config = setup('enabled-true-source-only-cli')
+    config['enabled'] = True
+    (case / 'repos.d' / 'app.yaml').write_text(json.dumps(config))
+    preview = run(case, 'preview', release_arguments(case))
+    assert_ok('source-only admission also accepts explicit boolean enabled true', preview.returncode == 0)
+
+    for label, value in [('null', None), ('string', 'false'), ('number', 0), ('array', []), ('mapping', {})]:
+        case, repo, config = setup('invalid-source-only-enabled-' + label)
+        config['enabled'] = value
+        (case / 'repos.d' / 'app.yaml').write_text(json.dumps(config))
+        rejected = run(case, 'reject', release_arguments(case))
+        assert_ok('source-only refuses ' + label + ' enabled metadata before GitHub requests',
+                  rejected.returncode == 4 and not (case / 'requests.jsonl').read_text() and
+                  not (case / 'state' / 'source-only').exists())
+
+    for label, fields in [
+        ('build-command', {'build_cmd': 'cargo build --release'}),
+        ('targets', {'targets': ['linux/amd64']}),
+        ('binary-contract', {'release_contract': {'exact_primary_assets': {'linux/amd64': 'app.tar.gz'}}}),
+        ('inheritance', {'extends': 'binary.yaml'}),
+        ('registry', {}),
+        ('dispatch', {}),
+    ]:
+        case, repo, config = setup('disabled-source-only-refuses-' + label)
+        config.update(fields, enabled=False)
+        (case / 'repos.d' / 'app.yaml').write_text(json.dumps(config))
+        if label == 'registry':
+            (case / 'repos.yaml').write_text(json.dumps({'tools': {'app': {
+                'repo': config['repo'], 'local_path': config['local_path']}}}))
+        arguments = release_arguments(case)
+        if label == 'dispatch':
+            arguments.append('--dispatch')
+        rejected = run(case, 'reject', arguments)
+        assert_ok('disabled source-only still refuses ' + label + ' before GitHub requests',
+                  rejected.returncode == 4 and not (case / 'requests.jsonl').read_text() and
+                  not (case / 'state' / 'source-only').exists())
+
+
 def test_source_only_interruptions(smoke=False):
     names=('tag','initial-scan','create-before','create-after','created-scan','inventory',
            'pre-publish-tag','publish-before','publish-after','post-read','post-inventory',
@@ -317,11 +426,17 @@ def test_source_only_interruptions(smoke=False):
                               if record['status']=='pending'))
 
 
+if os.environ.get('DSR_TEST_SOURCE_ONLY_AUTOMATION_ONLY') == '1':
+    test_removed_source_only_release()
+    print(json.dumps({'passed':True,'checks':checks,'fixtures':str(work)}),flush=True)
+    raise SystemExit(0)
+
 if os.environ.get('DSR_TEST_SOURCE_ONLY_INTERRUPTION_ONLY')=='1':
     test_source_only_interruptions()
     print(json.dumps({'passed':True,'checks':checks,'fixtures':str(work)}),flush=True)
     raise SystemExit(0)
 
+test_removed_source_only_release()
 test_source_only_interruptions(smoke=True)
 
 for label,control in [('publish',{}),('lost-post',{'lost_post':True}),('lost-patch',{'lost_patch':True}),('annotated-remote',{'annotated_remote':True})]:
@@ -718,12 +833,7 @@ reject_run=subprocess.run(['bash',str(root/'dsr'),'--json','--dry-run','release'
 assert_ok('real CLI global flags preserve dispatch refusal',reject_run.returncode==4)
 # Exercise real main/global option parsing and every production module. Only
 # the copied GitHub HTTP boundary is replaced; source-only logic is unchanged.
-cli=work/'cli'; (cli/'src').mkdir(parents=True)
-shutil.copyfile(root/'dsr',cli/'dsr')
-for module in (root/'src').glob('*.sh'): shutil.copyfile(module,cli/'src'/module.name)
-with (cli/'src'/'github.sh').open('a') as f:
-    f.write('\ngh_check() { return 0; }\ngh_check_token() { return 0; }\n'
-            'gh_api() { python3 "$CASE/api.py" < <(printf \'%s\\0\' "$@"); }\n')
+cli=prepare_real_cli()
 case,repo,config=setup('real-cli-dry-run')
 env=dict(os.environ,CASE=str(case),DSR_CONFIG_DIR=str(case),DSR_STATE_DIR=str(case/'state'),NO_COLOR='1')
 real_cli=subprocess.run(['bash',str(cli/'dsr'),'--json','--dry-run','release','source-only','app','1.2.3','--notes-file',str(case/'notes.md'),'--no-dispatch'],env=env,capture_output=True,text=True,timeout=60)

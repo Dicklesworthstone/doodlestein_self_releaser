@@ -1206,6 +1206,11 @@ local_path: /absolute/path/to/example
 publication_mode: source-only
 ```
 
+An optional boolean `enabled: false` excludes the tool from automation and
+preserves explicitly requested source-only releases, including after
+`dsr repos remove example`. The setting remains bound to the exact configuration
+recorded in publication and recovery receipts.
+
 ```bash
 dsr release source-only example 1.2.3 --notes-file release-notes.md --no-dispatch
 dsr release source-only example --tag example-v1.2.3 --notes-file release-notes.md --no-dispatch

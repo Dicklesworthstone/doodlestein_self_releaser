@@ -9958,7 +9958,8 @@ EOF
     config=$(_config_read_single_mapping_json "$config_file") || return 4
     [[ "$(_gh_asset_sha256 "$config_file")" == "$config_sha" ]] || return 4
     if ! jq -e --arg tool "$tool" 'type == "object" and
-        (((keys) - ["tool_name","repo","local_path","publication_mode"]) | length == 0) and
+        (((keys) - ["tool_name","repo","local_path","publication_mode","enabled"]) | length == 0) and
+        ((has("enabled") | not) or (.enabled | type == "boolean")) and
         (.tool_name == null or .tool_name == $tool) and
         (.repo | type == "string" and length > 0) and
         (.local_path | type == "string" and startswith("/")) and
