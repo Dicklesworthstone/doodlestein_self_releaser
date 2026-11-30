@@ -875,6 +875,31 @@ _tc_bootstrap_go() {
     _TC_BOOTSTRAP_SHA="$digest"
 }
 
+# Reset Rustup's process policy whenever a private compiler is activated.
+# Homes alone do not isolate Rustup: FORCE_ARG0 changes executable dispatch,
+# TRACE_DIR writes elsewhere, and Unix fallback settings are read separately
+# from RUSTUP_HOME. This helper is called only within the source attempt's
+# subshell; an existing installed compiler keeps the caller's normal policy.
+_tc_private_rust_environment() {
+    local root="$1" name fallback="$1/rustup-fallback.toml"
+    [[ "$root" == /* && -d "$root" && ! -L "$root" ]] || return 4
+    if [[ -e "$fallback" || -L "$fallback" ]]; then
+        [[ -f "$fallback" && ! -L "$fallback" && ! -s "$fallback" ]] || {
+            _tc_log_error 'Private Rustup fallback settings must remain an empty regular file'
+            return 7
+        }
+    else
+        (umask 077; set -C; : > "$fallback") || return 1
+    fi
+    for name in "${!RUSTUP_@}"; do unset "$name" || return 4; done
+    unset RUST_RECURSION_COUNT || return 4
+    export CARGO_HOME="$root/cargo" RUSTUP_HOME="$root/rustup" RUSTUP_AUTO_INSTALL=0 || return 4
+    export RUSTUP_DIST_SERVER=https://static.rust-lang.org RUSTUP_UPDATE_ROOT=https://static.rust-lang.org/rustup || return 4
+    # An empty fallback TOML file has no default_toolchain. Do not let a
+    # system/user fallback file select or prevent this isolated compiler.
+    export RUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS="$fallback" || return 4
+}
+
 _tc_bootstrap_rust() {
     local tree="$1" root="$2" platform="$3" host libc expected actual cursor boundary pinned=false
     cursor="$tree"; boundary="$tree"
@@ -895,13 +920,16 @@ _tc_bootstrap_rust() {
     actual=$(_tc_bootstrap_sha256 "$root/rustup-init") || return $?
     [[ "$actual" == "$expected" ]] || { _tc_log_error 'Rustup distribution checksum mismatch'; return 7; }
     chmod 700 "$root/rustup-init" || return 1
-    export CARGO_HOME="$root/cargo" RUSTUP_HOME="$root/rustup" RUSTUP_AUTO_INSTALL=0
-    export RUSTUP_DIST_SERVER=https://static.rust-lang.org RUSTUP_UPDATE_ROOT=https://static.rust-lang.org/rustup
+    _tc_private_rust_environment "$root" || return $?
     export RUSTUP_INIT_SKIP_PATH_CHECK=yes
-    unset RUSTUP_TOOLCHAIN
     export PATH="$CARGO_HOME/bin:$PATH"
     "$root/rustup-init" -y --no-modify-path --profile minimal --default-toolchain none --default-host "$host" >&2 || return 7
-    [[ -x "$CARGO_HOME/bin/rustup" ]] || return 7
+    [[ -x "$CARGO_HOME/bin/rustup" ]] &&
+        [[ "$(_tc_bootstrap_sha256 "$CARGO_HOME/bin/rustup")" == "$expected" ]] || {
+        _tc_log_error 'Private Rustup manager does not match its verified distribution'
+        return 7
+    }
+    "$CARGO_HOME/bin/rustup" set auto-self-update disable >&2 || return 7
     # Let rustup parse the repository's own TOML/legacy toolchain file. Search
     # only up to the isolated Git root, so an ambient parent override cannot
     # become a bootstrap requirement for an otherwise unpinned repository.
@@ -922,15 +950,19 @@ _tc_bootstrap_rust() {
         cursor="${cursor%/*}"; cursor="${cursor:-/}"
     done
     if $pinned; then
-        (cd "$tree" && "$CARGO_HOME/bin/rustup" toolchain install --profile minimal) >&2 || return 7
+        (cd "$tree" && "$CARGO_HOME/bin/rustup" toolchain install --profile minimal --no-self-update) >&2 || return 7
     else
         export RUSTUP_TOOLCHAIN=stable
         _TC_BOOTSTRAP_RUSTUP_TOOLCHAIN=stable
-        "$CARGO_HOME/bin/rustup" default stable >&2 || return 7
+        "$CARGO_HOME/bin/rustup" toolchain install stable --profile minimal --no-self-update >&2 || return 7
     fi
     _TC_BOOTSTRAP_BIN="$CARGO_HOME/bin"
     _TC_BOOTSTRAP_VERSION=$(cd "$tree" && "$_TC_BOOTSTRAP_BIN/rustc" --version) || return 7
     [[ "$_TC_BOOTSTRAP_VERSION" == rustc\ * && -x "$_TC_BOOTSTRAP_BIN/cargo" ]] || return 7
+    [[ "$(_tc_bootstrap_sha256 "$CARGO_HOME/bin/rustup")" == "$expected" ]] || {
+        _tc_log_error 'Private Rustup manager changed during compiler installation'
+        return 7
+    }
     _TC_BOOTSTRAP_SHA="$expected"
 }
 
@@ -1976,6 +2008,233 @@ _isb_probe_rust() (
     rustc -vV && cargo --version
 )
 
+# Read only the nearest repository-owned Rustup selector. Rustup gives the
+# legacy filename precedence when both files exist. A small, deliberately
+# conservative reader recognizes ordinary channel files; other TOML is left
+# to private Rustup, never mistaken for an absent requirement.
+_isb_rust_toolchain_requirement() (
+    local tree="$1" root="${_ISB_CHECKOUT_ROOT:-$1}" cursor="$1" file='' channel='' kind=none status=0 candidate
+    [[ "$tree" == "$root" || "$tree" == "$root/"* ]] || return 4
+    while :; do
+        for candidate in rust-toolchain rust-toolchain.toml; do
+            if [[ -e "$cursor/$candidate" || -L "$cursor/$candidate" ]]; then
+                [[ -f "$cursor/$candidate" && ! -L "$cursor/$candidate" ]] || return 4
+                [[ -n "$file" ]] || file="$cursor/$candidate"
+            fi
+        done
+        [[ -z "$file" && "$cursor" != "$root" ]] || break
+        cursor="${cursor%/*}"; cursor="${cursor:-/}"
+    done
+    if [[ -n "$file" ]]; then
+        if [[ -n "${_ISB_CHECKOUT_ROOT:-}" ]]; then
+            _isb_source_committed_file "$root" "$file" >/dev/null || return 4
+        fi
+        channel=$(LC_ALL=C awk -v legacy="${file##*/}" '
+            function trim(s) { sub(/^[ \t\r]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
+            function clean(s,    i,c,q,out) {
+                q=""; out=""
+                if (index(s,"\"\"\"") || index(s,sq sq sq)) opaque=1
+                for (i=1;i<=length(s);i++) {
+                    c=substr(s,i,1)
+                    if (q!="") {
+                        if (c=="\\" && q=="\"") opaque=1
+                        if (c==q) q=""
+                    } else if (c=="#") break
+                    else if (c=="\"" || c==sq) q=c
+                    out=out c
+                }
+                if (q!="") opaque=1
+                return trim(out)
+            }
+            function string(s,    q) {
+                s=trim(s); q=substr(s,1,1)
+                if ((q!="\"" && q!=sq) || length(s)<2 || substr(s,length(s),1)!=q) return ""
+                s=substr(s,2,length(s)-2)
+                if (s !~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/) return ""
+                return s
+            }
+            function strings(s,    q,n,value) {
+                s=trim(s)
+                if (substr(s,1,1)!="[" || substr(s,length(s),1)!="]") return 0
+                s=trim(substr(s,2,length(s)-2))
+                while (s!="") {
+                    q=substr(s,1,1)
+                    if (q!="\"" && q!=sq) return 0
+                    n=index(substr(s,2),q)
+                    if (!n) return 0
+                    value=substr(s,1,n+1)
+                    if (string(value)=="") return 0
+                    s=trim(substr(s,n+2))
+                    if (s=="") break
+                    if (substr(s,1,1)!=",") return 0
+                    s=trim(substr(s,2))
+                }
+                return 1
+            }
+            BEGIN { sq=sprintf("%c",39) }
+            {
+                if (index($0,"#")) comments=1
+                line=clean($0); if (line=="") next
+                lines++
+                if (lines==1 && legacy=="rust-toolchain" && line ~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/) {
+                    old=line; next
+                }
+                if (old!="") { opaque=1; next }
+                if (line=="[toolchain]") { if (section++) bad=1; next }
+                if (section!=1) { opaque=1; next }
+                if (line ~ /^channel[ \t]*=/) {
+                    if (seen++) bad=1
+                    sub(/^channel[ \t]*=[ \t]*/,"",line)
+                    selected=string(line); if (selected=="") opaque=1
+                } else if (line ~ /^path[ \t]*=/) bad=1
+                else if (line ~ /^profile[ \t]*=/) {
+                    if (profile_seen++) bad=1
+                    sub(/^profile[ \t]*=[ \t]*/,"",line)
+                    value=string(line); if (value!="minimal" && value!="default" && value!="complete") opaque=1
+                } else if (line ~ /^(components|targets)[ \t]*=/) {
+                    key=line; sub(/[ \t]*=.*/,"",key)
+                    if (properties[key]++) bad=1
+                    sub(/^[^=]*=[ \t]*/,"",line)
+                    # Rustup must satisfy additional component/target requests;
+                    # compiler version alone cannot establish their presence.
+                    if (!strings(line) || line !~ /^\[[ \t]*\]$/) opaque=1
+                } else opaque=1
+            }
+            END {
+                if (bad || (old!="" && comments)) exit 4
+                if (opaque) exit 1
+                if (old!="") print old
+                else if (seen==1) print selected
+                else exit 1
+            }
+        ' "$file") || status=$?
+        case "$status" in
+            0)
+                if [[ "$channel" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then kind=exact
+                elif [[ "$channel" =~ ^(stable|beta|nightly)(-[0-9]{4}-[0-9]{2}-[0-9]{2})?$ ||
+                        "$channel" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?(-beta(\.[0-9]+)?)?$ ]]; then kind=named
+                else kind=opaque; fi ;;
+            1) kind=opaque ;;
+            *) _isb_log 'Unsupported or ambiguous committed Rust toolchain requirement'; return 4 ;;
+        esac
+    fi
+    jq -nc --arg file "$file" --arg channel "$channel" --arg kind "$kind" \
+        '{file:$file,channel:$channel,kind:$kind}'
+)
+
+# Selecting a named/dated channel requires Rustup dispatch, not a guess based
+# on rustc commit-date (which is not the nightly distribution date). `which`
+# does not install tools; activate the exact returned compiler directory only
+# inside this source attempt. No Rustup settings or homes are modified.
+_isb_rust_select_installed() (
+    local channel="$1" output="$2" private_root="${3:-}" compiler cargo_path directory
+    local -a arguments=(which)
+    export RUSTUP_AUTO_INSTALL=0
+    if [[ -n "$channel" ]]; then
+        export RUSTUP_TOOLCHAIN="$channel"
+        arguments+=(--toolchain "$channel")
+    fi
+    compiler=$(rustup "${arguments[@]}" rustc) || return $?
+    cargo_path=$(rustup "${arguments[@]}" cargo) || return $?
+    case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*)
+            compiler=$(cygpath -au -- "$compiler") || return 1
+            cargo_path=$(cygpath -au -- "$cargo_path") || return 1 ;;
+    esac
+    [[ "$compiler" == /* && "$cargo_path" == /* && "$compiler" != *$'\n'* && "$cargo_path" != *$'\n'* &&
+       -f "$compiler" && -x "$compiler" && -f "$cargo_path" && -x "$cargo_path" ]] || return 1
+    directory="${compiler%/*}"
+    [[ "${cargo_path%/*}" == "$directory" ]] || return 1
+    [[ -z "$private_root" || "$directory" == "$private_root/toolchains/"* ]] || return 1
+    printf '%s\n' "$directory" > "$output"
+)
+
+_isb_cargo_metadata_capture() {
+    local -a arguments=(metadata --format-version=1 --no-deps --locked)
+    [[ "${3:-false}" != true ]] || arguments+=(--offline)
+    cargo "${arguments[@]}" --manifest-path "$1" > "$2"
+}
+
+# Return 0 for a compatible compiler, 1 when a private replacement can help,
+# and a terminal/configuration status for an unsafe source or cancelled probe.
+# Cargo resolves package/workspace inheritance. Reuse the same selected
+# executable providers as compilation, ignoring unrelated workspace packages.
+_isb_rust_compatible() (
+    local tree="$1" output="$2" limit="$3" requirement="$4" selection="$5" private="$6" selected="$7"
+    local kind channel version minimum package windows names manifest metadata status=0 path
+    local compiler_log="${8:-$output/compiler.log}"
+    export RUSTUP_AUTO_INSTALL=0
+    kind=$(jq -r '.kind' <<< "$requirement") || return 4
+    channel=$(jq -r '.channel' <<< "$requirement") || return 4
+    [[ "$private" == true || "$kind" != opaque ]] || return 1
+    [[ "$private" == true || "$kind" != named || "$selected" == true ]] || return 1
+    mkdir "$output" || return 1
+    if [[ "$private" == true && "$kind" == opaque ]]; then
+        _isb_private_rust_selection() {
+            cd "$tree" || return 4
+            _isb_rust_select_installed '' "$output/private-selection.path" "$RUSTUP_HOME"
+        }
+        _isb_run "$limit" "$output/private-selection.log" _isb_private_rust_selection || status=$?
+        ((status != 5 && status < 128)) || return 5
+        ((status == 0)) || return 1
+    fi
+    _isb_run "$limit" "$compiler_log" _isb_probe_rust "$tree" || status=$?
+    ((status != 5 && status < 128)) || return 5
+    ((status == 0)) || return 1
+    version=$(sed -n 's/^rustc \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)\([-+ ][^[:cntrl:]]*\)\{0,1\}$/\1/p' "$compiler_log")
+    if [[ "$kind" == exact ]]; then
+        # An exact stable pin cannot be satisfied by a nightly/beta compiler
+        # with the same numeric version, nor by a newer stable release.
+        [[ "$version" == "$channel" ]] && grep -Eq "^rustc ${channel//./\\.}( |$)" "$compiler_log" || return 1
+    fi
+    [[ -n "$selection" ]] || return 0
+    jq -e 'type == "object" and (.package | type == "string") and
+        (.windows | type == "boolean") and (.names | type == "array" and length > 0 and
+        all(.[]; type == "string" and length > 0))' <<< "$selection" >/dev/null || return 4
+    package=$(jq -r '.package' <<< "$selection") || return 4
+    windows=$(jq -r '.windows' <<< "$selection") || return 4
+    names=$(jq -c '.names' <<< "$selection") || return 4
+    manifest="$tree/Cargo.toml"
+    if $windows; then manifest=$(cygpath -am "$manifest") || return 4; fi
+    metadata="$output/cargo-metadata.json"
+    _isb_run "$limit" "$output/cargo-metadata.log" _isb_cargo_metadata_capture "$manifest" "$metadata" true || status=$?
+    ((status != 5 && status < 128)) || return 5
+    # Older Cargo may not understand a committed edition or inherited field.
+    # One authorized bootstrap may retry metadata; its result is checked again.
+    ((status == 0)) || return 1
+    _isb_cargo_source_context "${_ISB_CHECKOUT_ROOT:-$tree}" "$tree" "$output" "$limit" \
+        "$package" "$windows" "$names" "$metadata" || return $?
+    minimum=$(jq -ers --slurpfile context "$output/cargo-sources.json" '
+        if length != 1 then error("invalid Cargo metadata") else .[0] end |
+        [$context[0].providers[].package_id] as $ids |
+        [.packages[] | select(.id as $id | $ids | index($id) != null)] |
+        map(.rust_version // null) |
+        if all(.[]; . == null or (type == "string" and test("^(0|[1-9][0-9]*)(\\.(0|[1-9][0-9]*)){0,2}$")))
+        then map(select(. != null) | split(".") | map(tonumber) | . + [0,0] | .[0:3]) |
+            if length == 0 then "" else max | map(tostring) | join(".") end
+        else error("invalid selected Rust version requirement") end
+    ' "$metadata") || return 4
+    if [[ -z "$minimum" ]]; then
+        # Cargo before 1.56 can omit rust_version while ignoring that manifest
+        # field. Do not misread an unrecognized declaration as no requirement.
+        jq -r --slurpfile context "$output/cargo-sources.json" '
+            [$context[0].providers[].package_id] as $ids |
+            .packages[] | select(.id as $id | $ids | index($id) != null) |
+            select(has("rust_version") | not) | .manifest_path
+        ' "$metadata" > "$output/legacy-manifests" || return 4
+        while IFS= read -r path; do
+            if $windows; then path=$(cygpath -au -- "$path") || return 4; fi
+            if LC_ALL=C grep -q 'rust-version' "$path"; then return 1; fi
+        done < "$output/legacy-manifests"
+        return 0
+    fi
+    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    _tc_version_ge "$version" "$minimum" || {
+        _isb_log "Installed Rust $version is older than the selected package requirement $minimum"
+        return 1
+    }
+)
+
 # Inspect the installed Go compiler without letting Go download another one,
 # adopt an ambient workspace, or consult a user-written Go environment file.
 _isb_probe_go() (
@@ -1998,23 +2257,59 @@ _isb_probe_bun() (
 # escape the source attempt or replace the caller's installed toolchain.
 _isb_prepare_toolchain() {
     local language="$1" tree="$2" output="$3" limit="$4" command root bin source_dir status=0
-    local go_requirements="${5:-}" installed=false required observed version
+    local go_requirements='' rust_selection='' installed=false required observed version
+    local rust_requirement='' rust_kind='' rust_channel='' rust_selected=false
     local go_version_pattern='^go version go([1-9][0-9]*\.[0-9]+\.[0-9]+|1\.([0-9]|1[0-9]|20)) [a-z0-9]+/[a-z0-9]+$'
     local -a bootstrap_options=(--allow-install)
-    [[ -z "$go_requirements" || "$language" == go ]] || return 4
+    case "$language" in
+        go) go_requirements="${5:-}" ;;
+        rust) rust_selection="${5:-}" ;;
+        *) [[ -z "${5:-}" ]] || return 4 ;;
+    esac
     [[ -z "$go_requirements" ]] || bootstrap_options+=(--go-requirements "$go_requirements")
     case "$language" in rust) command=cargo ;; go) command=go ;; *) command=bun ;; esac
+    if [[ "$language" == rust && "${_ISB_INSTALL_TOOLCHAIN:-false}" == true ]]; then
+        if ! declare -F _tc_version_ge >/dev/null 2>&1 || ! declare -F toolchain_bootstrap >/dev/null 2>&1; then
+            source_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P) || return 3
+            [[ -f "$source_dir/toolchain_detect.sh" && ! -L "$source_dir/toolchain_detect.sh" ]] || return 3
+            # shellcheck source=SCRIPTDIR/toolchain_detect.sh
+            source "$source_dir/toolchain_detect.sh" || return 3
+        fi
+        rust_requirement=$(_isb_rust_toolchain_requirement "$tree") || return $?
+        rust_kind=$(jq -r '.kind' <<< "$rust_requirement") || return 4
+        rust_channel=$(jq -r '.channel' <<< "$rust_requirement") || return 4
+        if [[ "$rust_kind" == exact || "$rust_kind" == named ]]; then
+            # Source-owned channel selection outranks an ambient Rustup override
+            # for the entire attempt, without changing the caller's environment.
+            export RUSTUP_TOOLCHAIN="$rust_channel" RUSTUP_AUTO_INSTALL=0
+        elif [[ "$rust_kind" == opaque ]]; then
+            unset RUSTUP_TOOLCHAIN
+        fi
+        if [[ "$rust_kind" == named ]] && command -v rustup >/dev/null 2>&1; then
+            _isb_run "$limit" "$output/toolchain-selection.log" _isb_rust_select_installed \
+                "$rust_channel" "$output/toolchain-selection.path" || status=$?
+            ((status != 5 && status < 128)) || return 5
+            if ((status == 0)); then
+                bin=$(cat "$output/toolchain-selection.path") || return 1
+                export PATH="$bin:$PATH"
+                hash -r
+                rust_selected=true
+            fi
+            status=0
+        fi
+    fi
     if command -v "$command" >/dev/null 2>&1 &&
        { [[ "$language" != rust ]] || command -v rustc >/dev/null 2>&1; }; then
         installed=true
         [[ "${_ISB_INSTALL_TOOLCHAIN:-false}" == true ]] || return 0
         if [[ "$language" == rust ]]; then
-            # An unavailable rustup-selected compiler is a missing toolchain;
-            # bootstrap privately instead of changing that rustup home.
-            _isb_run "$limit" "$output/toolchain-probe.log" _isb_probe_rust "$tree" || status=$?
+            _isb_rust_compatible "$tree" "$output/toolchain-existing" "$limit" "$rust_requirement" \
+                "$rust_selection" false "$rust_selected" "$output/toolchain-probe.log" || status=$?
             ((status != 0)) || return 0
             ((status != 5 && status < 128)) || return 5
-            _isb_log 'The existing Rust commands do not provide the selected compiler; preparing an isolated toolchain'
+            ((status == 1)) || return "$status"
+            _isb_log 'The existing Rust commands cannot satisfy the selected source requirements; preparing an isolated toolchain'
+            status=0
         fi
     fi
     if [[ "${_ISB_INSTALL_TOOLCHAIN:-false}" != true ]]; then
@@ -2084,10 +2379,20 @@ _isb_prepare_toolchain() {
     hash -r
     case "$language" in
         rust)
-            export CARGO_HOME="$root/cargo" RUSTUP_HOME="$root/rustup" RUSTUP_AUTO_INSTALL=0
-            unset RUSTUP_TOOLCHAIN
+            # Bootstrap runs in its own supervised subshell. Reapply its
+            # private Rustup policy here before probing/using the installed
+            # proxies, rather than restoring inherited mode/trace overrides.
+            _tc_private_rust_environment "$root" || return $?
             if [[ "$(jq -r '.rustup_toolchain // ""' "$root/receipt.json")" == stable ]]; then
                 export RUSTUP_TOOLCHAIN=stable
+            fi
+            _isb_rust_compatible "$tree" "$output/toolchain-ready" "$limit" "$rust_requirement" \
+                "$rust_selection" true true "$output/toolchain-ready-probe.log" || status=$?
+            if ((status != 0)); then
+                ((status != 5 && status < 128)) || return 5
+                ((status != 1)) || status=7
+                _isb_log 'The private Rust compiler does not satisfy the selected source requirements'
+                return "$status"
             fi
             ;;
         go)
@@ -2836,24 +3141,22 @@ PY
 # while the resulting receipt still identifies the fetched repository commit.
 _isb_cargo_source_context() (
     local root="$1" tree="$2" output="$3" limit="$4" package="$5" windows="$6" names="$7"
-    local metadata="$output/cargo-metadata.json" cargo_sources="$output/cargo-sources.json"
+    local metadata="${8:-$output/cargo-metadata.json}" cargo_sources="$output/cargo-sources.json"
     local manifest="$tree/Cargo.toml" workspace path status=0
     if $windows; then
         command -v cygpath >/dev/null 2>&1 || return 3
         manifest=$(cygpath -am "$manifest") || return 6
     fi
-    _isb_cargo_metadata() {
-        # Cargo warnings belong in the retained log, not in the JSON document.
-        # --no-deps describes declared targets without resolving features.
-        # In particular, a bare feature selected by build --package may not
-        # belong to the current root package. Leave feature selection to the
-        # unchanged build command and bind its actual artifact afterwards.
-        cargo metadata --format-version=1 --no-deps --locked \
-            --manifest-path "$manifest" > "$metadata"
-    }
-    _isb_run "$limit" "$output/cargo-metadata.log" _isb_cargo_metadata || {
-        status=$?; [[ "$status" == 5 ]] && return 5; return 6;
-    }
+    # Cargo warnings belong in the retained log, not in the JSON document.
+    # --no-deps describes declared targets without resolving features. A bare
+    # feature selected by build --package need not belong to the root package.
+    # Compiler preflight supplies the already captured metadata from its same
+    # bounded command; all provider/source admission below still applies.
+    if [[ -z "${8:-}" ]]; then
+        _isb_run "$limit" "$output/cargo-metadata.log" _isb_cargo_metadata_capture "$manifest" "$metadata" || {
+            status=$?; [[ "$status" == 5 ]] && return 5; return 6;
+        }
+    fi
     if ! jq -e --arg manifest "$manifest" --arg package "$package" \
         --argjson windows "$windows" --argjson names "$names" '
         def native_path:
@@ -2974,7 +3277,20 @@ _isb_compile() (
             # Explicit remote delivery requires an already usable RCH client
             # and local host probe, even when local bootstrap was authorized.
             if ! $rch_delivery; then
-                _isb_prepare_toolchain "$language" "$tree" "$output" "$limit" || return $?
+                local rust_selection='' rust_windows=false selected_name
+                local -a selected_names=()
+                if [[ "${_ISB_INSTALL_TOOLCHAIN:-false}" == true ]]; then
+                    case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) rust_windows=true ;; esac
+                    for selected_name in "${binaries[@]}"; do
+                        selected_name=$(_isb_binary_name "$selected_name") || return 4
+                        $rust_windows && selected_name="${selected_name%.exe}"
+                        selected_names+=("$selected_name")
+                    done
+                    rust_selection=$(printf '%s\n' "${selected_names[@]}" | jq -Rsc \
+                        --arg package "$package" --argjson windows "$rust_windows" \
+                        '{package:$package,windows:$windows,names:(split("\n")[:-1])}') || return 1
+                fi
+                _isb_prepare_toolchain "$language" "$tree" "$output" "$limit" "$rust_selection" || return $?
             fi
             # rustup proxies may auto-install a missing repository-selected
             # toolchain. Any separately authorized bootstrap is already active;
