@@ -199,7 +199,7 @@ RUST
 # Hashing, descriptor/path validation, family staging and source receipts are real;
 # this is consumer interoperability coverage, not live worker qualification.
 test_cargo_delivery_contracts() (
-    for dependency in git jq ps python3 b3sum; do
+    for dependency in git jq ps python3 b3sum cargo; do
         command -v "$dependency" >/dev/null 2>&1 || {
             printf 'SKIP: RCH Cargo delivery contracts require %s\n' "$dependency"; return 77;
         }
@@ -263,9 +263,10 @@ for name in names:
     executable.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile("/bin/true" if name == "app" else "/bin/false", executable)
     payloads.append(executable)
-    worker = {"reason": "compiler-artifact", "package_id": "path+file:///worker/checkout#" + name + "@1.0.0",
+    entry = "unselected.rs" if fault in ("other-provider", "changed-selection") and name == "app" else name + ".rs"
+    worker = {"reason": "compiler-artifact", "package_id": "path+file:///worker/checkout#delivery-fixture@1.0.0",
         "manifest_path": "/worker/checkout/Cargo.toml", "target": {"kind": ["bin"], "crate_types": ["bin"],
-        "name": name, "src_path": "/worker/checkout/src/" + name + ".rs", "edition": "2021"},
+        "name": name, "src_path": "/worker/checkout/src/" + entry, "edition": "2021"},
         "profile": {"test": False}, "features": [], "fresh": False,
         "executable": "/worker/target/" + str(relative), "filenames": ["/worker/target/" + str(relative)]}
     if fault == "source-projection" and name == "app":
@@ -275,7 +276,7 @@ for name in names:
     original.append(worker)
     record = copy.deepcopy(worker)
     record["manifest_path"] = str(source / "Cargo.toml")
-    record["target"]["src_path"] = str(source / "src" / (name + ".rs"))
+    record["target"]["src_path"] = str(source / "src" / entry)
     record["executable"] = str(executable)
     record["filenames"] = [str(executable)]
     delivered.append(record)
@@ -321,6 +322,13 @@ elif fault == "missing-member":
     delivered = delivered[:-1]
 elif fault == "duplicate-member":
     delivered.append(delivered[-1])
+elif fault == "changed-selection":
+    context = target.parent / "cargo-sources.json"
+    selection = json.loads(context.read_bytes())
+    for provider in selection["providers"]:
+        if provider["name"] == "app":
+            provider["src_path"] = str(source / "src/unselected.rs")
+    context.write_text(json.dumps(selection))
 for record in delivered + [terminal]:
     print(json.dumps(record))
 PY
@@ -329,6 +337,7 @@ PY
     # engine accidentally calls it in remote mode, record the local attempt
     # and produce conventional outputs that cannot authorize RCH delivery.
     cargo() {
+        if [[ "$1" == metadata ]]; then command cargo "$@"; return; fi
         printf '%s\n' "$*" >> "$base/local-cargo.calls"
         local fault="$fault"
         [[ "${RCH_CARGO_JSON_STDOUT:-}" != 1 ]] || fault=conventional
@@ -469,7 +478,12 @@ PY
     upstream="$fixtures/upstream"
     mkdir -p "$upstream/src" || return 1
     printf '[package]\nname="delivery-fixture"\nversion="1.0.0"\nedition="2021"\n' > "$upstream/Cargo.toml"
-    for member in app helper; do printf 'fn main() {}\n' > "$upstream/src/$member.rs"; done
+    for member in app helper; do
+        printf '[[bin]]\nname="%s"\npath="src/%s.rs"\n' "$member" "$member" >> "$upstream/Cargo.toml"
+        printf 'fn main() {}\n' > "$upstream/src/$member.rs"
+    done
+    printf 'fn main() {}\n' > "$upstream/src/unselected.rs"
+    (cd "$upstream" && command cargo generate-lockfile --offline) || return 1
     git init -q -b main "$upstream" || return 1
     git -C "$upstream" config user.name 'DSR RCH consumer fixture' || return 1
     git -C "$upstream" config user.email 'fixture@example.invalid' || return 1
@@ -482,7 +496,11 @@ PY
     unset RUSTC
     gh() { return 1; }
     git config --file "$GIT_CONFIG_GLOBAL" url."file://$upstream".insteadOf https://github.com/fixture/rch-source.git || return 1
-    for fault in healthy payload-corrupt; do
+    for fault in healthy payload-corrupt other-provider changed-selection missing-lock; do
+        if [[ "$fault" == missing-lock ]]; then
+            git -C "$upstream" mv Cargo.lock Cargo.lock.saved || return 1
+            git -C "$upstream" commit -qm 'Missing pinned workspace lock' || return 1
+        fi
         base="$fixtures/source-$fault"
         mkdir "$base" || return 1
         code=0
@@ -497,9 +515,13 @@ PY
                   .rch_delivery.compiler_identity_attested == false and .rch_delivery.source_content_attested == false and
                   (.rch_delivery.local_rustc_probe | contains("local compiler-boundary probe")) and
                   .signed_release == false)' "$base/result.json"
+        elif [[ "$fault" == missing-lock ]]; then
+            delivery_check 'missing committed lock is refused before worker execution' delivery_equal "$code" 4
+            delivery_check 'no remote build starts with missing provider inputs' test ! -e "$base/rch.calls"
         else
-            delivery_check 'public source engine rejects a corrupt later delivered member' delivery_equal "$code" 6
-            delivery_check 'public source engine publishes no receipt for a partial RCH family' test ! -e "$base/build/receipt.json"
+            delivery_check "public source engine rejects $fault" delivery_equal "$code" 6
+            delivery_check "$fault publishes no family receipt" test ! -e "$base/build/receipt.json"
+            delivery_check "$fault stages no executable" test ! -e "$base/build/output/bin"
         fi
     done
     printf 'RCH Cargo delivery consumer: %s passed, %s failed\n' "$good" "$bad"

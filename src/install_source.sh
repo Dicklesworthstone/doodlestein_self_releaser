@@ -1419,9 +1419,9 @@ _isb_bun_context() (
 # and fingerprints before admitting the complete family into our own staging tree.
 # This establishes delivery identity, not remote source/compiler attestation.
 _isb_rch_cargo_outputs() (
-    local tree="$1" output="$2" host="$3" limit="$4"
-    shift 4
-    python3 -I - "$tree" "${_ISB_CHECKOUT_ROOT:-$tree}" "$output" "$host" "$limit" "$@" <<'PY'
+    local tree="$1" output="$2" host="$3" limit="$4" provider_digest="$5"
+    shift 5
+    python3 -I - "$tree" "${_ISB_CHECKOUT_ROOT:-$tree}" "$output" "$host" "$limit" "$provider_digest" "$@" <<'PY'
 import copy
 import hashlib
 import json
@@ -1432,7 +1432,7 @@ import stat
 import subprocess
 import sys
 
-tree, checkout, output, host, limit, *names = sys.argv[1:]
+tree, checkout, output, host, limit, provider_digest, *names = sys.argv[1:]
 limit = int(limit)
 MAX_RECEIPT = 64 * 1024 * 1024  # RCH MAX_CARGO_OUTPUT_RECEIPT_BYTES
 MAX_PAYLOAD = 4 * 1024 * 1024 * 1024
@@ -1582,6 +1582,15 @@ def revalidate():
 
 try:
     require(names and len(set(names)) == len(names), "invalid requested executable family")
+    # Local Cargo package IDs contain local paths; worker IDs contain worker
+    # paths. Match the projected manifest and entry to the selected target.
+    # Bind the metadata bytes to the admission that preceded remote execution.
+    admitted = None
+    if provider_digest:
+        context = b"".join(File(output + "/cargo-sources.json", MAX_RECEIPT, True).chunks())
+        require(hashlib.sha256(context).hexdigest() == provider_digest, "Cargo provider selection changed")
+        admitted = {(p["name"], p["manifest_path"], p["src_path"])
+                    for p in json.loads(context, object_pairs_hook=unique_object)["providers"]}
     target_root = str(path(output) / "target")
     caller_records = selected(records(File(output + "/build.log", 3 * MAX_RECEIPT)))
     receipt = caller_records[0].get("rch", {}).get("receipt")
@@ -1648,6 +1657,8 @@ try:
             File(new, MAX_PAYLOAD, True)
             projections.append((old, new))
         require(path(record["manifest_path"]).name == "Cargo.toml", "invalid projected Cargo manifest")
+        require(admitted is None or (name, record["manifest_path"], record["target"]["src_path"]) in admitted,
+                "delivered executable differs from the admitted Cargo provider")
         expected["manifest_path"] = record["manifest_path"]
         expected["target"]["src_path"] = record["target"]["src_path"]
         expected["rch"] = extension
@@ -1915,16 +1926,19 @@ _isb_compile() (
                 cargo_names+=("$cargo_name")
                 targets+=("$output/target/$host/release/$name")
             done
-            local source_context=/dev/null requested_names
-            if ! $rch_delivery && [[ -n "${_ISB_CHECKOUT_ROOT:-}" ]]; then
+            local source_context=/dev/null requested_names provider_digest=''
+            if [[ -n "${_ISB_CHECKOUT_ROOT:-}" ]]; then
                 requested_names=$(printf '%s\n' "${cargo_names[@]}" | jq -Rsc 'split("\n")[:-1]') || return 1
                 _isb_cargo_source_context "$_ISB_CHECKOUT_ROOT" "$tree" "$output" "$limit" \
                     "$package" "$windows_paths" "$requested_names" || return $?
                 source_context="$output/cargo-sources.json"
+                if $rch_delivery; then
+                    provider_digest=$(_isb_sha256 "$source_context") || return 6
+                fi
             fi
             _isb_run "$limit" "$output/build.log" "${cargo_command[@]}" "${args[@]}" || { status=$?; [[ $status == 5 ]] && return 5; return 6; }
             if $rch_delivery; then
-                delivered_paths=$(_isb_rch_cargo_outputs "$tree" "$output" "$host" "$limit" "${binaries[@]}") || return $?
+                delivered_paths=$(_isb_rch_cargo_outputs "$tree" "$output" "$host" "$limit" "$provider_digest" "${binaries[@]}") || return $?
                 targets=()
                 while IFS= read -r target; do targets+=("$target"); done <<< "$delivered_paths"
             else

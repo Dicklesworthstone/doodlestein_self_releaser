@@ -968,10 +968,14 @@ their existing toolchain and Cargo output selection and acquire no RCH, Python
 or BLAKE3 dependency from this feature.
 
 RCH delivers selected executables into an invocation-private directory beneath
-the requested Cargo target root. The installer verifies the complete requested
-family against one shared wrapper, build and delivery receipt before returning
-any executable paths. Each selected record must match its retained original
-worker record and its projected source paths. The retained compiler stdout,
+the requested Cargo target root. Before dispatch, the installer runs local
+Cargo metadata to select executable providers and verifies the workspace lockfile,
+package manifests and entry files against the pinned checkout. Compilation takes
+place on the worker. The installer verifies the complete family against one shared
+wrapper, build and delivery receipt before returning any executable paths.
+Each selected record must match its retained original worker record. Its projected
+manifest and source entry must identify a preselected provider for that executable.
+The retained compiler stdout,
 complete stderr and delivered executables must match their BLAKE3 bindings;
 missing, changed, linked, ambiguous or unsuccessful evidence refuses the build.
 Only files in the selected private delivery directory are eligible. Verified
