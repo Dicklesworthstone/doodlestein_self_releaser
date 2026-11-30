@@ -1836,6 +1836,241 @@ PY
     esac
 }
 
+# The public source verifier must compile the configured checkout even when
+# invoked from a Git hook or another repository's plumbing environment. Go's
+# real VCS stamp supplies the observation; no compiler or Git result is mocked.
+test_source_git_context() {
+    ((TESTS_RUN++))
+    local dependency status=0
+    for dependency in git go python3 jq yq; do
+        if ! command -v "$dependency" >/dev/null; then
+            skip "Source Git context requires $dependency"
+            return
+        fi
+    done
+    python3 - "$PROJECT_ROOT" <<'PY' || status=$?
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+project = Path(sys.argv[1])
+root = Path(tempfile.mkdtemp(prefix='dsr-upgrade-git-context-'))
+print('Source Git context evidence: ' + str(root), flush=True)
+environment = {key: value for key, value in os.environ.items()
+               if not key.startswith(('GIT_', 'GO', 'DSR_', 'BASH_FUNC_')) and
+               key not in ('ACT_REPOS_DIR', 'GH_TOKEN', 'GITHUB_TOKEN')}
+real_git = shutil.which('git')
+real_go = shutil.which('go')
+if subprocess.run([real_go, 'version'], env=environment, capture_output=True, timeout=10).returncode:
+    print('Genuine Go compiler unavailable', flush=True)
+    sys.exit(77)
+environment.update(GOPROXY='off', GOSUMDB='off', GOTOOLCHAIN='local',
+                   GOCACHE=str(root / 'go-cache'), NO_COLOR='1')
+checks = 0
+failures = []
+
+def check(label, valid):
+    global checks
+    checks += 1
+    if not valid:
+        failures.append(label)
+    print(('PASS: ' if valid else 'FAIL: ') + label, flush=True)
+
+def write(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(data)
+
+def git(tree, *args):
+    return subprocess.run([real_git, '-C', str(tree), *args], env=environment,
+                          check=True, capture_output=True, text=True, timeout=15).stdout.strip()
+
+def commit(tree):
+    git(tree, 'add', '.')
+    git(tree, '-c', 'user.name=DSR Fixture', '-c', 'user.email=fixture@example.invalid',
+        '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Source context fixture')
+    return git(tree, 'rev-parse', 'HEAD')
+
+def fingerprints(tree):
+    result = {}
+    for path in sorted(tree.rglob('*')):
+        metadata = path.lstat()
+        if stat.S_ISREG(metadata.st_mode):
+            result[str(path.relative_to(tree))] = (
+                metadata.st_ino, stat.S_IMODE(metadata.st_mode),
+                hashlib.sha256(path.read_bytes()).hexdigest())
+        elif stat.S_ISLNK(metadata.st_mode):
+            result[str(path.relative_to(tree))] = ('link', os.readlink(path))
+    return result
+
+program = r'''package main
+import ("encoding/json"; "fmt"; "os"; "runtime/debug")
+func main() {
+    revision, modified := "", ""
+    if info, ok := debug.ReadBuildInfo(); ok {
+        for _, setting := range info.Settings {
+            if setting.Key == "vcs.revision" { revision = setting.Value }
+            if setting.Key == "vcs.modified" { modified = setting.Value }
+        }
+    }
+    payload := "selected"
+    data, _ := json.Marshal(map[string]string{
+        "revision": revision, "modified": modified, "payload": payload,
+        "caller_git_dir": os.Getenv("GIT_DIR")})
+    if os.WriteFile(os.Getenv("DSR_CONTEXT_MARKER"), data, 0600) != nil { os.Exit(72) }
+    vcsMatches := revision == os.Getenv("DSR_EXPECTED_REVISION") &&
+                  modified == os.Getenv("DSR_EXPECTED_MODIFIED")
+    // Go versions that do not recognize a linked worktree's .git file omit
+    // VCS metadata. If supplied, the stamp must still belong to this checkout.
+    if os.Getenv("DSR_OPTIONAL_VCS") == "1" && revision == "" && modified == "" {
+        vcsMatches = true
+    }
+    if len(os.Args) != 3 || os.Args[1] != "update" || os.Args[2] != "--check" ||
+       !vcsMatches ||
+       payload != os.Getenv("DSR_EXPECTED_PAYLOAD") {
+        fmt.Fprintln(os.Stderr, "Unexpected source identity:", string(data))
+        os.Exit(71)
+    }
+    fmt.Println("Latest version: 1.2.3\nUpdate available")
+}
+'''
+source = root / 'selected checkout'
+source.mkdir()
+git(source, 'init', '-q', '-b', 'main')
+write(source / 'go.mod', 'module example.invalid/context-updater\n\ngo 1.19\n')
+write(source / 'main.go', program)
+source_commit = commit(source)
+caller = root / 'caller repository'
+caller.mkdir()
+git(caller, 'init', '-q', '-b', 'main')
+write(caller / 'caller.txt', 'unrelated caller\n')
+caller_commit = commit(caller)
+check('fixture repositories have different commits', source_commit != caller_commit)
+linked = root / 'linked worktree'
+git(source, 'worktree', 'add', '--detach', str(linked), source_commit)
+uncommitted = root / 'uncommitted project'
+write(uncommitted / 'go.mod', 'module example.invalid/context-local\n\ngo 1.19\n')
+write(uncommitted / 'main.go', program)
+broken = root / 'broken project'
+write(broken / 'go.mod', 'module example.invalid/context-broken\n\ngo 1.19\n')
+write(broken / 'main.go', 'package main\nfunc main() { invalid Go syntax }\n')
+global_config = root / 'user.gitconfig'
+write(global_config, '[credential]\n\thelper = fixture-helper\n[dsr]\n\tfixture = retained\n')
+askpass = root / 'user-askpass'
+write(askpass, '#!/bin/sh\nexit 91\n')
+askpass.chmod(0o700)
+policy_before = (global_config.read_bytes(), askpass.read_bytes())
+# The observer delegates every invocation to genuine Git. It only records
+# whether compiler children retain the caller's credential/config selection.
+observer = root / 'bin/git'
+write(observer, r'''#!/usr/bin/env python3
+import json, os
+with open(os.environ["DSR_CONTEXT_GIT_OBSERVATIONS"], "a") as stream:
+    stream.write(json.dumps({key: os.environ.get(key) for key in
+                            ("GIT_CONFIG_GLOBAL", "GIT_ASKPASS")}) + "\n")
+os.execv(os.environ["DSR_CONTEXT_REAL_GIT"], [os.environ["DSR_CONTEXT_REAL_GIT"], *os.sys.argv[1:]])
+''')
+observer.chmod(0o700)
+foreign = {'GIT_DIR': str(caller / '.git'), 'GIT_WORK_TREE': str(caller)}
+contexts = [
+    ('clean', source, {}, source_commit, 'false', 'selected', 0),
+    ('foreign-repository', source, foreign, source_commit, 'false', 'selected', 0),
+    ('invalid-repository', source, {'GIT_DIR': str(root / 'absent.git')},
+     source_commit, 'false', 'selected', 0),
+    ('foreign-index', source, {'GIT_INDEX_FILE': str(caller / '.git/index')},
+     source_commit, 'false', 'selected', 0),
+    ('foreign-objects', source, {'GIT_OBJECT_DIRECTORY': str(caller / '.git/objects')},
+     source_commit, 'false', 'selected', 0),
+    ('injected-config', source, {'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': 'core.worktree',
+                                'GIT_CONFIG_VALUE_0': str(caller)},
+     source_commit, 'false', 'selected', 0),
+    ('linked-worktree', linked, dict(foreign, GIT_COMMON_DIR=str(caller / '.git')),
+     source_commit, 'false', 'selected', 0),
+    ('local-edits', source, foreign, source_commit, 'true', 'local-edit', 0),
+    ('uncommitted-project', uncommitted, foreign, '', '', 'selected', 0),
+    ('compiler-failure', broken, foreign, '', '', 'selected', 1),
+]
+for label, selected, overrides, revision, modified, payload, expected_status in contexts:
+    case = root / label
+    (case / 'config/repos.d').mkdir(parents=True)
+    (case / 'tmp').mkdir()
+    if label == 'local-edits':
+        write(source / 'main.go', program.replace('payload := "selected"', 'payload := "local-edit"'))
+    selected_before = {name: (selected / name).read_bytes() for name in ('go.mod', 'main.go')}
+    config = dict(tool_name='context', repo='fixture/context', language='go',
+                  binary_name='dsr-context-updater', local_path=str(selected),
+                  upgrade_check_args=['update', '--check'])
+    write(case / 'config/repos.d/context.yaml', json.dumps(config))
+    marker = case / 'updater.json'
+    observations = case / 'git-observations.jsonl'
+    env = dict(environment, PATH=str(root / 'bin') + os.pathsep + environment['PATH'],
+               DSR_CONFIG_DIR=str(case / 'config'), DSR_STATE_DIR=str(case / 'state'),
+               DSR_CACHE_DIR=str(case / 'cache'), TMPDIR=str(case / 'tmp'),
+               XDG_CONFIG_HOME=str(case / 'xdg-config'), XDG_STATE_HOME=str(case / 'xdg-state'),
+               XDG_CACHE_HOME=str(case / 'xdg-cache'), DSR_BUILD_TIMEOUT='30',
+               DSR_CONTEXT_MARKER=str(marker), DSR_EXPECTED_REVISION=revision,
+               DSR_EXPECTED_MODIFIED=modified, DSR_EXPECTED_PAYLOAD=payload,
+               DSR_OPTIONAL_VCS='1' if label == 'linked-worktree' else '0',
+               DSR_CONTEXT_REAL_GIT=real_git, DSR_CONTEXT_GIT_OBSERVATIONS=str(observations),
+               GIT_CONFIG_GLOBAL=str(global_config), GIT_ASKPASS=str(askpass))
+    env.update(overrides)
+    caller_before = fingerprints(caller)
+    result = subprocess.run([str(project / 'dsr'), '--json', 'verify', 'upgrade', 'context',
+                             '--build-from-source', '--version', '1.2.3'],
+                            cwd=caller, env=env, capture_output=True, timeout=45)
+    (case / 'stdout').write_bytes(result.stdout)
+    (case / 'stderr').write_bytes(result.stderr)
+    check(label + ': public source verification returns its expected status',
+          result.returncode == expected_status)
+    try:
+        envelope = json.loads(result.stdout)
+    except ValueError:
+        envelope = {}
+    receipt = envelope.get('details', {})
+    check(label + ': structured result agrees with the actual source build',
+          envelope.get('command') == 'verify-upgrade' and
+          envelope.get('exit_code') == expected_status and
+          receipt.get('built_from_source') is (expected_status == 0) and
+          receipt.get('found_asset') is (expected_status == 0))
+    if expected_status == 0:
+        observed = json.loads(marker.read_text()) if marker.is_file() else {}
+        vcs_matches = observed.get('revision') == revision and observed.get('modified') == modified
+        if label == 'linked-worktree' and observed.get('revision') == '' and observed.get('modified') == '':
+            vcs_matches = True
+        check(label + ': actual updater carries the selected revision and local bytes',
+              vcs_matches and observed.get('payload') == payload)
+        check(label + ': compiler isolation does not clear the updater caller environment',
+              observed.get('caller_git_dir') == env.get('GIT_DIR', ''))
+    else:
+        check(label + ': compiler failure never runs an updater', not marker.exists())
+    if revision and label != 'linked-worktree':
+        observed_config = [json.loads(line) for line in observations.read_text().splitlines()] \
+            if observations.is_file() else []
+        check(label + ': real Git children retain user config and credential selection',
+              bool(observed_config) and all(row == {
+                  'GIT_CONFIG_GLOBAL': str(global_config), 'GIT_ASKPASS': str(askpass)
+              } for row in observed_config))
+    check(label + ': caller repository and index remain byte-identical',
+          fingerprints(caller) == caller_before)
+    check(label + ': selected local source files remain unchanged',
+          all((selected / name).read_bytes() == data for name, data in selected_before.items()))
+check('credential and global configuration files remain unchanged',
+      (global_config.read_bytes(), askpass.read_bytes()) == policy_before)
+print('Source Git context: %d checks, %d failures' % (checks, len(failures)), flush=True)
+sys.exit(bool(failures))
+PY
+    case "$status" in
+        0) pass "Local source verification isolates caller Git context with real Git/Go" ;;
+        77) skip "Source Git context requires a working genuine Go compiler" ;;
+        *) fail "Local source verification inherited the wrong Git context" ;;
+    esac
+}
+
 # ============================================================================
 # Cleanup
 # ============================================================================
@@ -1851,6 +2086,13 @@ trap cleanup EXIT
 
 echo "=== Upgrade Verify Tests ==="
 echo ""
+
+if [[ "${1:-}" == --source-git-context-only ]]; then
+    test_source_git_context
+    printf 'Source Git context groups: %s; passed: %s; skipped: %s; failed: %s\n' \
+        "$TESTS_RUN" "$TESTS_PASSED" "$TESTS_SKIPPED" "$TESTS_FAILED"
+    [[ "$TESTS_FAILED" -eq 0 ]]; exit $?
+fi
 
 if [[ "${1:-}" == --runtime-stops-only ]]; then
     test_real_timeout_after_positive_output_fails
@@ -1917,6 +2159,7 @@ test_bun_source_upgrade
 test_rust_source_features
 test_source_recipe_layouts
 test_source_recipe_layouts go-workspaces
+test_source_git_context
 
 echo ""
 echo "Repository Finding Tests:"

@@ -731,6 +731,16 @@ _upgrade_source_cargo_arguments() (
 # semantics: Go/Rust inputs need not be committed or have a pre-existing lock.
 # This is not a pinned-source build receipt or a release artifact attestation.
 _upgrade_build_tool() (
+    # Compilers and build scripts must discover the selected local checkout,
+    # not a repository selected by the caller (for example, a Git hook). Go
+    # otherwise stamps this binary with the caller's HEAD and may refresh its
+    # index. Match source installation's scoped Git isolation while retaining
+    # ordinary user credential and global configuration for dependencies.
+    unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
+    unset GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+    unset GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
+    unset GIT_IMPLICIT_WORK_TREE GIT_PREFIX GIT_SHALLOW_FILE GIT_GRAFT_FILE
+    unset GIT_NAMESPACE GIT_REPLACE_REF_BASE GIT_TEMPLATE_DIR
     local tool_name="$1"
     local repo_dir="$2"
     local binary_name="${3:-$tool_name}"
