@@ -424,6 +424,8 @@ if [[ " $* " == *' --bun-only '* || " $* " == *' --bun-workspaces-only '* ]]; th
     dependencies=(pwsh git bun minisign python3 jq yq)
 elif [[ " $* " == *' --go-bootstrap-only '* ]]; then
     dependencies=(pwsh git go python3 jq yq)
+elif [[ " $* " == *' --bun-bootstrap-only '* ]]; then
+    dependencies=(pwsh git go bun python3 jq yq)
 elif [[ " $* " == *' --freshness-only '* || " $* " == *' --fallback-only '* || " $* " == *' --acquisition-errors-only '* || " $* " == *' --freshness-deadline-only '* || " $* " == *' --go-only '* || " $* " == *' --go-workspace-only '* || " $* " == *' --go-modules-only '* || " $* " == *' --submodules-only '* || " $* " == *' --symlinks-only '* ]]; then
     dependencies=(pwsh git go minisign python3 jq yq)
 fi
@@ -459,6 +461,7 @@ arguments.add_argument("--workspace-baseline-project", type=Path, help="Frozen c
 arguments.add_argument("--go-workspace-only", action="store_true", help="Run the generated Go workspace caller regression")
 arguments.add_argument("--go-modules-only", action="store_true", help="Run ordinary Go module source-custody and vendoring controls")
 arguments.add_argument("--go-bootstrap-only", action="store_true", help="Run explicit private Go compiler acquisition and source activation controls")
+arguments.add_argument("--bun-bootstrap-only", action="store_true", help="Run private Bun acquisition, committed version selection and genuine TypeScript family controls")
 arguments.add_argument("--submodules-only", action="store_true", help="Run recursive pinned Git submodule source installation controls")
 arguments.add_argument("--submodule-baseline-project", type=Path, help="Frozen checkout before Windows source submodule support")
 arguments.add_argument("--symlinks-only", action="store_true", help="Run authenticated tracked-link materialization controls")
@@ -559,7 +562,7 @@ required(["git", "-C", upstream, "add", "."], "git-add-v2")
 required(["git", "-C", upstream, "commit", "--quiet", "-m", "Advance source HEAD"], "git-commit-v2")
 second_commit = required(["git", "-C", upstream, "rev-parse", "HEAD"], "git-pin-v2")
 public_key = ''
-if not options.go_bootstrap_only:
+if not options.go_bootstrap_only and not options.bun_bootstrap_only:
     required(["minisign", "-G", "-W", "-p", root / "key.pub", "-s", root / "key.sec"], "keygen")
     public_key = (root / "key.pub").read_text().splitlines()[-1]
 
@@ -613,6 +616,18 @@ $offset = $text.IndexOf($marker, [StringComparison]::Ordinal)
 if ($offset -le 0 -or $text.LastIndexOf($marker, [StringComparison]::Ordinal) -ne $offset) { throw 'Dispatch marker is not unique' }
 . ([scriptblock]::Create($text.Substring(0, $offset)))
 $script:Fixture = $fixture
+$script:ParentCompilerEnvironment = @{}
+foreach ($name in @('PATH', 'BUN_INSTALL', 'BUN_INSTALL_CACHE_DIR', 'NODE_OPTIONS', 'BUN_OPTIONS')) {
+    $script:ParentCompilerEnvironment[$name] = [Environment]::GetEnvironmentVariable($name)
+}
+function Assert-FixtureParentCompilerEnvironment {
+    if (-not $script:Fixture.Contains('assert_parent_environment')) { return }
+    foreach ($name in $script:ParentCompilerEnvironment.Keys) {
+        if ([Environment]::GetEnvironmentVariable($name) -cne $script:ParentCompilerEnvironment[$name]) {
+            throw ('Installer changed parent compiler environment: ' + $name)
+        }
+    }
+}
 function Get-DsrHostPlatform { return $script:Fixture.platform }
 if (Get-Command Invoke-DsrSourceGit -ErrorAction SilentlyContinue) {
     # Only the remote boundary changes: Git itself performs every real init,
@@ -644,12 +659,29 @@ if (Get-Command Invoke-DsrSourceGit -ErrorAction SilentlyContinue) {
                 GOTOOLCHAIN = $Environment['GOTOOLCHAIN']; GOROOT = $Environment['GOROOT'];
                 GOPATH = $Environment['GOPATH']; GOCACHE = $Environment['GOCACHE'] };
             bun_environment = @{ NODE_OPTIONS = $Environment['NODE_OPTIONS']; BUN_OPTIONS = $Environment['BUN_OPTIONS'] }
+            bun_bootstrap_environment = @{ BUN_INSTALL = $Environment['BUN_INSTALL']; BUN_INSTALL_CACHE_DIR = $Environment['BUN_INSTALL_CACHE_DIR'];
+                PATH = $Environment['PATH']; DSR_INSTALLER_BUN_ENGINE = $Environment['DSR_INSTALLER_BUN_ENGINE'] }
             git_authorization_sha256 = $(if ($Environment['DSR_INSTALLER_GIT_AUTHORIZATION']) {
                 Get-DsrBytesHash ([Text.Encoding]::UTF8.GetBytes($Environment['DSR_INSTALLER_GIT_AUTHORIZATION']))
             } else { '' })
         } | ConvertTo-Json -Compress) + "`n"))
         if ($script:Fixture.Contains('bootstrap_installed_identity') -and [IO.Path]::GetFileName($Log) -ceq 'go-installed') {
             return $script:Fixture.bootstrap_installed_identity
+        }
+        if ($script:Fixture.Contains('bun_bootstrap_installed_identity') -and [IO.Path]::GetFileName($Log) -ceq 'bun-installed') {
+            return $script:Fixture.bun_bootstrap_installed_identity
+        }
+        if ($script:Fixture.Contains('bun_bootstrap_host') -and $Executable.Replace('\', '/') -cmatch '/toolchain/bun-windows-(x64(-baseline)?|aarch64)/bun\.exe$') {
+            # Explicit portable execution boundary: the tiny fixture compiler
+            # is a genuine PE admitted by production SHA256/ZIP/PE checks. The
+            # verified real Linux Bun performs every identity, semver, install
+            # and Windows compilation operation. Official Windows SDK archive
+            # admission is proved separately; this is not native execution.
+            $PSBoundParameters.Executable = $script:Fixture.bun_bootstrap_host
+            $adapted = @{}
+            foreach ($name in $Environment.Keys) { $adapted[$name] = $Environment[$name] }
+            $adapted.BUN_INSTALL_CACHE_DIR = $script:Fixture.bun_bootstrap_host_cache
+            $PSBoundParameters.Environment = $adapted
         }
         if ($script:Fixture.Contains('bootstrap_host_go') -and $Executable.Replace('\', '/').EndsWith('/toolchain/go/bin/go.exe', [StringComparison]::Ordinal)) {
             # Explicit portable compiler boundary: the downloaded fixture is a
@@ -894,11 +926,13 @@ if ($fixture.Contains('move_fault') -and $fixture.move_fault) {
     }
 }
 if ($fixture.Contains('without_tools') -and $fixture.without_tools) { $env:PATH = '' }
-if ($fixture.Contains('bootstrap_controls') -or $fixture.Contains('bootstrap_missing') -or $fixture.Contains('bootstrap_host_go')) {
+if ($fixture.Contains('bootstrap_controls') -or $fixture.Contains('bootstrap_missing') -or $fixture.Contains('bootstrap_host_go') -or
+    $fixture.Contains('bun_bootstrap_missing') -or $fixture.Contains('bun_bootstrap_host')) {
     function Get-Command {
         [CmdletBinding()]
         param([string]$Name, [Management.Automation.CommandTypes]$CommandType)
         if ($Name -ceq 'go' -and $script:Fixture.Contains('bootstrap_missing') -and $script:Fixture.bootstrap_missing) { return }
+        if ($Name -ceq 'bun' -and $script:Fixture.Contains('bun_bootstrap_missing') -and $script:Fixture.bun_bootstrap_missing) { return }
         Microsoft.PowerShell.Core\Get-Command @PSBoundParameters
     }
 }
@@ -911,10 +945,17 @@ if ($fixture.Contains('bootstrap_controls')) {
             switch ($probe.kind) {
                 'requirement' { $value = Get-DsrGoBootstrapRequirement $probe.source $probe.build_root $probe.files }
                 'distribution' { $value = Select-DsrGoBootstrapDistribution (ConvertFrom-DsrJson (Read-DsrTextFile $probe.metadata)) $probe.requested $probe.platform }
-                'archive' { $value = Expand-DsrGoBootstrapArchive $probe.archive $probe.destination 10 $probe.sha256 $probe.size }
-                'download' { Invoke-DsrGoBootstrapDownload $probe.url $probe.destination $probe.limit 1 }
+                'archive' { $value = Expand-DsrToolchainArchive $probe.archive $probe.destination 10 $probe.sha256 $probe.size 'go' 'bin/go.exe' }
+                'download' { Invoke-DsrToolchainDownload 'go' $probe.url $probe.destination $probe.limit 1 }
                 'compiler' { $value = Select-DsrGoSourceCompiler $probe.installed $probe.requirement $probe.platform $probe.work $probe.logs 10 }
-                default { throw 'Unknown Go bootstrap fixture probe' }
+                'bun-requirement' { $value = Get-DsrBunBootstrapRequirement $probe.source $probe.dependency_root $probe.files }
+                'bun-range' { $value = Test-DsrBunEngineRange $probe.range }
+                'bun-engine' { $value = Test-DsrBunCompilerEngine $probe.executable $probe.range $probe.directory $probe.log 10 @{ NODE_OPTIONS = $null; BUN_OPTIONS = $null } }
+                'bun-distribution' { $value = Select-DsrBunBootstrapDistribution (Read-DsrTextFile $probe.checksums) $probe.version $probe.platform }
+                'bun-archive' { $value = Expand-DsrToolchainArchive $probe.archive $probe.destination 10 $probe.sha256 $probe.size $probe.archive_root 'bun.exe' }
+                'bun-download' { Invoke-DsrToolchainDownload 'bun' $probe.url $probe.destination $probe.limit 1 }
+                'bun-compiler' { $value = Select-DsrBunSourceCompiler $probe.installed $probe.requirement $probe.platform $probe.work $probe.logs 10 }
+                default { throw 'Unknown private compiler fixture probe' }
             }
         } catch {
             $code = if ($_.Exception.Data.Contains('DsrExitCode')) { [int]$_.Exception.Data['DsrExitCode'] } else { 7 }
@@ -922,6 +963,7 @@ if ($fixture.Contains('bootstrap_controls')) {
         }
         $results.Add(@{ name = $probe.name; exit_code = $code; value = $value })
     }
+    Assert-FixtureParentCompilerEnvironment
     [Console]::Out.WriteLine((ConvertTo-Json -InputObject @($results.ToArray()) -Depth 12 -Compress))
     exit 0
 }
@@ -981,6 +1023,7 @@ if ($fixture.Contains('acquisition_matrix')) {
             [Console]::SetOut($output)
             $code = Invoke-DsrWindowsInstaller @parameters
         } finally { [Console]::SetOut($previousOutput) }
+        Assert-FixtureParentCompilerEnvironment
         $results.Add(@{ case_path = [string]$casePath; exit_code = $code; stdout = $output.ToString() })
         $output.Dispose()
     }
@@ -988,7 +1031,9 @@ if ($fixture.Contains('acquisition_matrix')) {
     exit 0
 }
 $parameters = $fixture.parameters
-exit (Invoke-DsrWindowsInstaller @parameters)
+$installerCode = Invoke-DsrWindowsInstaller @parameters
+Assert-FixtureParentCompilerEnvironment
+exit $installerCode
 ''')
 
 
@@ -1247,13 +1292,290 @@ def test_go_bootstrap():
           generated.stderr.decode(errors='replace'))
     if generated.returncode == 0:
         refusal, _, refused = invoke('bootstrap-non-go', selected_runtime=rust_runtime, parameters={'InstallToolchain': True})
-        check('non-Go compiler bootstrap is explicitly refused before acquisition or cache creation', refusal.returncode == 4 and
+        check('Rust compiler bootstrap is explicitly refused before acquisition or cache creation', refusal.returncode == 4 and
               no_http(refused) and not calls(refused) and not Path(refused['parameters']['CacheDir']).exists())
 
 
 if options.go_bootstrap_only:
     test_go_bootstrap()
     print(f"Windows Go bootstrap source tests: {passed} passed, {failed} failed", flush=True)
+    raise SystemExit(1 if failed else 0)
+
+
+def test_bun_bootstrap():
+    # Only HTTPS delivery and execution of the downloaded Windows compiler
+    # cross the fixture boundary. Actual Git pins, requirement/ZIP/checksum/PE
+    # admission, genuine Bun semver/install/Windows compilation and the entire
+    # installation transaction run through the generated public installer.
+    bun = shutil.which('bun')
+    version = required([bun, '--version'], 'bun-bootstrap-real-version')
+    host_cache = root / 'bun-bootstrap-cross-cache'
+    host_cache.mkdir(mode=0o700)
+    pe = root / 'bun-bootstrap-fixture.exe'
+    required(['go', 'build', '-trimpath', '-o', pe, upstream / 'project/apps/primary/main.go'],
+             'bun-bootstrap-pe', extra={'GOOS': 'windows', 'GOARCH': 'amd64', 'GOENV': 'off',
+                                         'GOWORK': 'off', 'GOFLAGS': '', 'CGO_ENABLED': '0'})
+    archive_root = 'bun-windows-x64-baseline'
+    filename = archive_root + '.zip'
+    archive = root / filename
+    with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as package:
+        package.write(pe, archive_root + '/bun.exe')
+    release_url = 'https://github.com/oven-sh/bun/releases/download/bun-v' + version + '/'
+    official = release_url + filename
+    checksum_url = release_url + 'SHASUMS256.txt'
+    cdn = 'https://release-assets.githubusercontent.com/fixture/bun.zip?signature=fixture-only'
+    metadata_url = 'https://api.github.com/repos/oven-sh/bun/releases/latest'
+    checksums = root / 'bun-bootstrap-SHASUMS256.txt'
+    checksums.write_text(digest(archive) + '  ' + filename + '\n' + 'a' * 64 + '  bun-windows-x64.zip\n' +
+                         'b' * 64 + '  bun-windows-aarch64.zip\n')
+    metadata = root / 'bun-bootstrap-latest.json'
+    metadata.write_text(json.dumps({'tag_name': 'bun-v' + version, 'draft': False, 'prerelease': False}))
+    downloads = {metadata_url: str(metadata), checksum_url: str(checksums), cdn: str(archive)}
+    adapter = dict(http_client_fixture=True, bun_bootstrap_host=bun, bun_bootstrap_host_cache=str(host_cache),
+                   downloads=downloads, redirects={official: cdn}, assert_parent_environment=True)
+    manifest_value = {'private': True, 'workspaces': ['apps/*'], 'packageManager': 'bun@' + version,
+                      'engines': {'bun': '>=1.0.0 <2.0.0'}}
+    repository = root / 'bun-bootstrap-upstream'
+    repository.mkdir()
+    required(['git', 'init', '--quiet', '--initial-branch=main', repository], 'bun-bootstrap-git-init')
+    required(['git', '-C', repository, 'config', 'user.email', 'fixture@example.invalid'], 'bun-bootstrap-git-email')
+    required(['git', '-C', repository, 'config', 'user.name', 'DSR Bun Bootstrap Fixture'], 'bun-bootstrap-git-name')
+    source_files = {
+        '.gitignore': 'node_modules/\n',
+        'project/package.json': json.dumps(manifest_value) + '\n',
+        'project/apps/cli/package.json': json.dumps({'name': 'bootstrap-cli', 'version': '1.0.0',
+            'bin': {'app': 'src/app.ts', 'helper': 'src/helper.ts'}, 'dependencies': {'shared': 'workspace:*'}}) + '\n',
+        'project/apps/cli/src/app.ts': 'import { value } from "shared"; console.log("app-" + value);\n',
+        'project/apps/cli/src/helper.ts': 'import { value } from "shared"; console.log("helper-" + value);\n',
+        'project/apps/shared/package.json': json.dumps({'name': 'shared', 'version': '1.0.0', 'exports': './index.ts'}) + '\n',
+        'project/apps/shared/index.ts': 'export const value = "pinned-workspace";\n',
+    }
+    for name, value in source_files.items():
+        path = repository / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(value)
+    required([bun, 'install', '--lockfile-only'], 'bun-bootstrap-lock', cwd=repository / 'project',
+             extra={'BUN_INSTALL_CACHE_DIR': str(host_cache), 'NODE_OPTIONS': '', 'BUN_OPTIONS': ''})
+    required(['git', '-C', repository, 'add', '.'], 'bun-bootstrap-git-add')
+    required(['git', '-C', repository, 'commit', '--quiet', '-m', 'Pinned Bun workspace family'], 'bun-bootstrap-git-commit')
+    source_commit = required(['git', '-C', repository, 'rev-parse', 'HEAD'], 'bun-bootstrap-git-pin')
+    required(['git', '-C', repository, 'tag', '-a', 'v1.2.3', '-m', 'Private Bun source fixture'], 'bun-bootstrap-git-tag')
+    config('bun-bootstrap', language='typescript', local_path=str(repository), source_subdir='project/apps/cli',
+           source_entry='', targets=['windows/amd64'], workspace_binaries_by_target={})
+    generated, bun_runtime, _ = generate('bun-bootstrap', 'bun-bootstrap-generation')
+    check('TypeScript public CLI generates a standalone private-Bun-capable Windows installer', generated.returncode == 0,
+          generated.stderr.decode(errors='replace'))
+    if generated.returncode:
+        return
+
+    probes = []
+    expected = {}
+    expected_values = {}
+    def probe(name, kind, code=0, **values):
+        probes.append(dict(name=name, kind=kind, **values))
+        expected[name] = code
+    def requirement(name, value, code=0, tracked=True):
+        source = root / ('bun-bootstrap-requirement-' + name)
+        dependency_root = source / 'project'
+        dependency_root.mkdir(parents=True)
+        (dependency_root / 'package.json').write_text(json.dumps(value))
+        probe(name, 'bun-requirement', code, source=str(source), dependency_root=str(dependency_root),
+              files=['project/package.json'] if tracked else [])
+    requirement('manager-precedes-range', manifest_value)
+    requirement('exact-engine-pin', {'engines': {'bun': version}})
+    requirement('range-selects-stable', {'engines': {'bun': '^1.0.0'}})
+    requirement('untracked-manifest', manifest_value, 4, tracked=False)
+    requirement('moving-manager-pin', {'packageManager': 'bun@latest'}, 4)
+    requirement('prerelease-manager-pin', {'packageManager': 'bun@1.4.5-canary'}, 4)
+    requirement('numeric-engine-required', {'engines': {'bun': 1}}, 4)
+    requirement('malformed-engine-object', {'engines': []}, 4)
+    requirement('range-injection-rejected', {'engines': {'bun': version + ' || process.exit(0)'}}, 4)
+    for name, value, admitted in [
+            ('conjunction', '>=1.0.0 <2.0.0', True), ('disjunction', '1.0.0 || ^1.4.0', True),
+            ('hyphen', '1.0.0 - 2.0.0', True), ('partial', '1.4', True), ('wildcard', '1.x', True),
+            ('tilde', '~1.4.0', True), ('unsupported-tag', 'latest', False), ('garbage', 'garbage', False),
+            ('leading-zero', '01.4.5', False), ('empty-or', '>=1.0.0 ||', False),
+            ('newline', '>=1.0.0\n<2.0.0', False), ('prerelease-range', '>=1.4.5-canary', False)]:
+        probe('range-' + name, 'bun-range', range=value)
+        expected_values['range-' + name] = admitted
+    for name, value, satisfied in [('matching', '>=1.0.0 <2.0.0', True), ('nonmatching', '>=99.0.0', False)]:
+        probe('engine-' + name, 'bun-engine', executable=bun, range=value, directory=str(root),
+              log=str(root / ('bun-bootstrap-engine-' + name)))
+        expected_values['engine-' + name] = satisfied
+    def inventory(name, text, platform='windows/amd64', code=0):
+        path = root / ('bun-bootstrap-inventory-' + name)
+        path.write_text(text)
+        probe(name, 'bun-distribution', code, checksums=str(path), version=version, platform=platform)
+    inventory('baseline-preferred', checksums.read_text())
+    inventory('x64-fallback', 'a' * 64 + '  bun-windows-x64.zip\n')
+    inventory('arm64-asset-name', checksums.read_text(), 'windows/arm64')
+    inventory('unsupported-386', checksums.read_text(), 'windows/386', 4)
+    inventory('duplicate-checksum', checksums.read_text() * 2, code=7)
+    inventory('case-colliding-checksum', checksums.read_text() + 'c' * 64 + '  BUN-WINDOWS-X64.ZIP\n', code=7)
+    inventory('malformed-unselected-checksum', checksums.read_text() + 'not a checksum\n', code=7)
+    inventory('missing-target-checksum', 'a' * 64 + '  bun-linux-x64.zip\n', code=7)
+    invalid_archives = []
+    for name, member, kind in [('valid-archive', '', ''), ('wrong-sha', '', ''),
+            ('traversal', archive_root + '/../escape.exe', ''), ('outside-root', 'outside.exe', ''),
+            ('case-collision', archive_root + '/BUN.exe', ''), ('link', archive_root + '/link', 'symlink')]:
+        selected = archive
+        if member:
+            selected = root / ('bun-bootstrap-' + name + '.zip')
+            with zipfile.ZipFile(selected, 'w', zipfile.ZIP_DEFLATED) as package:
+                package.write(pe, archive_root + '/bun.exe')
+                entry = zipfile.ZipInfo(member)
+                if kind == 'symlink':
+                    entry.create_system = 3
+                    entry.external_attr = 0o120777 << 16
+                package.writestr(entry, 'untrusted member')
+        destination = root / ('bun-bootstrap-extract-' + name)
+        destination.mkdir(mode=0o700)
+        code = 0 if name == 'valid-archive' else 7
+        if code:
+            invalid_archives.append(destination)
+        probe('archive-' + name, 'bun-archive', code, archive=str(selected), destination=str(destination),
+              sha256='0' * 64 if name == 'wrong-sha' else digest(selected), size=selected.stat().st_size, archive_root=archive_root)
+    transfers = [('official-cdn', official, archive.stat().st_size, 0), ('size-limit', checksum_url, 1, 7)]
+    redirects = {official: cdn}
+    failures = {}
+    for index, (name, destination) in enumerate([
+            ('http-redirect', 'http://release-assets.githubusercontent.com/fixture/bun.zip'),
+            ('external-redirect', 'https://example.invalid/bun.zip'),
+            ('foreign-repository', 'https://github.com/other/bun/releases/download/bun-v1.0.0/bun-windows-x64.zip'),
+            ('nonstandard-port', 'https://release-assets.githubusercontent.com:8443/bun.zip')]):
+        url = f'https://github.com/oven-sh/bun/releases/download/bun-v1.0.{index}/bun-windows-x64.zip'
+        redirects[url] = destination
+        transfers.append((name, url, 8388608, 8))
+    for index, kind in enumerate(('cancel', 'deadline', 'nested-cancel', 'SecureConnectionError', 'network')):
+        url = f'https://github.com/oven-sh/bun/releases/download/bun-v1.0.{80 + index}/bun-windows-x64.zip'
+        failures[url] = kind
+        transfers.append(('transport-' + kind, url, 8388608, 5 if kind in ('cancel', 'deadline', 'nested-cancel') else 8))
+    for name, url, limit, code in transfers:
+        probe(name, 'bun-download', code, url=url, limit=limit, destination=str(root / ('bun-bootstrap-transfer-' + name)))
+    for name, installed, requirement_value, code in [
+            ('reuse-installed', bun, {'path': 'project/package.json', 'sha256': 'a' * 64, 'requested_version': version, 'engine': '^1.0.0'}, 0),
+            ('latest-stable-private', '', {'path': 'project/package.json', 'sha256': 'a' * 64, 'requested_version': '', 'engine': '^1.0.0'}, 0),
+            ('latest-does-not-match', '', {'path': 'project/package.json', 'sha256': 'a' * 64, 'requested_version': '', 'engine': '>=99.0.0'}, 7)]:
+        work = root / ('bun-bootstrap-compiler-' + name)
+        (work / 'logs').mkdir(parents=True, mode=0o700)
+        probe(name, 'bun-compiler', code, installed=installed, requirement=requirement_value,
+              platform='windows/amd64', work=str(work), logs=str(work / 'logs'))
+    controls, rows, fixture = invoke('bun-bootstrap-controls', selected_runtime=bun_runtime, bootstrap_controls=probes,
+        **dict(adapter, redirects=redirects, transport_failures=failures),
+        extra={'DSR_GH_TOKEN': 'private-bun-fixture-token', 'NODE_OPTIONS': '--require=must-not-run',
+               'BUN_OPTIONS': '--preload=must-not-run'})
+    observed = {row['name']: row for row in rows} if isinstance(rows, list) else {}
+    check('Bun requirement, transport and compiler controls complete in the generated runtime', controls.returncode == 0 and
+          len(observed) == len(expected), controls.stderr.decode(errors='replace'))
+    for name, code in expected.items():
+        check('Bun bootstrap ' + name, observed.get(name, {}).get('exit_code') == code and
+              (name not in expected_values or observed.get(name, {}).get('value') is expected_values[name]), str(observed.get(name)))
+    check('Bun requirement precedence retains exact manager and engine pins plus committed manifest evidence',
+          observed.get('manager-precedes-range', {}).get('value', {}).get('requested_version') == version and
+          observed.get('exact-engine-pin', {}).get('value', {}).get('requested_version') == version and
+          observed.get('range-selects-stable', {}).get('value', {}).get('requested_version') == '' and
+          observed.get('manager-precedes-range', {}).get('value', {}).get('path') == 'project/package.json')
+    check('Bun distribution selection prefers baseline and maps ARM64 to the actual aarch64 asset',
+          observed.get('baseline-preferred', {}).get('value', {}).get('filename') == filename and
+          observed.get('x64-fallback', {}).get('value', {}).get('filename') == 'bun-windows-x64.zip' and
+          observed.get('arm64-asset-name', {}).get('value', {}).get('filename') == 'bun-windows-aarch64.zip')
+    check('invalid Bun SDK members and checksums fail before extraction writes', all(not any(path.iterdir()) for path in invalid_archives))
+    compiler_values = observed.get('reuse-installed', {}).get('value', {})
+    check('compatible installed Bun is reused with no private bootstrap receipt or directory',
+          compiler_values.get('executable') == bun and compiler_values.get('receipt') is None and
+          not (root / 'bun-bootstrap-compiler-reuse-installed/toolchain').exists())
+    request_rows = [json.loads(line) for line in Path(fixture['requests']).read_text().splitlines()]
+    check('all Bun distribution requests remain anonymous with project User-Agent and no unsafe redirected origins',
+          all(not row['authorization_sha256'] and row['user_agent'].startswith('doodlestein_self_releaser') and
+              row['url'].startswith(('https://api.github.com/repos/oven-sh/bun/',
+                  'https://github.com/oven-sh/bun/', 'https://release-assets.githubusercontent.com/')) for row in request_rows))
+    engine_calls = [row for row in calls(fixture) if row['arguments'][0] == '--eval']
+    check('genuine Bun receives the range only as child data with ambient preload variables removed', bool(engine_calls) and all(
+        row['bun_environment']['NODE_OPTIONS'] is None and row['bun_environment']['BUN_OPTIONS'] is None and
+        row['bun_bootstrap_environment']['DSR_INSTALLER_BUN_ENGINE'] and 'process.env.DSR_INSTALLER_BUN_ENGINE' in row['arguments'][1]
+        for row in engine_calls))
+    check('incompatible latest stable fails with an actionable exact-pin request',
+          'packageManager bun@X.Y.Z' in str(observed.get('latest-does-not-match', {}).get('value', '')))
+
+    built, value, fixture = invoke('bun-bootstrap-family', selected_runtime=bun_runtime,
+        parameters={'InstallToolchain': True}, repository_url=repository.as_uri(), bun_bootstrap_missing=True, **adapter,
+        extra={'DSR_GH_TOKEN': 'private-bun-fixture-token', 'NODE_OPTIONS': '--require=must-not-run',
+               'BUN_OPTIONS': '--preload=must-not-run', 'BUN_INSTALL': str(root / 'ambient-bun-home')})
+    check('missing Bun plus explicit consent reaches genuine TypeScript workspace family activation', built.returncode == 0,
+          built.stderr.decode(errors='replace'))
+    if built.returncode == 0:
+        evidence = value['source'].get('toolchain', {})
+        prefix = Path(fixture['parameters']['Prefix'])
+        check('Bun receipt binds committed root requirements, distribution checksums, executable and pinned source',
+              evidence.get('version') == version and evidence.get('observed_version') == version and
+              evidence.get('url') == official and evidence.get('checksums_url') == checksum_url and
+              evidence.get('sha256') == digest(archive) and evidence.get('checksums_sha256') == digest(checksums) and
+              evidence.get('executable_sha256') == digest(pe) and evidence.get('size_bytes') == archive.stat().st_size and
+              evidence.get('requirements', {}).get('path') == 'project/package.json' and
+              evidence.get('requirements', {}).get('sha256') == hashlib.sha256(source_files['project/package.json'].encode()).hexdigest() and
+              value['source']['source_commit'] == source_commit and value['source']['signed_release'] is False)
+        check('bootstrapped genuine Bun produces both distinct Windows PE outputs and byte-bound receipts',
+              {row['name'] for row in value['binaries']} == {'app.exe', 'helper.exe'} and
+              len({row['sha256'] for row in value['binaries']}) == 2 and all(
+                  machine(prefix / row['name']) == 0x8664 and digest(prefix / row['name']) == row['sha256'] for row in value['binaries']))
+        compiler_calls = [row for row in calls(fixture) if '/toolchain/bun-windows-' in row['executable'].replace('\\', '/')]
+        check('private Bun home/cache and PATH reach every selected compiler child while parent environment is preserved',
+              bool(compiler_calls) and all(row['bun_environment']['NODE_OPTIONS'] is None and
+              row['bun_environment']['BUN_OPTIONS'] is None and
+              all('/toolchain/bun' in row['bun_bootstrap_environment'][key].replace('\\', '/') for key in ('BUN_INSTALL', 'BUN_INSTALL_CACHE_DIR')) and
+              row['bun_bootstrap_environment']['PATH'].split(os.pathsep)[0] == str(Path(row['executable']).parent)
+              for row in compiler_calls))
+        check('Bun workspace installs once with a frozen lock before the complete family is compiled',
+              len([row for row in compiler_calls if row['arguments'] == ['install', '--frozen-lockfile']]) == 1 and
+              len([row for row in compiler_calls if row['arguments'][0] == 'build']) == 2)
+        retained = list(Path(fixture['parameters']['CacheDir']).glob('.dsr-source-*'))
+        # Existing cleanup refuses to follow dependency-created workspace
+        # links. Successful installation can therefore retain source staging
+        # for inspection; the compiler receipt still has to survive separately.
+        check('durable canonical receipt survives cleanup or explicit safe retention of workspace links',
+              Path(value['source_receipt']['path']).is_file() and 'signature=fixture-only' not in json.dumps(value) and
+              (not retained or ('Private staging retained for inspection:' in built.stderr.decode(errors='replace') and
+                               any(path.is_symlink() for work in retained for path in work.rglob('*')))))
+
+    cases = []
+    def public_case(label, code, params=None, **changes):
+        parameters = dict(FromSource=True, SourceRef='refs/tags/v1.2.3', SourceTimeout=30, InstallToolchain=True,
+                          Prefix=str(root / (label + '-prefix')), CacheDir=str(root / (label + '-cache')), Yes=True, Json=True)
+        parameters.update(params or {})
+        case = dict(platform='windows/amd64', repository_url=repository.as_uri(), parameters=parameters,
+                    requests=str(root / (label + '.requests')), commands=str(root / (label + '.commands')),
+                    bun_bootstrap_missing=True, **adapter)
+        case.update(changes)
+        path = root / (label + '.json')
+        path.write_text(json.dumps(case))
+        cases.append((label, path, code, case))
+    public_case('bun-bootstrap-without-compiler-consent', 3, {'InstallToolchain': False})
+    public_case('bun-bootstrap-without-source-consent', 4, {'FromSource': False, 'SourceRef': '', 'SourceTimeout': 3600})
+    public_case('bun-bootstrap-offline', 4, {'Offline': True})
+    bad_checksums = root / 'bun-bootstrap-bad-checksum.txt'
+    bad_checksums.write_text('0' * 64 + '  ' + filename + '\n')
+    public_case('bun-bootstrap-sha-refusal', 7, downloads={checksum_url: str(bad_checksums), cdn: str(archive)})
+    invalid_manifest = copy.deepcopy(manifest_value)
+    invalid_manifest['engines']['bun'] = version + ' || process.exit(0)'
+    (repository / 'project/package.json').write_text(json.dumps(invalid_manifest) + '\n')
+    required(['git', '-C', repository, 'add', '.'], 'bun-bootstrap-invalid-add')
+    required(['git', '-C', repository, 'commit', '--quiet', '-m', 'Malformed committed compiler requirement'], 'bun-bootstrap-invalid-commit')
+    required(['git', '-C', repository, 'tag', 'malformed-engine'], 'bun-bootstrap-invalid-tag')
+    public_case('bun-bootstrap-malformed-engine', 4, {'SourceRef': 'refs/tags/malformed-engine'})
+    batch, rows, _ = invoke('bun-bootstrap-public-refusals', selected_runtime=bun_runtime,
+                           acquisition_matrix=[str(row[1]) for row in cases], **adapter)
+    observed = {row['case_path']: row for row in rows} if isinstance(rows, list) else {}
+    check('Bun consent and integrity refusals run through the public generated installer', batch.returncode == 0 and
+          len(observed) == len(cases), batch.stderr.decode(errors='replace'))
+    for label, path, code, case in cases:
+        check(label + ' preserves the prefix and fails before compiler execution', observed.get(str(path), {}).get('exit_code') == code and
+              not Path(case['parameters']['Prefix']).exists() and not any('/toolchain/bun-windows-' in row['executable'].replace('\\', '/')
+              for row in calls(case)) and (label != 'bun-bootstrap-malformed-engine' or no_http(case)), str(observed.get(str(path))))
+
+
+if options.bun_bootstrap_only:
+    test_bun_bootstrap()
+    print(f"Windows Bun bootstrap source tests: {passed} passed, {failed} failed", flush=True)
     raise SystemExit(1 if failed else 0)
 
 

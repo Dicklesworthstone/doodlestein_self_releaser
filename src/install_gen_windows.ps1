@@ -1728,7 +1728,7 @@ Options:
   -Recover       Restore an interrupted installation offline; requires -Yes
   -FromSource    Explicitly build a configured Rust/Go/Bun family with installed tools
   -AllowSourceBuild  Permit source fallback when release acquisition is unavailable
-  -InstallToolchain  Permit a private verified Go compiler when the installed Go is unsuitable
+  -InstallToolchain  Permit a private verified Go or Bun compiler when the installed compiler is unsuitable
   -SourceIfStale N   After verifying latest release, build its observed head if >N commits behind
   -SourceRef REF Source pin: HEAD, refs/heads/BRANCH, refs/tags/TAG, or full SHA
   -SourceTimeout SECONDS  Per-source-command deadline; default 3600, maximum 86400
@@ -1741,9 +1741,9 @@ Every selected executable is checked before replacement. Configured release
 signatures require Minisign. tar.xz releases also require an installed xz application;
 no decoder is downloaded. Release executables are never run and PATH is not edited.
 -FromSource and -AllowSourceBuild run repository/dependency build code and produce a local build,
-not an authenticated signed release. -InstallToolchain separately permits a Go-only private
+not an authenticated signed release. -InstallToolchain separately permits a private Go or Bun
 compiler from official HTTPS downloads with their published SHA256; it requires source consent.
-Compatible installed Go is reused. A private compiler never changes system installation or PATH.
+Compatible installed compilers are reused. A private compiler never changes system installation or user PATH.
 -SourceIfStale requires -AllowSourceBuild and latest online mode. Unknown freshness
 keeps the verified release. A failed release integrity check never starts a source build.
 Source fallback keeps a selected release's exact tag; only unavailable latest
@@ -1788,8 +1788,8 @@ explicit source fetches use the same token at that repository's HTTPS Git URL.
         }
         if (-not $FromSource -and $SourceRef) { Stop-DsrInstall '-SourceRef requires explicit -FromSource consent' }
         if ($InstallToolchain -and (-not ($FromSource -or $AllowSourceBuild) -or
-            -not $policy.Contains('source') -or $policy.source.language -cne 'go')) {
-            Stop-DsrInstall '-InstallToolchain requires explicit source-build consent and a Go source policy'
+            -not $policy.Contains('source') -or $policy.source.language -cnotin @('go', 'bun', 'typescript'))) {
+            Stop-DsrInstall '-InstallToolchain requires explicit source-build consent and a Go, Bun or TypeScript source policy'
         }
         if (-not $FromSource -and -not $AllowSourceBuild -and $SourceTimeout -ne 3600) {
             Stop-DsrInstall '-SourceTimeout requires explicit source-build consent'

@@ -1384,11 +1384,14 @@ the root and member paths, both manifest hashes, and the selected lock evidence.
 See [Windows source installation](docs/INSTALLER_GENERATION.md#explicit-source-installation-on-windows)
 for source selectors, tool requirements and retained diagnostics.
 
-For Go projects, add `-InstallToolchain` to `-FromSource` or `-AllowSourceBuild`
-to permit a private compiler when installed Go cannot satisfy the pinned
-`go.work` or `go.mod`. A compatible installed compiler stays in use. Otherwise,
-the installer verifies the official Windows Go ZIP, prepares it inside the
-source attempt, and records its version, archive checksum and executable hash.
+For Go, Bun and TypeScript projects, add `-InstallToolchain` to `-FromSource`
+or `-AllowSourceBuild` to permit a private compiler when the installed compiler
+cannot satisfy the committed project's requirements. Go reads `go.work` or
+`go.mod`; Bun reads the dependency root's `package.json`, honoring an exact
+`packageManager` pin and the declared `engines.bun` range. A compatible installed
+compiler stays in use. Otherwise, the installer verifies the official Windows
+compiler ZIP, prepares it inside the source attempt, and records its version,
+archive checksum and executable hash. Rust requires an installed compiler.
 Git and project-specific native dependencies must already be installed; shell
 profiles, the caller's environment and global compiler installations are preserved.
 
@@ -1489,7 +1492,7 @@ checks before compilation. The installer verifies the upstream distribution
 and prepares a private toolchain for that source build without changing shell
 profiles or the global compiler installation. Existing usable compilers are
 preserved. The Bash opt-in supports Linux and macOS on x64 and ARM64; the
-Windows equivalent, `-InstallToolchain`, supports Go. Both keep their existing
+Windows equivalent, `-InstallToolchain`, supports Go, Bun and TypeScript. Both keep their existing
 safe/offline policy checks. See
 [source installer options](docs/INSTALLER_GENERATION.md) for version selection
 and download verification.

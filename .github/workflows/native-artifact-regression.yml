@@ -600,6 +600,7 @@ jobs:
           bun --version
           bash -n scripts/tests/test_install_source_windows.sh
           timeout 120 bash scripts/tests/test_install_source_windows.sh --go-bootstrap-only 2>&1 | tee "$RUNNER_TEMP/collector-evidence/windows-go-bootstrap.log"
+          timeout 120 bash scripts/tests/test_install_source_windows.sh --bun-bootstrap-only 2>&1 | tee "$RUNNER_TEMP/collector-evidence/windows-bun-bootstrap.log"
           timeout 120 bash scripts/tests/test_install_source_windows.sh --rust-features-only 2>&1 | tee "$RUNNER_TEMP/collector-evidence/windows-rust-source-features.log"
           bash scripts/tests/test_install_source_windows.sh --bun-only 2>&1 | tee "$RUNNER_TEMP/collector-evidence/windows-bun-source.log"
           bash scripts/tests/test_install_source_windows.sh --bun-workspaces-only 2>&1 | tee "$RUNNER_TEMP/collector-evidence/windows-bun-workspaces.log"

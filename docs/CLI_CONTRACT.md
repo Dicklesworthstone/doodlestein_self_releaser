@@ -2806,8 +2806,8 @@ separate explicit mode:
 ```
 
 It requires existing Git and executes repository/dependency build code. The
-selected compiler must already be available unless a Go source installation
-also receives explicit `-InstallToolchain` consent. `-SourceRef` accepts `HEAD`
+selected compiler must already be available unless a Go, Bun or TypeScript
+source installation also receives explicit `-InstallToolchain` consent. `-SourceRef` accepts `HEAD`
 (the default), a full commit SHA, `refs/heads/BRANCH` or `refs/tags/TAG`. The
 fetched ref is resolved once to a commit in a private detached checkout; an
 explicit SHA must match exactly. Recursive submodules are fetched at each
@@ -2820,7 +2820,7 @@ cannot inherit a different `GOOS`, `GOARCH`, `GOFLAGS`, `GOENV`, `GOWORK` or an
 automatic toolchain download. Existing dependency access and caches otherwise
 remain the installing user's Go environment.
 
-`-InstallToolchain` requires a Go source policy and `-FromSource` or
+`-InstallToolchain` requires a Go, Bun or TypeScript source policy and `-FromSource` or
 `-AllowSourceBuild`. It is rejected for other languages and during recovery;
 `-Yes` alone does not authorize it. The option also follows an explicitly
 authorized stale-release or unavailable-release source fallback, but does not
@@ -2837,14 +2837,36 @@ ZIP inventory, the compiler's PE architecture and its reported version are
 checked before use. Downloads share a complete-transfer deadline across
 redirects and body reads and never receive GitHub credentials.
 
-The compiler and its Go homes stay under the private source attempt, with
-environment overrides applied only to child processes. No global installation,
-profile or caller environment is changed. Rust and Bun still require installed
-compilers, and Git, native linkers and operating-system dependencies are never
+For Bun and TypeScript, the committed dependency root's `package.json` supplies
+the compiler requirements. An exact `packageManager: "bun@X.Y.Z"` selects that
+release; otherwise an exact `engines.bun` version selects it. Without an exact
+pin, provisioning selects the latest published stable Bun release. An installed
+Bun is reused only when it satisfies both the exact pin, if present, and the
+declared engine range. A pin can therefore select an older private compiler.
+Supported engine ranges use stable numeric versions, partial versions,
+wildcards, comparisons, caret/tilde, hyphen ranges and `||` alternatives;
+unsupported or malformed syntax fails before downloading a compiler. If the
+selected release cannot satisfy the range, installation stops with a request
+for an exact compatible pin. It does not ignore the range or search historical
+releases.
+
+Official Bun `SHASUMS256.txt` and the selected Windows ZIP are fetched without
+GitHub credentials. The complete checksum inventory, archive SHA-256, confined
+ZIP contents, compiler PE architecture and reported version are checked. The
+bootstrap supports Windows x64 and ARM64, preferring the x64 baseline compiler
+when published. Bun checks each admitted engine range using a fixed program
+with the range passed as data; manifest text is never evaluated as code.
+
+The compiler and its private homes and caches stay under the source attempt,
+with environment overrides applied only to child processes. A bootstrapped Bun
+compiler is also placed first on those children's `PATH`. No global installation,
+profile or caller environment is changed. Rust still requires an installed
+compiler, and Git, native linkers and operating-system dependencies are never
 provisioned. A bootstrapped source receipt adds `toolchain` with
 `method: "isolated-bootstrap"`, the controlling requirement path/hash, compiler
 version/platform, official archive URL/hash/size and executable SHA-256. The
-result remains an unsigned source build.
+Bun receipt also records the official checksum inventory's URL and SHA-256.
+The result remains an unsigned source build.
 
 For Go, the source policy uses `source_subdir` and `source_entry`. An explicit
 entry selects the primary package; otherwise it uses `cmd/<primary>` when present and
@@ -3260,8 +3282,8 @@ incompatible compiler for the selected source build. It requires `--from-source`
 private toolchain directories and verified official distributions on Linux or
 macOS, x64 or ARM64. Installed compilers are reused when compatibility can be
 established. Generated Windows
-installers offer `-InstallToolchain` for Go as described above; other Windows
-source languages require installed compilers. Safe, offline, and required-signature
+installers offer `-InstallToolchain` for Go, Bun and TypeScript as described above;
+Windows Rust source builds require an installed compiler. Safe, offline, and required-signature
 source restrictions still apply. The source receipt records the selected
 toolchain and distribution evidence when provisioning occurs. See
 [installer generation](INSTALLER_GENERATION.md) for pinning and verification.

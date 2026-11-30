@@ -753,8 +753,8 @@ release checksum or signature never invokes it. `-Yes` only permits replacement;
 it does not select source execution. Other language configurations continue to
 generate normal release installers but have no Windows source route.
 Without `-InstallToolchain`, the installer does not provision a compiler. The
-option supports Go only and requires `-FromSource` or `-AllowSourceBuild`;
-Rust/Bun policies and recovery reject it. Git and native dependencies must
+option supports Go, Bun and TypeScript and requires `-FromSource` or `-AllowSourceBuild`;
+Rust policies and recovery reject it. Git and native dependencies must
 already be available. For Go the installer forces
 `GOTOOLCHAIN=local`, disables user Go configuration and workspace selection,
 clears inherited Go flags, and builds for the detected Windows architecture.
@@ -803,6 +803,60 @@ requested and observed compiler versions, platform, official archive URL,
 archive SHA-256 and size, and the extracted compiler executable's SHA-256.
 Reusing installed Go creates no bootstrap receipt and performs no compiler
 download.
+
+#### Private Bun compiler on Windows
+
+For Bun and TypeScript source policies, `-InstallToolchain` reads the committed
+dependency root's `package.json` before compiler selection. For a workspace
+member, this is the bounded root selected by the existing manifest/lockfile
+rules; the selected member's source entries remain unchanged. An exact
+`packageManager: "bun@X.Y.Z"` wins, followed by an exact `engines.bun` version.
+Otherwise, provisioning selects the latest published stable official release.
+An installed Bun is reused only when it matches any exact pin and satisfies
+the declared engine range. An exact older pin can select a private older
+compiler without changing the installed one.
+
+The supported `engines.bun` grammar covers stable numeric versions, partial
+versions, `x`/`X`/`*` wildcards, adjoining comparison operators, caret and tilde,
+space-separated comparisons, numeric hyphen ranges and `||` alternatives.
+Examples include `1.2.3`, `^1.2.3`, `>=1.2.0 <2.0.0`, `1.2.x` and
+`1.2.0 - 1.4.0`. Prerelease identifiers, malformed text and unsupported syntax
+are rejected before downloads. The compiler checks admitted ranges through
+`Bun.semver.satisfies` using a fixed program and an environment value, without
+interpolating manifest text into executable code. A compiler without that
+predicate cannot validate an engine requirement. If the selected stable release
+does not satisfy the range, commit an exact compatible `packageManager` pin;
+the installer does not silently relax the requirement or scan older releases.
+
+Provisioning downloads the official release's `SHASUMS256.txt`, then the
+selected Windows ZIP. Windows x64 prefers `bun-windows-x64-baseline.zip` when
+listed, falling back to that release's x64 archive; Windows ARM64 requires
+`bun-windows-aarch64.zip`. Windows 386 is unsupported. The downloader sends no
+GitHub credentials and allows only official Bun release URLs and GitHub's
+public release-asset CDN redirects. Receipts retain canonical release URLs,
+never temporary signed CDN query strings. Latest-release metadata is capped at
+8 MiB, the checksum inventory at 1 MiB, and the ZIP download at 256 MiB.
+Transfers include redirects and body reads in their deadlines.
+
+Every checksum line and ZIP entry is admitted before compiler use. Archive
+SHA-256, confined paths, entry types, case collisions and file/directory
+conflicts are checked with the same extraction limits as Go: 4 GiB and
+100000 entries. The selected `bun.exe` must have the required PE machine and
+report the exact selected version. A bootstrap receipt records the controlling
+manifest path/hash, requested and observed versions, engine range, platform,
+official archive URL/hash/size, checksum inventory URL/hash and compiler hash.
+
+The compiler, `BUN_INSTALL` and `BUN_INSTALL_CACHE_DIR` stay in the private
+source attempt. Its executable directory is prepended only to compiler
+children's `PATH`, so dependency scripts can find the selected Bun. Caller,
+user and system environments remain unchanged. `NODE_OPTIONS` and `BUN_OPTIONS`
+are cleared for compiler probes and builds, as in the existing source route.
+The same committed source checks, one frozen dependency installation, complete
+executable-family validation and journaled activation remain in force. Reusing
+installed Bun performs no compiler download and adds no bootstrap receipt.
+The existing cleanup rules refuse to follow workspace links in `node_modules`;
+when those prevent cleanup, the installer reports the private staging directory
+retained for inspection, including after a successful installation.
 
 #### Source pinning and receipts
 

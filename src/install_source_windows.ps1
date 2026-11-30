@@ -1,6 +1,6 @@
 # Embedded by the ordinary Windows installer generator. Source installation is
 # explicit execution of repository/dependency code with Git and Rust/Go/Bun;
-# private Go compiler acquisition requires separate -InstallToolchain consent.
+# private Go/Bun compiler acquisition requires separate -InstallToolchain consent.
 # its receipts never claim authentication as a published, signed release.
 
 function Test-DsrSourceRelativePath {
@@ -1003,7 +1003,8 @@ function Get-DsrBunDependencyContext {
 
 function Build-DsrBunSourceOutputs {
     param($Policy, $Selection, [string]$Platform, [string]$Source, [string[]]$Files,
-        [string]$BuildRoot, [string]$Output, [string]$Logs, [int]$Timeout, [string]$Bun)
+        [string]$BuildRoot, [string]$Output, [string]$Logs, [int]$Timeout, [string]$Bun,
+        [string]$Work, [switch]$InstallToolchain)
     $target = switch ($Platform) {
         'windows/amd64' { 'bun-windows-x64-baseline' }
         'windows/arm64' { 'bun-windows-arm64' }
@@ -1044,6 +1045,13 @@ function Build-DsrBunSourceOutputs {
     # explicitly requested source build, not a hermetic dependency sandbox.
     $environment.NODE_OPTIONS = $null
     $environment.BUN_OPTIONS = $null
+    $toolchain = $null
+    if ($InstallToolchain) {
+        $requirement = Get-DsrBunBootstrapRequirement $Source $context.root $Files
+        $toolchain = Select-DsrBunSourceCompiler $Bun $requirement $Platform $Work $Logs $Timeout
+        $Bun = $toolchain.executable
+        foreach ($name in $toolchain.environment.Keys) { $environment[$name] = $toolchain.environment[$name] }
+    }
     $bunBase = @{ Executable = $Bun; Directory = $BuildRoot; Timeout = $Timeout; Environment = $environment }
     $compiler = (Invoke-DsrSourceCommand @bunBase -Arguments @('--version') -Log ([IO.Path]::Combine($Logs, 'compiler')) -Capture).Trim()
     if ($compiler.Length -gt 256 -or $compiler -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?$') {
@@ -1068,6 +1076,7 @@ function Build-DsrBunSourceOutputs {
     $details = @{ compiler = $compiler; bun_target = $target; source_entry = $Policy.source.entry;
         source_entries = @($entries); bun_lockfiles = @($context.locks);
         package_json_sha256 = (Get-DsrFileEvidence $manifestPath).sha256 }
+    if ($null -ne $toolchain -and $null -ne $toolchain.receipt) { $details.toolchain = $toolchain.receipt }
     if (-not $context.root.Equals($BuildRoot, $comparison)) {
         $details.bun_workspace = @{ root = [IO.Path]::GetRelativePath($Source, $context.root).Replace('\', '/');
             member = [IO.Path]::GetRelativePath($context.root, $BuildRoot).Replace('\', '/');
@@ -1141,16 +1150,25 @@ function Get-DsrGoBootstrapRequirement {
     return @{ path = $relative; sha256 = (Get-DsrFileEvidence $selected).sha256; requested_version = 'go' + $requested }
 }
 
-function Invoke-DsrGoBootstrapDownload {
-    param([string]$Url, [string]$Destination, [long]$MaximumBytes, [int]$Timeout)
-    $metadata = $Url -ceq 'https://go.dev/dl/?mode=json&include=all'
+function Invoke-DsrToolchainDownload {
+    param([string]$Language, [string]$Url, [string]$Destination, [long]$MaximumBytes, [int]$Timeout)
     $uri = [Uri]$Url
     $filename = [IO.Path]::GetFileName($uri.AbsolutePath)
-    if ($MaximumBytes -lt 1 -or $MaximumBytes -gt 1073741824 -or $Timeout -lt 1 -or $Timeout -gt 86400 -or
-        (-not $metadata -and ($uri.Scheme -cne 'https' -or $uri.Host -cne 'go.dev' -or
-            -not $uri.IsDefaultPort -or $uri.UserInfo -or $uri.Query -or $uri.Fragment -or
-            $uri.AbsolutePath -cnotmatch '^/dl/go[1-9][0-9]*\.[0-9]+(?:\.[0-9]+)?\.windows-(amd64|arm64|386)\.zip$'))) {
-        Stop-DsrInstall 'Invalid private Go bootstrap download request' 4
+    $metadata = $false
+    $official = $false
+    $assetPath = $uri.AbsolutePath
+    if ($Language -ceq 'go') {
+        $metadata = $Url -ceq 'https://go.dev/dl/?mode=json&include=all'
+        $official = $metadata -or ($uri.Host -ceq 'go.dev' -and -not $uri.Query -and
+            $uri.AbsolutePath -cmatch '^/dl/go[1-9][0-9]*\.[0-9]+(?:\.[0-9]+)?\.windows-(amd64|arm64|386)\.zip$')
+    } elseif ($Language -ceq 'bun') {
+        $metadata = $Url -ceq 'https://api.github.com/repos/oven-sh/bun/releases/latest'
+        $official = $metadata -or ($uri.Host -ceq 'github.com' -and -not $uri.Query -and
+            $uri.AbsolutePath -cmatch '^/oven-sh/bun/releases/download/bun-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)/(SHASUMS256\.txt|bun-windows-(x64(?:-baseline)?|aarch64)\.zip)$')
+    }
+    if (-not $official -or $uri.Scheme -cne 'https' -or -not $uri.IsDefaultPort -or $uri.UserInfo -or $uri.Fragment -or
+        $MaximumBytes -lt 1 -or $MaximumBytes -gt 1073741824 -or $Timeout -lt 1 -or $Timeout -gt 86400) {
+        Stop-DsrInstall 'Invalid private toolchain download request' 4
     }
     # This client never obtains GitHub credentials, cookies or default auth.
     $client = New-DsrHttpClient
@@ -1166,19 +1184,27 @@ function Invoke-DsrGoBootstrapDownload {
                 $status = [int]$response.StatusCode
                 if ($status -in @(301, 302, 303, 307, 308)) {
                     if ($metadata -or $redirect -eq 5 -or $null -eq $response.Headers.Location) {
-                        Stop-DsrInstall 'Invalid or excessive Go distribution redirects' 8
+                        Stop-DsrInstall 'Invalid or excessive toolchain distribution redirects' 8
                     }
                     $uri = [Uri]::new($uri, $response.Headers.Location)
-                    $official = ($uri.Host -ceq 'go.dev' -and $uri.AbsolutePath -ceq ('/dl/' + $filename)) -or
-                        ($uri.Host -ceq 'dl.google.com' -and $uri.AbsolutePath -ceq ('/go/' + $filename))
+                    if ($Language -ceq 'go') {
+                        $official = -not $uri.Query -and (($uri.Host -ceq 'go.dev' -and $uri.AbsolutePath -ceq ('/dl/' + $filename)) -or
+                            ($uri.Host -ceq 'dl.google.com' -and $uri.AbsolutePath -ceq ('/go/' + $filename)))
+                    } else {
+                        # GitHub's public asset CDN uses signed query strings.
+                        # No authorization is sent, and only the canonical
+                        # release URL is retained in the toolchain receipt.
+                        $official = ($uri.Host -ceq 'github.com' -and $uri.AbsolutePath -ceq $assetPath -and -not $uri.Query) -or
+                            $uri.Host -cin @('release-assets.githubusercontent.com', 'objects.githubusercontent.com')
+                    }
                     if (-not $official -or $uri.Scheme -cne 'https' -or -not $uri.IsDefaultPort -or
-                        $uri.UserInfo -or $uri.Query -or $uri.Fragment) { Stop-DsrInstall 'Unsafe Go distribution redirect' 8 }
+                        $uri.UserInfo -or $uri.Fragment) { Stop-DsrInstall 'Unsafe toolchain distribution redirect' 8 }
                     continue
                 }
-                if ($status -ne 200) { Stop-DsrInstall ('Go distribution download failed with HTTP ' + $status) 8 }
+                if ($status -ne 200) { Stop-DsrInstall ('Toolchain distribution download failed with HTTP ' + $status) 8 }
                 $length = $response.Content.Headers.ContentLength
                 if (($null -ne $length -and ($length -lt 1 -or $length -gt $MaximumBytes)) -or
-                    $response.Content.Headers.ContentEncoding.Count -gt 0) { Stop-DsrInstall 'Invalid Go distribution download length or encoding' 7 }
+                    $response.Content.Headers.ContentEncoding.Count -gt 0) { Stop-DsrInstall 'Invalid toolchain download length or encoding' 7 }
                 $incoming = $response.Content.ReadAsStreamAsync($deadline.Token).GetAwaiter().GetResult()
                 try {
                     $outgoing = New-DsrPrivateFile $Destination
@@ -1187,10 +1213,10 @@ function Invoke-DsrGoBootstrapDownload {
                         $total = 0L
                         while (($count = $incoming.ReadAsync($buffer, 0, $buffer.Length, $deadline.Token).GetAwaiter().GetResult()) -gt 0) {
                             $total += $count
-                            if ($total -gt $MaximumBytes) { Stop-DsrInstall 'Go distribution exceeds its download limit' 7 }
+                            if ($total -gt $MaximumBytes) { Stop-DsrInstall 'Toolchain distribution exceeds its download limit' 7 }
                             $outgoing.Write($buffer, 0, $count)
                         }
-                        if ($total -lt 1 -or ($null -ne $length -and $total -ne $length)) { Stop-DsrInstall 'Incomplete Go distribution download' 7 }
+                        if ($total -lt 1 -or ($null -ne $length -and $total -ne $length)) { Stop-DsrInstall 'Incomplete toolchain distribution download' 7 }
                         $outgoing.Flush($true)
                     } finally { $outgoing.Dispose() }
                 } finally { $incoming.Dispose() }
@@ -1201,22 +1227,22 @@ function Invoke-DsrGoBootstrapDownload {
             }
         }
     } catch [OperationCanceledException] {
-        Stop-DsrInstall 'Go distribution download was cancelled or exceeded its complete-transfer deadline' 5
+        Stop-DsrInstall 'Toolchain download was cancelled or exceeded its complete-transfer deadline' 5
     } catch [Net.Http.HttpRequestException], [Net.Http.HttpIOException] {
         $pending = [Collections.Generic.Stack[Exception]]::new()
         $pending.Push($_.Exception)
         while ($pending.Count -gt 0) {
             $failure = $pending.Pop()
             if ($failure -is [OperationCanceledException] -or $failure -is [Management.Automation.PipelineStoppedException]) {
-                Stop-DsrInstall 'Go distribution download was cancelled' 5
+                Stop-DsrInstall 'Toolchain distribution download was cancelled' 5
             }
             if ($failure -is [AggregateException]) {
                 foreach ($inner in $failure.InnerExceptions) { $pending.Push($inner) }
             } elseif ($null -ne $failure.InnerException) { $pending.Push($failure.InnerException) }
         }
-        Stop-DsrInstall 'Go distribution failed during HTTPS transport' 8
+        Stop-DsrInstall 'Toolchain distribution failed during HTTPS transport' 8
     } finally { $deadline.Dispose(); $client.Dispose() }
-    Stop-DsrInstall 'Go distribution download did not complete' 8
+    Stop-DsrInstall 'Toolchain distribution download did not complete' 8
 }
 
 function Select-DsrGoBootstrapDistribution {
@@ -1263,8 +1289,12 @@ function Select-DsrGoBootstrapDistribution {
         size_bytes = $file.size; url = 'https://go.dev/dl/' + $filename }
 }
 
-function Expand-DsrGoBootstrapArchive {
-    param([string]$Archive, [string]$Destination, [int]$Timeout, [string]$Sha256, [long]$Size)
+function Expand-DsrToolchainArchive {
+    param([string]$Archive, [string]$Destination, [int]$Timeout, [string]$Sha256, [long]$Size,
+        [string]$ArchiveRoot, [string]$CompilerRelative)
+    if (-not (Test-DsrSourceRelativePath $ArchiveRoot) -or $ArchiveRoot.Contains('/') -or
+        -not (Test-DsrSourceRelativePath $CompilerRelative)) { Stop-DsrInstall 'Invalid private compiler archive selection' 4 }
+    $compilerMember = $ArchiveRoot + '/' + $CompilerRelative
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $deadline = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds($Timeout))
     $stream = Open-DsrReadFile $Archive
@@ -1272,11 +1302,11 @@ function Expand-DsrGoBootstrapArchive {
     try {
         if ($stream.Length -ne $Size -or $Size -gt 1073741824 -or
             [Convert]::ToHexString([Security.Cryptography.SHA256]::HashDataAsync($stream, $deadline.Token).GetAwaiter().GetResult()).ToLowerInvariant() -cne $Sha256) {
-            Stop-DsrInstall 'Official Go archive checksum or size mismatch' 7
+            Stop-DsrInstall 'Official toolchain archive checksum or size mismatch' 7
         }
         $stream.Position = 0
         $zip = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Read, $true)
-        if ($zip.Entries.Count -lt 1 -or $zip.Entries.Count -gt 100000) { Stop-DsrInstall 'Go archive entry limit exceeded' 7 }
+        if ($zip.Entries.Count -lt 1 -or $zip.Entries.Count -gt 100000) { Stop-DsrInstall 'Toolchain archive entry limit exceeded' 7 }
         $explicitNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         $nodes = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase)
         $members = [Collections.Generic.List[object]]::new()
@@ -1285,12 +1315,12 @@ function Expand-DsrGoBootstrapArchive {
         # Admit every member before writing any archive content, including
         # unselected files and case collisions on a case-sensitive test host.
         foreach ($entry in $zip.Entries) {
-            if ($clock.Elapsed.TotalSeconds -ge $Timeout) { Stop-DsrInstall 'Go archive validation exceeded its deadline' 5 }
+            if ($clock.Elapsed.TotalSeconds -ge $Timeout) { Stop-DsrInstall 'Toolchain archive validation exceeded its deadline' 5 }
             $directory = $entry.FullName.EndsWith('/', [StringComparison]::Ordinal)
             $path = if ($directory) { $entry.FullName.Substring(0, $entry.FullName.Length - 1) } else { $entry.FullName }
             if (-not (Test-DsrSourceRelativePath $path) -or
-                (-not $path.StartsWith('go/', [StringComparison]::Ordinal) -and ($path -cne 'go' -or -not $directory)) -or
-                -not $explicitNames.Add($path)) { Stop-DsrInstall 'Unsafe or duplicate Go archive member' 7 }
+                (-not $path.StartsWith(($ArchiveRoot + '/'), [StringComparison]::Ordinal) -and ($path -cne $ArchiveRoot -or -not $directory)) -or
+                -not $explicitNames.Add($path)) { Stop-DsrInstall 'Unsafe or duplicate toolchain archive member' 7 }
             $attributes = [long]$entry.ExternalAttributes -band 4294967295L
             $unixKind = ($attributes -shr 16) -band 0xf000
             if (($attributes -band [long][IO.FileAttributes]::ReparsePoint) -ne 0 -or
@@ -1298,7 +1328,7 @@ function Expand-DsrGoBootstrapArchive {
                 ($unixKind -eq 0x4000 -and -not $directory) -or ($unixKind -eq 0x8000 -and $directory) -or
                 (($attributes -band [long][IO.FileAttributes]::Directory) -ne 0 -and -not $directory) -or
                 ($directory -and $entry.Length -ne 0) -or $entry.Length -lt 0 -or $entry.Length -gt 1073741824) {
-                Stop-DsrInstall 'Go archive contains a link, special member or invalid size' 7
+                Stop-DsrInstall 'Toolchain archive contains a link, special member or invalid size' 7
             }
             $parts = $path.Split('/')
             $cursor = ''
@@ -1307,19 +1337,19 @@ function Expand-DsrGoBootstrapArchive {
                 $kind = if ($index -lt $parts.Count - 1 -or $directory) { 'directory' } else { 'file' }
                 if ($nodes.ContainsKey($cursor)) {
                     if ($nodes[$cursor] -cne ('directory:' + $cursor) -or $kind -cne 'directory') {
-                        Stop-DsrInstall 'Case collision or file/directory conflict in Go archive' 7
+                        Stop-DsrInstall 'Case collision or file/directory conflict in toolchain archive' 7
                     }
                 } else { $nodes.Add($cursor, $kind + ':' + $cursor) }
             }
             $total += $entry.Length
-            if ($total -gt 4294967296L) { Stop-DsrInstall 'Go archive exceeds its expanded size limit' 7 }
-            if ($path -ceq 'go/bin/go.exe' -and -not $directory -and $entry.Length -gt 0) { $hasCompiler = $true }
+            if ($total -gt 4294967296L) { Stop-DsrInstall 'Toolchain archive exceeds its expanded size limit' 7 }
+            if ($path -ceq $compilerMember -and -not $directory -and $entry.Length -gt 0) { $hasCompiler = $true }
             $members.Add(@{ entry = $entry; path = $path; directory = $directory })
         }
-        if (-not $hasCompiler) { Stop-DsrInstall 'Go archive has no selected compiler executable' 7 }
+        if (-not $hasCompiler) { Stop-DsrInstall 'Toolchain archive has no selected compiler executable' 7 }
         $buffer = [byte[]]::new(1048576)
         foreach ($member in $members) {
-            if ($clock.Elapsed.TotalSeconds -ge $Timeout) { Stop-DsrInstall 'Go archive extraction exceeded its deadline' 5 }
+            if ($clock.Elapsed.TotalSeconds -ge $Timeout) { Stop-DsrInstall 'Toolchain archive extraction exceeded its deadline' 5 }
             $path = [IO.Path]::Combine($Destination, $member.path)
             if ($member.directory) { $null = New-DsrDirectoryChain $path; continue }
             $null = New-DsrDirectoryChain ([IO.Path]::GetDirectoryName($path))
@@ -1329,20 +1359,20 @@ function Expand-DsrGoBootstrapArchive {
                 try {
                     $written = 0L
                     while (($count = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
-                        if ($clock.Elapsed.TotalSeconds -ge $Timeout) { Stop-DsrInstall 'Go archive extraction exceeded its deadline' 5 }
+                        if ($clock.Elapsed.TotalSeconds -ge $Timeout) { Stop-DsrInstall 'Toolchain archive extraction exceeded its deadline' 5 }
                         $written += $count
-                        if ($written -gt $member.entry.Length) { Stop-DsrInstall 'Go archive expanded beyond its declared size' 7 }
+                        if ($written -gt $member.entry.Length) { Stop-DsrInstall 'Toolchain archive expanded beyond its declared size' 7 }
                         $outputStream.Write($buffer, 0, $count)
                     }
-                    if ($written -ne $member.entry.Length) { Stop-DsrInstall 'Incomplete Go archive member' 7 }
+                    if ($written -ne $member.entry.Length) { Stop-DsrInstall 'Incomplete toolchain archive member' 7 }
                     $outputStream.Flush($true)
                 } finally { $outputStream.Dispose() }
             } finally { $inputStream.Dispose() }
         }
     } catch [OperationCanceledException] {
-        Stop-DsrInstall 'Go archive verification was cancelled or exceeded its deadline' 5
+        Stop-DsrInstall 'Toolchain archive verification was cancelled or exceeded its deadline' 5
     } finally { if ($null -ne $zip) { $zip.Dispose() }; $stream.Dispose(); $deadline.Dispose() }
-    return Get-DsrPlainPath ([IO.Path]::Combine($Destination, 'go', 'bin', 'go.exe')) -File
+    return Get-DsrPlainPath ([IO.Path]::Combine($Destination, $compilerMember)) -File
 }
 
 function Select-DsrGoSourceCompiler {
@@ -1369,11 +1399,11 @@ function Select-DsrGoSourceCompiler {
     $private = New-DsrPrivateDirectory ([IO.Path]::Combine($Work, 'toolchain'))
     $metadata = [IO.Path]::Combine($private, 'go-releases.json')
     Write-DsrInstallLog ('Preparing a private Windows Go compiler for ' + $Requirement.requested_version)
-    Invoke-DsrGoBootstrapDownload 'https://go.dev/dl/?mode=json&include=all' $metadata 8388608 $Timeout
+    Invoke-DsrToolchainDownload 'go' 'https://go.dev/dl/?mode=json&include=all' $metadata 8388608 $Timeout
     $distribution = Select-DsrGoBootstrapDistribution (ConvertFrom-DsrJson (Read-DsrTextFile $metadata)) $Requirement.requested_version $Platform
     $archive = [IO.Path]::Combine($private, $distribution.filename)
-    Invoke-DsrGoBootstrapDownload $distribution.url $archive $distribution.size_bytes $Timeout
-    $compiler = Expand-DsrGoBootstrapArchive $archive $private $Timeout $distribution.sha256 $distribution.size_bytes
+    Invoke-DsrToolchainDownload 'go' $distribution.url $archive $distribution.size_bytes $Timeout
+    $compiler = Expand-DsrToolchainArchive $archive $private $Timeout $distribution.sha256 $distribution.size_bytes 'go' 'bin/go.exe'
     Assert-DsrPeMachine $compiler $Platform
     $environment.GOROOT = Get-DsrPlainPath ([IO.Path]::Combine($private, 'go')) -Directory
     $environment.GOPATH = New-DsrPrivateDirectory ([IO.Path]::Combine($private, 'go-work'))
@@ -1390,10 +1420,164 @@ function Select-DsrGoSourceCompiler {
     return @{ executable = $compiler; environment = $environment; receipt = $receipt }
 }
 
+function Test-DsrBunReleaseVersion {
+    param($Value)
+    return $Value -is [string] -and $Value -cmatch '^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$'
+}
+
+function Test-DsrBunEngineRange {
+    param($Value)
+    if ($Value -isnot [string] -or $Value.Length -gt 1024 -or $Value -match '[\x00-\x1f\x7f]') { return $false }
+    if (-not $Value) { return $true }
+    # Bun treats some malformed ranges as '*'. Admit an explicit stable
+    # numeric grammar before delegating semantic matching to its predicate.
+    $number = '(?:0|[1-9][0-9]{0,8})'
+    $numeric = $number + '(?:\.' + $number + '){0,2}'
+    $wildcard = '(?:[xX*]|' + $number + '\.[xX*]|' + $number + '\.' + $number + '\.[xX*])'
+    $term = '(?:[<>]=?|[=~^])?(?:' + $numeric + '|' + $wildcard + ')'
+    foreach ($clause in ($Value.Trim() -split '\s*\|\|\s*')) {
+        if ($clause -cmatch ('^' + $numeric + ' - ' + $numeric + '$')) { continue }
+        if ($clause -cnotmatch ('^' + $term + '(?: +' + $term + ')*$')) { return $false }
+    }
+    return $true
+}
+
+function Get-DsrBunBootstrapRequirement {
+    param([string]$Source, [string]$DependencyRoot, [string[]]$Files)
+    $manifest = Get-DsrPlainPath ([IO.Path]::Combine($DependencyRoot, 'package.json')) -File
+    $relative = [IO.Path]::GetRelativePath($Source, $manifest).Replace('\', '/')
+    if (-not (Test-DsrSourceRelativePath $relative) -or $relative -cnotin $Files) {
+        Stop-DsrInstall 'Bun toolchain requirements must come from the committed dependency root' 4
+    }
+    $document = ConvertFrom-DsrJson (Read-DsrTextFile $manifest)
+    if ($document -isnot [Collections.IDictionary]) { Stop-DsrInstall 'Bun package.json must be an object' 4 }
+    $manager = if ($document.Contains('packageManager') -and $null -ne $document.packageManager) { $document.packageManager } else { '' }
+    $engine = ''
+    if ($document.Contains('engines') -and $null -ne $document.engines) {
+        if ($document.engines -isnot [Collections.IDictionary]) { Stop-DsrInstall 'Bun package.json engines must be an object' 4 }
+        if ($document.engines.Contains('bun') -and $null -ne $document.engines.bun) { $engine = $document.engines.bun }
+    }
+    if ($manager -isnot [string] -or $manager.Length -gt 256 -or $manager -match '[\x00-\x1f\x7f]' -or
+        -not (Test-DsrBunEngineRange $engine)) {
+        Stop-DsrInstall 'Unsupported Bun compiler requirements; use a numeric packageManager pin and a stable numeric engines.bun range' 4
+    }
+    $version = ''
+    if ($manager.StartsWith('bun@', [StringComparison]::Ordinal)) {
+        $version = $manager.Substring(4)
+        if (-not (Test-DsrBunReleaseVersion $version)) { Stop-DsrInstall 'Bun packageManager must pin one released numeric version' 4 }
+    } elseif (Test-DsrBunReleaseVersion $engine) { $version = $engine }
+    return @{ path = $relative; sha256 = (Get-DsrFileEvidence $manifest).sha256;
+        requested_version = $version; engine = $engine }
+}
+
+function Test-DsrBunCompilerEngine {
+    param([string]$Executable, [string]$Engine, [string]$Directory, [string]$Log,
+        [int]$Timeout, $Environment, [int]$FailureCode = 3)
+    if (-not $Engine) { return $true }
+    $probeEnvironment = @{}
+    foreach ($name in $Environment.Keys) { $probeEnvironment[$name] = $Environment[$name] }
+    $probeEnvironment.DSR_INSTALLER_BUN_ENGINE = $Engine
+    # The manifest contributes only environment data, never JavaScript source.
+    $program = 'if (typeof Bun.semver?.satisfies !== "function") console.log("unsupported"); else console.log(Bun.semver.satisfies(Bun.version, process.env.DSR_INSTALLER_BUN_ENGINE) ? "true" : "false");'
+    $answer = (Invoke-DsrSourceCommand $Executable @('--eval', $program) $Directory $Log $Timeout $probeEnvironment -FailureCode $FailureCode -Capture).Trim()
+    if ($answer -cnotin @('true', 'false')) {
+        Stop-DsrInstall 'Bun cannot validate engines.bun; select a supported exact packageManager pin' $FailureCode
+    }
+    return $answer -ceq 'true'
+}
+
+function Select-DsrBunBootstrapDistribution {
+    param([string]$Checksums, [string]$Version, [string]$Platform)
+    if (-not (Test-DsrBunReleaseVersion $Version) -or $Platform -cnotin @('windows/amd64', 'windows/arm64')) {
+        Stop-DsrInstall 'Unsupported private Bun version or Windows platform' 4
+    }
+    $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $inventory = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+    foreach ($line in $Checksums.Split([char]10)) {
+        $row = $line.TrimEnd([char]13)
+        if (-not $row) { continue }
+        if ($inventory.Count -ge 1024 -or $row -cnotmatch '^([0-9a-fA-F]{64}) [ *]([A-Za-z0-9][A-Za-z0-9._+\-]{0,239})$') {
+            Stop-DsrInstall 'Malformed official Bun checksum inventory' 7
+        }
+        $hash = $Matches[1].ToLowerInvariant()
+        $name = $Matches[2]
+        if (-not $names.Add($name)) { Stop-DsrInstall 'Duplicate official Bun checksum entry' 7 }
+        $inventory.Add($name, $hash)
+    }
+    $root = if ($Platform -ceq 'windows/arm64') { 'bun-windows-aarch64' } else { 'bun-windows-x64' }
+    if ($Platform -ceq 'windows/amd64' -and $inventory.ContainsKey($root + '-baseline.zip')) { $root += '-baseline' }
+    $filename = $root + '.zip'
+    if (-not $inventory.ContainsKey($filename)) { Stop-DsrInstall 'Official Bun checksums do not select this Windows distribution' 7 }
+    return @{ version = $Version; filename = $filename; archive_root = $root; sha256 = $inventory[$filename];
+        url = 'https://github.com/oven-sh/bun/releases/download/bun-v' + $Version + '/' + $filename }
+}
+
+function Select-DsrBunSourceCompiler {
+    param([string]$Installed, $Requirement, [string]$Platform, [string]$Work, [string]$Logs, [int]$Timeout)
+    if ($Platform -cnotin @('windows/amd64', 'windows/arm64')) { Stop-DsrInstall 'Private Bun supports Windows x64 and ARM64' 4 }
+    $environment = @{ NODE_OPTIONS = $null; BUN_OPTIONS = $null }
+    if ($Installed) {
+        try {
+            $observed = (Invoke-DsrSourceCommand $Installed @('--version') $Work ([IO.Path]::Combine($Logs, 'bun-installed')) `
+                $Timeout $environment -FailureCode 3 -Capture).Trim()
+            if ((Test-DsrBunReleaseVersion $observed) -and
+                (-not $Requirement.requested_version -or $observed -ceq $Requirement.requested_version) -and
+                (Test-DsrBunCompilerEngine $Installed $Requirement.engine $Work ([IO.Path]::Combine($Logs, 'bun-installed-engine')) $Timeout $environment)) {
+                return @{ executable = $Installed; environment = $environment; receipt = $null }
+            }
+        } catch {
+            if (-not $_.Exception.Data.Contains('DsrExitCode') -or $_.Exception.Data['DsrExitCode'] -ne 3) { throw }
+        }
+    }
+    $private = New-DsrPrivateDirectory ([IO.Path]::Combine($Work, 'toolchain'))
+    $version = $Requirement.requested_version
+    if (-not $version) {
+        $metadata = [IO.Path]::Combine($private, 'bun-release.json')
+        Invoke-DsrToolchainDownload 'bun' 'https://api.github.com/repos/oven-sh/bun/releases/latest' $metadata 8388608 $Timeout
+        $release = ConvertFrom-DsrJson (Read-DsrTextFile $metadata)
+        if ($release -isnot [Collections.IDictionary] -or -not $release.Contains('tag_name') -or $release.tag_name -isnot [string] -or
+            -not $release.tag_name.StartsWith('bun-v', [StringComparison]::Ordinal) -or
+            -not (Test-DsrBunReleaseVersion ($release.tag_name.Substring(5))) -or
+            -not $release.Contains('draft') -or $release.draft -isnot [bool] -or $release.draft -or
+            -not $release.Contains('prerelease') -or $release.prerelease -isnot [bool] -or $release.prerelease) {
+            Stop-DsrInstall 'Latest Bun metadata must identify one published stable release' 7
+        }
+        $version = $release.tag_name.Substring(5)
+    }
+    Write-DsrInstallLog ('Preparing a private Windows Bun compiler for ' + $version)
+    $checksumsUrl = 'https://github.com/oven-sh/bun/releases/download/bun-v' + $version + '/SHASUMS256.txt'
+    $checksums = [IO.Path]::Combine($private, 'SHASUMS256.txt')
+    Invoke-DsrToolchainDownload 'bun' $checksumsUrl $checksums 1048576 $Timeout
+    $distribution = Select-DsrBunBootstrapDistribution (Read-DsrTextFile $checksums 1048576) $version $Platform
+    $archive = [IO.Path]::Combine($private, $distribution.filename)
+    Invoke-DsrToolchainDownload 'bun' $distribution.url $archive 268435456 $Timeout
+    $archiveSize = [IO.FileInfo]::new((Get-DsrPlainPath $archive -File)).Length
+    $compiler = Expand-DsrToolchainArchive $archive $private $Timeout $distribution.sha256 $archiveSize $distribution.archive_root 'bun.exe'
+    Assert-DsrPeMachine $compiler $Platform
+    $environment.BUN_INSTALL = New-DsrPrivateDirectory ([IO.Path]::Combine($private, 'bun'))
+    $environment.BUN_INSTALL_CACHE_DIR = New-DsrPrivateDirectory ([IO.Path]::Combine($environment.BUN_INSTALL, 'cache'))
+    $environment.PATH = [IO.Path]::GetDirectoryName($compiler) + [IO.Path]::PathSeparator + [Environment]::GetEnvironmentVariable('PATH')
+    $observed = (Invoke-DsrSourceCommand $compiler @('--version') $Work ([IO.Path]::Combine($Logs, 'bun-bootstrap')) `
+        $Timeout $environment -Capture).Trim()
+    if ($observed -cne $version) { Stop-DsrInstall 'Verified Bun distribution returned an unexpected compiler identity' 7 }
+    if (-not (Test-DsrBunCompilerEngine $compiler $Requirement.engine $Work ([IO.Path]::Combine($Logs, 'bun-bootstrap-engine')) `
+        $Timeout $environment -FailureCode 7)) {
+        Stop-DsrInstall 'Selected Bun does not satisfy engines.bun; commit an exact compatible packageManager bun@X.Y.Z pin' 7
+    }
+    $receipt = @{ schema_version = 1; method = 'isolated-bootstrap'; language = 'bun'; platform = $Platform;
+        version = $version; observed_version = $observed; requirements = $Requirement;
+        url = $distribution.url; sha256 = $distribution.sha256; size_bytes = $archiveSize;
+        checksums_url = $checksumsUrl; checksums_sha256 = (Get-DsrFileEvidence $checksums).sha256;
+        executable_sha256 = (Get-DsrFileEvidence $compiler).sha256 }
+    return @{ executable = $compiler; environment = $environment; receipt = $receipt }
+}
+
 function Build-DsrSourceFamily {
     param($Policy, $Selection, [string]$Platform, [string]$Reference, [string]$Work, [int]$Timeout, [switch]$InstallToolchain)
     Assert-DsrSourcePolicy $Policy.source
-    if ($InstallToolchain -and $Policy.source.language -cne 'go') { Stop-DsrInstall '-InstallToolchain currently supports Go source builds only' 4 }
+    if ($InstallToolchain -and $Policy.source.language -cnotin @('go', 'bun', 'typescript')) {
+        Stop-DsrInstall '-InstallToolchain supports Go, Bun and TypeScript source builds only' 4
+    }
     if ($Reference -cnotmatch '^(HEAD|[0-9a-fA-F]{40}|[0-9a-fA-F]{64}|refs/(heads|tags)/[A-Za-z0-9][A-Za-z0-9._/+\-]*)$' -or
         $Reference.Contains('..') -or $Reference.EndsWith('/') -or $Reference.EndsWith('.')) {
         Stop-DsrInstall 'Use HEAD, a full commit SHA, refs/heads/BRANCH or refs/tags/TAG for -SourceRef'
@@ -1486,7 +1670,8 @@ function Build-DsrSourceFamily {
     } elseif ($Policy.source.language -ceq 'rust') {
         $compilerDetails = Build-DsrRustSourceOutputs $Policy $Selection $Platform $source $files $buildRoot $output $logs $Work $Timeout $compilerTool.Source $rustc.Source
     } else {
-        $compilerDetails = Build-DsrBunSourceOutputs $Policy $Selection $Platform $source $files $buildRoot $output $logs $Timeout $compilerTool.Source
+        $compilerPath = if ($null -ne $compilerTool) { $compilerTool.Source } else { '' }
+        $compilerDetails = Build-DsrBunSourceOutputs $Policy $Selection $Platform $source $files $buildRoot $output $logs $Timeout $compilerPath $Work -InstallToolchain:$InstallToolchain
     }
     Assert-DsrSourceGraph $graph 'final'
     Assert-DsrSourceMaterializations $graph
