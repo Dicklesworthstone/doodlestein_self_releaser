@@ -485,7 +485,8 @@ _slsa_manifest_statement() {
                     # task, not invented native compiler execution evidence.
                     [{target:$platform}]
                 elif ($receipts | length) == ($triples | length) and
-                     all($receipts[]; .method == "native" and (.target_triple | triple)) and
+                     all($receipts[]; (.method == "native" or .method == "pinned-cargo-xwin") and
+                         (.target_triple | triple)) and
                      ($receipts | map(.target_triple) | sort) == $triples then
                     $triples | map({target:$platform,target_triple:.})
                 else error("native variants lack exact build environment coverage") end

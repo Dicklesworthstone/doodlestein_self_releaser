@@ -266,9 +266,8 @@ def validate(value):
                     "xwin requires exactly one Windows AMD64 or ARM64 target", 4)
             if explicit_variants:
                 expected_variant = [{"target": job["targets"][0], "target_triple": xwin_target(job)}]
-                require(job["variants"] == expected_variant and
-                        [v for v in value["required_variants"] if v["target"] == job["targets"][0]] == expected_variant,
-                        "pinned xwin requires its sole MSVC variant on the selected platform", 4)
+                require(job["variants"] == expected_variant,
+                        "pinned xwin requires its exact MSVC variant", 4)
             for key in ("cargo_cache", "cache_dir"):
                 if key in job:
                     path(job[key])
@@ -294,6 +293,10 @@ def validate(value):
                         "asset_name can rename only one executable", 4)
             if "required_assets" in value:
                 expected_assets = [a for a in value["required_assets"] if a["target"] == job["targets"][0]]
+                if explicit_variants and sum(v["target"] == job["targets"][0] for v in value["required_variants"]) > 1:
+                    require(all("target_triple" in a for a in expected_assets),
+                            "required assets on a shared xwin platform must identify their compiler", 4)
+                    expected_assets = [a for a in expected_assets if a["target_triple"] == xwin_target(job)]
                 require([{k: a[k] for k in ("name", "target", "archive_format")} for a in expected_assets] == xwin_assets(job) and
                         all(a.get("target_triple", xwin_target(job)) == xwin_target(job) for a in expected_assets),
                         "required assets disagree with the xwin executable selection", 4)

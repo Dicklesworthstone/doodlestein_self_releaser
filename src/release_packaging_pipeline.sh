@@ -103,11 +103,14 @@ _rf_packaging_contract() {
         # recipe that drops a selected companion or asks for another binary.
         all($p.builds[] | select(.driver?=="xwin"); . as $job |
             $job.targets[0] as $target | xwin_triple($target) as $triple |
+            ([$p.required_variants[]? | select(.target==$target)]|length>1) as $shared |
             [($job.binaries // [$job.binary])[] |
                 {name:($job.asset_name // (. + "-" + $triple + ".exe")),target:$target}] as $expected |
-            ([$r.inputs[]|select(.target==$target)|{name,target}]|sort_by(.name))==($expected|sort_by(.name)) and
-            all($r.inputs[]|select(.target==$target); (has("target_triple")|not) or .target_triple==$triple) and
-            all($r.recipe.artifacts[]|select(.target==$target);
+            all($r.inputs[]|select(.target==$target);
+                if $shared then has("target_triple") else (has("target_triple")|not) or .target_triple==$triple end) and
+            ([$r.inputs[]|select(.target==$target and ($shared==false or .target_triple==$triple))|
+                {name,target}]|sort_by(.name))==($expected|sort_by(.name)) and
+            all($r.recipe.artifacts[]|select(.target==$target and ($shared==false or .target_triple==$triple));
                 has("members") or (.archive_format|raw)))' >/dev/null || {
         _rf_log 'Packaging recipe differs from the producer target/asset contract'; return 4;
     }

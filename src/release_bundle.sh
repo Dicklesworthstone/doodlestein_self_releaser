@@ -133,8 +133,7 @@ _rb_shard_manifest() {
             (.method=="pinned-cargo-xwin" and
              ((.target=="windows/amd64" and .target_triple=="x86_64-pc-windows-msvc") or
               (.target=="windows/arm64" and .target_triple=="aarch64-pc-windows-msvc")) and
-             .toolchain.target==.target_triple and .toolchain.inputs.target==.target_triple and
-             (.target as $t | [$p.required_variants[]|select(.target==$t)]|length)==1);
+             .toolchain.target==.target_triple and .toolchain.inputs.target==.target_triple);
         .tool==$p.tool and ("v"+(.version|ltrimstr("v")))==$p.tag and .source.git_sha==$p.source_sha and
         (.source.repository==null or .source.repository==$p.repo or .source.repository==("https://github.com/"+$p.repo)) and
         (if has("build_purpose") then .build_purpose=="release" else true end) and

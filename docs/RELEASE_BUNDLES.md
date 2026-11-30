@@ -97,10 +97,12 @@ This mode requires exactly one original compiled build environment per selected
 `(target, target_triple)` pair and exact artifact coverage of those pairs.
 Native jobs retain `method: native`. A pinned xwin producer retains
 `method: pinned-cargo-xwin`, with matching target fields in its environment,
-toolchain and toolchain inputs. It must be the sole selected variant on its
-Windows platform: `x86_64-pc-windows-msvc` for `windows/amd64`, or
-`aarch64-pc-windows-msvc` for `windows/arm64`. Mixing native GNU/musl jobs with
-those independently produced Windows outputs does not relabel xwin execution.
+toolchain and toolchain inputs. Its compiler is `x86_64-pc-windows-msvc` for
+`windows/amd64`, or `aarch64-pc-windows-msvc` for `windows/arm64`. A separate
+job can supply another compiler variant on that Windows platform. For example,
+one `windows/amd64` release can include both an xwin MSVC executable and a
+native MinGW executable built for `x86_64-pc-windows-gnu`. Each keeps its
+own public filename, manifest, compiler identity, and producer method.
 A missing environment or a workflow-only receipt cannot be relabeled as native
 execution. Declared source and compiler selectors must still pass the existing
 SLSA manifest profile. Compiler triples are recorded identities, not an
@@ -195,8 +197,10 @@ checks the resulting manifest against the planned variants. Native resume
 retains the existing source/configuration/run checks and terminal-state rules.
 
 Existing `driver: import` jobs may declare variants with their pinned manifests.
-`driver: xwin` jobs may join the matrix only with their exact sole MSVC variant
-on the selected Windows platform. The full original xwin binary inventory and
+`driver: xwin` jobs each select exactly their MSVC variant. When another job
+shares the Windows platform, every `required_assets` entry on that platform
+must include `target_triple` so the coordinator can check the xwin executable
+inventory before compilation. The full original xwin binary inventory and
 toolchain/feature checks remain in force. A plan cannot substitute a Windows
 compiler target merely by changing its routing platform or public filename.
 

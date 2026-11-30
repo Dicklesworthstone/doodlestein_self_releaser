@@ -119,13 +119,15 @@ def run(plan, output, expected=0, dry=False):
         check('unsuccessful matrix is not publishable', result['publishable'] is False)
     return result
 
-def fixture(base, arch, drivers=False):
+def fixture(base, arch, drivers=False, windows_gnu=False):
     platform = 'linux/' + arch
     cpu = 'x86_64' if arch == 'amd64' else 'aarch64'
     win_platform = 'windows/arm64' if arch == 'amd64' else 'windows/amd64'
     win_triple = 'aarch64-pc-windows-msvc' if arch == 'amd64' else 'x86_64-pc-windows-msvc'
     jobs, required, assets = [], [], []
-    for identity, target, triple in [('gnu',platform,cpu+'-unknown-linux-gnu'),
+    gnu_target = win_platform if windows_gnu else platform
+    gnu_triple = win_triple.replace('-msvc', '-gnu') if windows_gnu else cpu+'-unknown-linux-gnu'
+    for identity, target, triple in [('gnu',gnu_target,gnu_triple),
                                      ('musl',platform,cpu+'-unknown-linux-musl'),
                                      ('win',win_platform,win_triple)]:
         directory = base / identity
@@ -404,8 +406,19 @@ for mutation in ('lost-matrix','null-matrix','changed-matrix','lost-job','null-j
     match_handoff(bad, 7)
 
 base = work / 'finalization'
-plan = fixture(base, 'amd64', drivers=True)
+plan = fixture(base, 'arm64', drivers=True, windows_gnu=True)
 expected_plan = read(plan)
+for fault in ('missing-compiler', 'swapped-compiler', 'missing-xwin'):
+    bad = copy.deepcopy(expected_plan)
+    msvc_asset = next(a for a in bad['required_assets'] if a['name'] == 'app-win.exe')
+    if fault == 'missing-compiler':
+        msvc_asset.pop('target_triple')
+    elif fault == 'swapped-compiler':
+        msvc_asset['target_triple'] = 'x86_64-pc-windows-gnu'
+    else:
+        bad['required_assets'].remove(msvc_asset)
+    run(write(base/(fault+'.json'),bad), base/fault, 4, dry=True)
+    check('shared Windows matrix rejects '+fault+' before execution', not (base/fault).exists())
 recipe_rows = []
 for asset in expected_plan['required_assets']:
     raw_alias = asset['name'] == 'app-primary-alias'
@@ -461,10 +474,13 @@ exported = read(final_manifest)
 check('packaged handoff preserves all three compiler identities and four typed public assets',
       exported['required_variants']==read(output/'plan.json')['required_variants'] and
       len(exported['artifacts'])==4 and all('target_triple' in a for a in exported['artifacts']))
+check('Windows GNU and MSVC keep their distinct producer receipts through packaging',
+      {e['target_triple']: e['method'] for e in exported['build_environments'] if e['target']=='windows/amd64'} ==
+      {'x86_64-pc-windows-gnu':'native', 'x86_64-pc-windows-msvc':'pinned-cargo-xwin'})
 for row in recipe_rows:
     if 'members' not in row: continue
     selected_member = row['members'][0]
-    owner = 'win' if row['target'].startswith('windows/') else 'musl' if row['target_triple'].endswith('-musl') else 'gnu'
+    owner = 'win' if row['target_triple'].endswith('-msvc') else 'musl' if row['target_triple'].endswith('-musl') else 'gnu'
     if row['archive_format'] == 'zip':
         with zipfile.ZipFile(final_dist/row['name']) as archive:
             names, payload = archive.namelist(), archive.read(selected_member['path'])
