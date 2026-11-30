@@ -581,6 +581,23 @@ _hh_exec_on_host() {
     fi
 }
 
+# A terminal native signal must stop admission, not become an unavailable
+# host that the selector can replace. Owned supervisor outcomes (124, 125,
+# 137) and SSH transport failure (255) retain their ordinary failure policy.
+_hh_interrupted() {
+    [[ "$1" =~ ^(0|[1-9][0-9]{0,2})$ ]] || return 1
+    (( $1 >= 129 && $1 <= 192 && $1 != 137 ))
+}
+
+_hh_interruption_result() {
+    local hostname="$1" phase="$2" status="$3"
+    _hh_log_error "Host readiness interrupted for $hostname during $phase (exit $status)"
+    [[ "${4:-true}" == true ]] || return 0
+    jq -nc --arg hostname "$hostname" --arg phase "$phase" --argjson code "$status" \
+        '{hostname:$hostname,status:"interrupted",healthy:false,
+          interruption:{stage:$phase,exit_code:$code}}'
+}
+
 # Check SSH connectivity
 # Returns: JSON object { "reachable": bool, "latency_ms": int, "error": string }
 _hh_check_connectivity() {
@@ -610,6 +627,8 @@ _hh_check_connectivity() {
         echo "{\"reachable\": true, \"latency_ms\": $latency_ms, \"method\": \"ssh\"}"
         return 0
     else
+        local probe_status=$?
+        _hh_interrupted "$probe_status" && return "$probe_status"
         echo '{"reachable": false, "latency_ms": null, "method": "ssh", "error": "SSH connection failed"}'
         return 1
     fi
@@ -1086,7 +1105,10 @@ _hh_default_unix_storage_admission() {
     }
     script="python3 -I - '$build_root' '$encoded_paths' <<'DSR_UNIX_WRITABLE_PY'"$'\n'
     script+="$(_hh_unix_writable_probe_script)"$'\nDSR_UNIX_WRITABLE_PY'
-    if ! result=$(_hh_exec_on_host "$hostname" "$connection" "$ssh_host" "$script"); then
+    local probe_status=0
+    result=$(_hh_exec_on_host "$hostname" "$connection" "$ssh_host" "$script") || probe_status=$?
+    if [[ $probe_status -ne 0 ]]; then
+        _hh_interrupted "$probe_status" && return "$probe_status"
         jq -nc --argjson requested "$requested_paths" '
             {path:"writable-storage",status:"error",requested_paths:$requested,
              error:("Required writable storage probe failed (Python 3, native diskutil, directory, or filesystem unavailable)" +
@@ -1237,7 +1259,7 @@ _hh_check_disk_space() {
     fi
 
     if [[ "$platform" == windows/* ]]; then
-        local storage storage_status=0 storage_script storage_probe storage_result target_minimum
+        local storage storage_status=0 storage_script storage_probe storage_result target_minimum probe_status=0
         storage=$(config_windows_storage_json "$hostname") || storage_status=$?
         if [[ $storage_status -eq 0 ]]; then
             target_minimum=$(jq -er '.target_min_free_bytes' <<< "$storage") &&
@@ -1254,8 +1276,10 @@ _hh_check_disk_space() {
             # space for the system disk or suppressing its warning.
             storage_script+=$'\n''$sourceUsage=[math]::Round(100-($dsrSourceDisk.FreeSpace/$dsrSourceDisk.Size*100)); $targetUsage=[math]::Round(100-($dsrTargetDisk.FreeSpace/$dsrTargetDisk.Size*100)); $status=if($sourceUsage -gt 90 -or $targetUsage -gt 90){"warning"}else{"ok"}; @{path=$dsrSourceDisk.DeviceID; usage_percent=$sourceUsage; available_gb=[math]::Round($dsrSourceDisk.FreeSpace/1GB,2); status=$status; admission="split-storage-role-budgets-v1"; source=@{path=$dsrSourceDisk.DeviceID; free_bytes=$dsrSourceDisk.FreeSpace; size_bytes=$dsrSourceDisk.Size}; target=@{path=$dsrTargetDisk.DeviceID; provider=$dsrTargetDisk.ProviderName; free_bytes=$dsrTargetDisk.FreeSpace; size_bytes=$dsrTargetDisk.Size}; lock_probe="independent-process-exclusion-and-reacquisition"; lock_range="cargo-win32-whole-u64-v1"} | ConvertTo-Json -Depth 4 -Compress'
             storage_probe=$(printf '%s' "$storage_script" | _hh_windows_storage_command) || return 4
-            if storage_result=$(_hh_exec_on_host "$hostname" "$connection" "$ssh_host" \
-                "$storage_probe") && \
+            storage_result=$(_hh_exec_on_host "$hostname" "$connection" "$ssh_host" \
+                "$storage_probe") || probe_status=$?
+            _hh_interrupted "$probe_status" && return "$probe_status"
+            if [[ $probe_status -eq 0 ]] && \
                jq -e --argjson minimum "$target_minimum" '
                    .admission == "split-storage-role-budgets-v1" and .lock_range == "cargo-win32-whole-u64-v1" and
                    (.status == "ok" or .status == "warning") and
@@ -1293,6 +1317,7 @@ _hh_check_disk_space() {
             "LC_ALL=C df -Pk /") || df_status=$?
     fi
 
+    _hh_interrupted "$df_status" && return "$df_status"
     if [[ $df_status -ne 0 || -z "$df_output" ]]; then
         echo '{"path": "/", "usage_percent": null, "available_gb": null, "status": "error", "error": "Failed to get disk info"}'
         return 1
@@ -1403,6 +1428,7 @@ _hh_unix_split_storage_admission() {
     # safe inside single quotes on the remote shell.
     df_output=$(_hh_exec_on_host "$hostname" "$connection" "$ssh_host" \
         "LC_ALL=C df -Pk '$build_root'") || df_status=$?
+    _hh_interrupted "$df_status" && return "$df_status"
 
     local build_usage="" build_available_kb="" extra=""
     if [[ $df_status -eq 0 && -n "$df_output" ]]; then
@@ -1470,6 +1496,7 @@ _hh_unix_split_storage_admission() {
         '{build_root,concurrency:$concurrent_builds}' <<< "$storage") || return 1
     writable=$(_hh_default_unix_storage_admission "$hostname" "$connection" "$ssh_host" \
         "$role_config" "$storage" "$requested_paths") || writable_status=$?
+    _hh_interrupted "$writable_status" && return "$writable_status"
     if [[ $writable_status -ne 0 ]]; then
         jq -nc --argjson summary "$summary" \
             '$summary + {admission:"unix-split-storage-v2",status:"error",roles:[],
@@ -1505,7 +1532,7 @@ _hh_check_toolchains() {
 
     # Check each toolchain based on host capabilities
     for capability in $capabilities; do
-        local check_cmd version status
+        local check_cmd version status probe_status=0
 
         if $is_windows; then
             # Windows commands (no Unix shell redirection/pipes)
@@ -1533,7 +1560,9 @@ _hh_check_toolchains() {
 
         # A diagnostic written before a failed probe is not compiler health.
         # Rust recipes also need Cargo; rustc alone cannot run a Cargo build.
-        if version=$(_hh_exec_on_host "$hostname" "$connection" "$ssh_host" "$check_cmd") && [[ -n "$version" ]]; then
+        version=$(_hh_exec_on_host "$hostname" "$connection" "$ssh_host" "$check_cmd") || probe_status=$?
+        _hh_interrupted "$probe_status" && return "$probe_status"
+        if [[ $probe_status -eq 0 && -n "$version" ]]; then
             status="ok"
             version="${version%%$'\n'*}"
             # Clean version output (remove CRLF/newlines, escape quotes)
@@ -1558,20 +1587,29 @@ _hh_check_docker_status() {
     local connection="$2"
     local ssh_host="$3"
 
-    local docker_info
+    local docker_info probe_status=0
     docker_info=$(_hh_exec_on_host "$hostname" "$connection" "$ssh_host" \
-        "docker version --format '{{.Server.Version}}' 2>/dev/null || docker info --format '{{.ServerVersion}}' 2>/dev/null")
+        "docker version --format '{{.Server.Version}}' 2>/dev/null") || probe_status=$?
+    _hh_interrupted "$probe_status" && return "$probe_status"
+    if [[ $probe_status -ne 0 ]]; then
+        probe_status=0
+        docker_info=$(_hh_exec_on_host "$hostname" "$connection" "$ssh_host" \
+            "docker info --format '{{.ServerVersion}}' 2>/dev/null") || probe_status=$?
+        _hh_interrupted "$probe_status" && return "$probe_status"
+    fi
 
-    if [[ -n "$docker_info" ]]; then
-        echo "{\"running\": true, \"version\": \"$docker_info\"}"
+    if [[ $probe_status -eq 0 && -n "$docker_info" ]]; then
+        jq -nc --arg version "$docker_info" '{running:true,version:$version}'
         return 0
     else
         # Check if docker exists but daemon is not running
         local docker_exists
+        probe_status=0
         docker_exists=$(_hh_exec_on_host "$hostname" "$connection" "$ssh_host" \
-            "command -v docker &>/dev/null && echo yes || echo no")
+            "command -v docker &>/dev/null && echo yes || echo no") || probe_status=$?
+        _hh_interrupted "$probe_status" && return "$probe_status"
 
-        if [[ "$docker_exists" == "yes" ]]; then
+        if [[ $probe_status -eq 0 && "$docker_exists" == "yes" ]]; then
             echo '{"running": false, "version": null, "error": "Docker daemon not running"}'
         else
             echo '{"running": false, "version": null, "error": "Docker not installed"}'
@@ -1587,7 +1625,7 @@ _hh_check_clock_drift() {
     local ssh_host="$3"
     local platform="${4:-}"
 
-    local local_time remote_time drift_seconds
+    local local_time remote_time drift_seconds probe_status=0
 
     if [[ "$connection" == "local" ]]; then
         echo '{"drift_seconds": 0, "status": "ok"}'
@@ -1599,14 +1637,15 @@ _hh_check_clock_drift() {
     # Use PowerShell for Windows hosts, date +%s for Unix hosts
     if [[ "$platform" == windows/* ]]; then
         remote_time=$(_hh_exec_on_host "$hostname" "$connection" "$ssh_host" \
-            "powershell -NoProfile -Command \"[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()\"")
+            "powershell -NoProfile -Command \"[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()\"") || probe_status=$?
         # Strip Windows CRLF line endings
         remote_time=$(echo "$remote_time" | tr -d '\r\n')
     else
-        remote_time=$(_hh_exec_on_host "$hostname" "$connection" "$ssh_host" "date +%s")
+        remote_time=$(_hh_exec_on_host "$hostname" "$connection" "$ssh_host" "date +%s") || probe_status=$?
     fi
 
-    if [[ -z "$remote_time" ]]; then
+    _hh_interrupted "$probe_status" && return "$probe_status"
+    if [[ $probe_status -ne 0 || -z "$remote_time" ]]; then
         echo '{"drift_seconds": null, "status": "error", "error": "Failed to get remote time"}'
         return 1
     fi
@@ -1747,13 +1786,17 @@ host_health_check() {
     # Perform health checks
     _hh_log_info "Checking $hostname ($platform)..."
 
-    local connectivity disk_space toolchains docker_status clock_drift
+    local connectivity disk_space toolchains docker_status clock_drift probe_status=0
     local overall_status="ok"
     local errors=0
     local warnings=0
 
     # 1. Check connectivity
-    connectivity=$(_hh_check_connectivity "$hostname" "$connection" "$ssh_host")
+    connectivity=$(_hh_check_connectivity "$hostname" "$connection" "$ssh_host") || probe_status=$?
+    if _hh_interrupted "$probe_status"; then
+        _hh_interruption_result "$hostname" connectivity "$probe_status" "$json_mode" || true
+        return "$probe_status"
+    fi
     if ! echo "$connectivity" | jq -e '.reachable' &>/dev/null; then
         overall_status="error"
         ((errors++))
@@ -1764,6 +1807,10 @@ host_health_check() {
         # 2. Check disk space (pass platform for Windows compatibility)
         local disk_status disk_exit=0
         disk_space=$(_hh_check_disk_space "$hostname" "$connection" "$ssh_host" "$platform" "$host_config" "$requested_paths") || disk_exit=$?
+        if _hh_interrupted "$disk_exit"; then
+            _hh_interruption_result "$hostname" disk_space "$disk_exit" "$json_mode" || true
+            return "$disk_exit"
+        fi
         if ! disk_status=$(jq -ers 'if length == 1 and (.[0] | type == "object" and
                 (.status == "ok" or .status == "warning" or .status == "error"))
             then .[0].status else error("invalid disk result") end' <<< "$disk_space" 2>/dev/null); then
@@ -1777,11 +1824,21 @@ host_health_check() {
         [[ "$disk_status" == "warning" ]] && [[ "$overall_status" != "error" ]] && overall_status="warning" && ((warnings++))
 
         # 3. Check toolchains (pass platform for Windows compatibility)
-        toolchains=$(_hh_check_toolchains "$hostname" "$connection" "$ssh_host" "$capabilities" "$platform")
+        probe_status=0
+        toolchains=$(_hh_check_toolchains "$hostname" "$connection" "$ssh_host" "$capabilities" "$platform") || probe_status=$?
+        if _hh_interrupted "$probe_status"; then
+            _hh_interruption_result "$hostname" toolchains "$probe_status" "$json_mode" || true
+            return "$probe_status"
+        fi
 
         # 4. Check Docker (if host has docker/act capability)
         if [[ "$capabilities" == *"docker"* ]] || [[ "$capabilities" == *"act"* ]]; then
-            docker_status=$(_hh_check_docker_status "$hostname" "$connection" "$ssh_host")
+            probe_status=0
+            docker_status=$(_hh_check_docker_status "$hostname" "$connection" "$ssh_host") || probe_status=$?
+            if _hh_interrupted "$probe_status"; then
+                _hh_interruption_result "$hostname" docker "$probe_status" "$json_mode" || true
+                return "$probe_status"
+            fi
             if ! echo "$docker_status" | jq -e '.running' &>/dev/null; then
                 [[ "$overall_status" != "error" ]] && overall_status="warning"
                 ((warnings++))
@@ -1791,7 +1848,12 @@ host_health_check() {
         fi
 
         # 5. Check clock drift (pass platform for Windows compatibility)
-        clock_drift=$(_hh_check_clock_drift "$hostname" "$connection" "$ssh_host" "$platform")
+        probe_status=0
+        clock_drift=$(_hh_check_clock_drift "$hostname" "$connection" "$ssh_host" "$platform") || probe_status=$?
+        if _hh_interrupted "$probe_status"; then
+            _hh_interruption_result "$hostname" clock_drift "$probe_status" "$json_mode" || true
+            return "$probe_status"
+        fi
         local drift_status
         drift_status=$(echo "$clock_drift" | jq -r '.status')
         [[ "$drift_status" == "warning" ]] && [[ "$overall_status" != "error" ]] && overall_status="warning" && ((warnings++))
@@ -1994,11 +2056,22 @@ host_health_check_all() {
     local total_disabled=0
 
     for hostname in $hosts; do
-        local result
+        local result health_status=0
         local cache_flag=""
         $use_cache || cache_flag="--no-cache"
 
-        result=$(host_health_check "$hostname" $cache_flag --json 2>/dev/null)
+        result=$(host_health_check "$hostname" $cache_flag --json 2>/dev/null) || health_status=$?
+        if _hh_interrupted "$health_status"; then
+            if $json_mode; then
+                result=$(_hh_interruption_result "$hostname" host_readiness "$health_status") || true
+                results+=("$result")
+                printf '%s\n' "${results[@]}" | jq -sc --arg hostname "$hostname" --argjson code "$health_status" \
+                    '{hosts:.,status:"interrupted",interruption:{host:$hostname,exit_code:$code}}' || true
+            else
+                _hh_interruption_result "$hostname" host_readiness "$health_status" false
+            fi
+            return "$health_status"
+        fi
         if ! jq -e 'type == "object"' <<< "$result" >/dev/null 2>&1; then
             result=$(jq -nc --arg hostname "$hostname" \
                 '{hostname: $hostname, status: "error", healthy: false, error: "health check produced no result"}')
@@ -2077,8 +2150,10 @@ host_health_get_healthy_hosts() {
         esac
     done
 
-    local all_results
-    if ! all_results=$(host_health_check_all "${health_args[@]}"); then
+    local all_results health_status=0
+    all_results=$(host_health_check_all "${health_args[@]}") || health_status=$?
+    _hh_interrupted "$health_status" && return "$health_status"
+    if [[ $health_status -ne 0 ]]; then
         _hh_log_error "Cannot select healthy hosts from an invalid host configuration"
         return 4
     fi
@@ -2101,7 +2176,7 @@ host_health_get_healthy_hosts() {
 
 # Check if a specific host is healthy for a build
 # Usage: host_health_is_ready <hostname> [--require <capability1,capability2>] [--writable-paths <json>]
-# Returns: 0 if ready, 1 if not
+# Returns: 0 if ready, 1 if not, or the raw terminal signal status.
 host_health_is_ready() {
     local hostname="$1"
     shift
@@ -2129,6 +2204,7 @@ host_health_is_ready() {
 
     local result health_status=0
     result=$(host_health_check "${check_args[@]}" 2>/dev/null) || health_status=$?
+    _hh_interrupted "$health_status" && return "$health_status"
 
     if [[ $health_status -ne 0 ]] || \
        ! jq -se 'length == 1 and (.[0] | type == "object" and .healthy == true)' <<< "$result" &>/dev/null; then

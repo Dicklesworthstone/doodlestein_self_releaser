@@ -240,6 +240,13 @@ before compilation, including explicitly pinned hosts. Recipes that select an
 executable path, wrapper, or nondefault toolchain keep their existing build
 context checks instead of being judged against an unrelated ambient compiler.
 
+Cancellation during readiness stops host selection and source/build admission.
+Interrupted connectivity, storage, compiler, Docker and clock probes retain
+their signal status, discard partial output and leave no completed health-cache
+entry. DSR does not try another host or start compilation after that cancellation.
+Ordinary SSH failures and owned deadlines retain their existing unhealthy-host
+handling.
+
 Automatic native scheduling selects hosts with the requested operating system
 and architecture. A free x64 host cannot displace an ARM64 builder solely because
 both run Linux. When matching hosts are busy, the build waits for their capacity.
@@ -898,7 +905,7 @@ source binding by adding `--no-sync` on resume.
 
 Cancellation during source synchronization stops the remaining sibling and host
 transfers before compilation. `build` and `build --sync-only` return exit `5`
-when a source operation reports interruption (`130` or `143`), retaining that
+when a source operation reports interruption (such as `130` or `143`), retaining that
 original status and the attempted hosts in JSON when a receipt is available.
 An interrupted archive producer remains a cancellation even if its receiver
 also fails on the truncated stream. Completed source stages and artifacts stay

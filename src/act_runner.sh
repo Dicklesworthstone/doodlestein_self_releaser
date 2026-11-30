@@ -4103,8 +4103,9 @@ act_get_native_host() {
         [[ -z "$capability" ]] || selector_args+=(--capability "$capability")
         [[ -n "$configured_host" ]] && selector_args+=(--prefer "$configured_host")
 
-        local selected_host
-        selected_host=$(selector_choose_host "${selector_args[@]}" 2>/dev/null || true)
+        local selected_host selection_status=0
+        selected_host=$(selector_choose_host "${selector_args[@]}" 2>/dev/null) || selection_status=$?
+        _act_artifact_transfer_interrupted "$selection_status" && return "$selection_status"
         if [[ -n "$selected_host" && "$selected_host" != "null" ]]; then
             printf '%s\n' "$selected_host"
             return 0
@@ -5859,7 +5860,7 @@ _act_transfer_source_tar() (
 _act_source_sync_interrupted() {
     # Native transports retain their own exit status. In particular, SSH 255
     # is a transport failure and must not be mistaken for operator cancellation.
-    [[ "$1" == 130 || "$1" == 143 ]]
+    _act_artifact_transfer_interrupted "$1"
 }
 
 # A cancelled Git inventory or archive writer can leave a truncated stream;
@@ -7085,8 +7086,13 @@ _act_native_writable_paths_ready() {
     local host="$1" capability="$2" paths="$3"
     local readiness_args=("$host" --writable-paths "$paths")
     [[ -z "$capability" ]] || readiness_args+=(--require "$capability")
-    if ! declare -F host_health_is_ready &>/dev/null ||
-       ! host_health_is_ready "${readiness_args[@]}"; then
+    local readiness_status=4
+    if declare -F host_health_is_ready &>/dev/null; then
+        readiness_status=0
+        host_health_is_ready "${readiness_args[@]}" || readiness_status=$?
+    fi
+    _act_artifact_transfer_interrupted "$readiness_status" && return "$readiness_status"
+    if [[ $readiness_status -ne 0 ]]; then
         _log_error "Native writable paths are not ready on $host"
         return 4
     fi
@@ -10101,7 +10107,11 @@ act_sync_sources() {
             if [[ -n "$selected_target_hosts" ]]; then
                 host=$(jq -r --arg target "$target" '.[$target]' <<< "$selected_target_hosts") || return 4
             else
-                host=$(act_get_native_host "$target" "$tool_name")
+                local selection_status=0
+                host=$(act_get_native_host "$target" "$tool_name") || selection_status=$?
+                if _act_native_preparation_interrupted "$selection_status" "$tool_name" "$target" "" "" host_selection null; then
+                    return "$selection_status"
+                fi
             fi
             remote_path=$(yq -r '.host_paths.'"$host"' // ""' "$config_file" 2>/dev/null)
             [[ -n "$remote_path" ]] || remote_path="$local_path"
@@ -10137,7 +10147,15 @@ act_sync_sources() {
         if ! $already_admitted; then
             local readiness_args=("$host")
             [[ -z "$capability" ]] || readiness_args+=(--require "$capability")
-            if ! declare -F host_health_is_ready &>/dev/null || ! host_health_is_ready "${readiness_args[@]}"; then
+            local readiness_status=4
+            if declare -F host_health_is_ready &>/dev/null; then
+                readiness_status=0
+                host_health_is_ready "${readiness_args[@]}" || readiness_status=$?
+            fi
+            if _act_native_preparation_interrupted "$readiness_status" "$tool_name" "$target" "$host" "" host_readiness null; then
+                return "$readiness_status"
+            fi
+            if [[ $readiness_status -ne 0 ]]; then
                 _log_error "Native source host is not ready: $host${capability:+ (requires $capability)}"
                 jq -nc --arg host "$host" \
                     '{status:"error",exit_code:4,host:$host,error:"Native source host is not ready"}'
@@ -10247,7 +10265,12 @@ act_sync_sources() {
         writable_host=$(jq -r .host <<< "$writable_plan") || return 4
         writable_capability=$(jq -r .capability <<< "$writable_plan") || return 4
         writable_paths=$(jq -c .paths <<< "$writable_plan") || return 4
-        if ! _act_native_writable_paths_ready "$writable_host" "$writable_capability" "$writable_paths"; then
+        local writable_status=0
+        _act_native_writable_paths_ready "$writable_host" "$writable_capability" "$writable_paths" || writable_status=$?
+        if _act_native_preparation_interrupted "$writable_status" "$tool_name" "" "$writable_host" "" host_readiness null; then
+            return "$writable_status"
+        fi
+        if [[ $writable_status -ne 0 ]]; then
             jq -nc --arg host "$writable_host" \
                 '{status:"error",exit_code:4,host:$host,error:"Native source writable paths are not ready"}'
             return 4
@@ -13072,8 +13095,11 @@ act_ensure_repos_ready() {
             continue
         fi
 
-        local host
-        host=$(act_get_native_host "$target" "$tool_name")
+        local host selection_status=0
+        host=$(act_get_native_host "$target" "$tool_name") || selection_status=$?
+        if _act_native_preparation_interrupted "$selection_status" "$tool_name" "$target" "" "" host_selection null; then
+            return "$selection_status"
+        fi
         [[ -z "$host" ]] && continue
 
         # Skip if already checked this host
@@ -15285,9 +15311,14 @@ act_run_native_build() {
         jq -nc '{status: "error", exit_code: 4, error: "Missing strict native source binding"}'
         return 4
     fi
-    local host
+    local host selection_status=0
     host="$bound_host"
-    [[ -n "$host" ]] || host=$(act_get_native_host "$platform" "$tool_name")
+    if [[ -z "$host" ]]; then
+        host=$(act_get_native_host "$platform" "$tool_name") || selection_status=$?
+        if _act_native_preparation_interrupted "$selection_status" "$tool_name" "$platform" "" "$selected_triple" host_selection null; then
+            return "$selection_status"
+        fi
+    fi
     if [[ -z "$host" ]]; then
         _log_error "No native host configured for platform: $platform"
         jq -nc --arg platform "$platform" \
@@ -15299,7 +15330,15 @@ act_run_native_build() {
     local capability readiness_args=("$host")
     capability=$(_act_native_host_capability "$tool_name" "$platform") || return 4
     [[ -z "$capability" ]] || readiness_args+=(--require "$capability")
-    if ! declare -F host_health_is_ready &>/dev/null || ! host_health_is_ready "${readiness_args[@]}"; then
+    local readiness_status=4
+    if declare -F host_health_is_ready &>/dev/null; then
+        readiness_status=0
+        host_health_is_ready "${readiness_args[@]}" || readiness_status=$?
+    fi
+    if _act_native_preparation_interrupted "$readiness_status" "$tool_name" "$platform" "$host" "$selected_triple" host_readiness null; then
+        return "$readiness_status"
+    fi
+    if [[ $readiness_status -ne 0 ]]; then
         _log_error "Native build host is not ready: $host${capability:+ (requires $capability)}"
         jq -nc --arg platform "$platform" --arg host "$host" --arg triple "$selected_triple" \
             '{platform:$platform,method:"native",status:"error",exit_code:4,host:$host,
@@ -15634,7 +15673,12 @@ act_run_native_build() {
             native_writable_paths=$(_act_native_writable_paths_json "$remote_path" "$remote_path" \
                 "$strict_build_env"$'\n'"CARGO_HOME=$prepared_cargo_home" "$language" \
                 "$strict_cache_root") || return 4
-            if ! _act_native_writable_paths_ready "$host" "$capability" "$native_writable_paths"; then
+            readiness_status=0
+            _act_native_writable_paths_ready "$host" "$capability" "$native_writable_paths" || readiness_status=$?
+            if _act_native_preparation_interrupted "$readiness_status" "$tool_name" "$platform" "$host" "$selected_triple" host_readiness null; then
+                return "$readiness_status"
+            fi
+            if [[ $readiness_status -ne 0 ]]; then
                 jq -nc --arg platform "$platform" --arg host "$host" --arg triple "$selected_triple" \
                     '{platform:$platform,method:"native",status:"error",exit_code:4,host:$host,
                       stage:"host_readiness",error:"Native Cargo writable paths are not ready"} +
@@ -16089,7 +16133,12 @@ act_run_native_build() {
         local native_working_root="${nonstrict_source_root:-${output_stage_source:-$remote_path}}"
         native_writable_paths=$(_act_native_writable_paths_json "$remote_path" "$native_working_root" \
             "$build_env" "$language" "$strict_cache_root") || return 4
-        if ! _act_native_writable_paths_ready "$host" "$capability" "$native_writable_paths"; then
+        readiness_status=0
+        _act_native_writable_paths_ready "$host" "$capability" "$native_writable_paths" || readiness_status=$?
+        if _act_native_preparation_interrupted "$readiness_status" "$tool_name" "$platform" "$host" "$selected_triple" host_readiness null; then
+            return "$readiness_status"
+        fi
+        if [[ $readiness_status -ne 0 ]]; then
             jq -nc --arg platform "$platform" --arg host "$host" --arg triple "$selected_triple" \
                 '{platform:$platform,method:"native",status:"error",exit_code:4,host:$host,
                   stage:"host_readiness",error:"Native build writable paths are not ready"} +
@@ -16699,11 +16748,21 @@ EOF
 
     # Cache/source preparation can consume the last available bytes. Observe
     # the same selected volumes again immediately before starting the compiler.
-    if [[ $exit_code -eq 0 ]] && ! _act_is_windows_host "$host" &&
-       ! _act_native_writable_paths_ready "$host" "$capability" "$native_writable_paths"; then
-        exit_code=4
-        native_storage_error="Native writable paths are not ready after preparation; build command was not started"
-        _log_error "$native_storage_error"
+    if [[ $exit_code -eq 0 ]] && ! _act_is_windows_host "$host"; then
+        readiness_status=0
+        _act_native_writable_paths_ready "$host" "$capability" "$native_writable_paths" || readiness_status=$?
+        if _act_artifact_transfer_interrupted "$readiness_status"; then
+            exit_code=$readiness_status
+            native_execution_phase=host_readiness
+            native_execution_timeout=null
+            native_execution_transport_timeout=null
+            native_execution_exit=$readiness_status
+            native_execution_failure_kind="command"
+        elif [[ $readiness_status -ne 0 ]]; then
+            exit_code=4
+            native_storage_error="Native writable paths are not ready after preparation; build command was not started"
+            _log_error "$native_storage_error"
+        fi
     fi
 
     # Execute on remote host
@@ -18264,7 +18323,11 @@ _act_build_orchestration_target() {
             return 4
         fi
     elif [[ -z "$bound_host" ]] && ! act_platform_uses_act "$tool_name" "$target"; then
-        host=$(act_get_native_host "$target" "$tool_name")
+        local selection_status=0
+        host=$(act_get_native_host "$target" "$tool_name") || selection_status=$?
+        if _act_native_preparation_interrupted "$selection_status" "$tool_name" "$target" "" "$selected_triple" host_selection null; then
+            return "$selection_status"
+        fi
     fi
     if [[ "$strict_release_contract" != "true" ]] && ! act_platform_uses_act "$tool_name" "$target"; then
         ordinary_source_root=$(jq -r --arg host "$host" '.[$host] // empty' <<< "$source_roots_json") || return 4
@@ -18762,7 +18825,13 @@ _act_run_target_worker() {
     fi
 
     if [[ -z "$bound_host" ]] && ! act_platform_uses_act "$tool_name" "$target"; then
-        host=$(act_get_native_host "$target" "$tool_name")
+        local selection_status=0 selection_result
+        host=$(act_get_native_host "$target" "$tool_name") || selection_status=$?
+        if selection_result=$(_act_native_preparation_interrupted "$selection_status" \
+                "$tool_name" "$target" "" "$selected_triple" host_selection null); then
+            _act_write_worker_result "$selection_result" || true
+            return "$selection_status"
+        fi
     fi
 
     if [[ "$source_sync_receipt" != null ]] &&
@@ -19209,7 +19278,10 @@ _act_relocate_failed_target() {
         _act_validate_relocation_host "$target" "$host" || return 4
         host_platform="$target"
     else
-        configured_host=$(act_get_native_host "$target" "$tool") || return 4
+        local selection_status=0
+        configured_host=$(act_get_native_host "$target" "$tool") || selection_status=$?
+        _act_artifact_transfer_interrupted "$selection_status" && return "$selection_status"
+        [[ $selection_status -eq 0 ]] || return 4
         [[ "$configured_host" == "$host" ]] || return 4
         host_platform=$(_act_get_host_platform "$host") || return 4
     fi
@@ -19323,8 +19395,11 @@ _act_relocate_failed_target() {
         # A transfer error is not authority to bypass a current host or disk
         # refusal. Re-run the identical admission plan before snapshot probes
         # and before the writable Cargo metadata context can be prepared.
+        local admission_status=0
         act_sync_sources "$tool" --strict-release --admission-only --run-id "$run_id" \
-            --git-sha "$source_sha" "${sync_args[@]}" -- "$target" >/dev/null || return 4
+            --git-sha "$source_sha" "${sync_args[@]}" -- "$target" >/dev/null || admission_status=$?
+        _act_source_sync_interrupted "$admission_status" && return "$admission_status"
+        [[ $admission_status -eq 0 ]] || return 4
         replacement_path=$(yq -r '.host_paths.'"$host"' // ""' "$config_file") || return 4
         [[ -n "$replacement_path" ]] || replacement_path="$ACT_REPO_LOCAL_PATH"
         replacement_root=$(_act_strict_source_root_path "$replacement_path" "$tool" "$run_id" "$host") || return 4
@@ -20903,7 +20978,25 @@ act_orchestrate_build() {
             # again could pick a busier-now host that was never synced and
             # would compile whatever stale tree it holds.
             host=$(jq -r --arg target "$target" '.[$target] // empty' <<< "$target_hosts_json" 2>/dev/null)
-            [[ -n "$host" ]] || host=$(act_get_native_host "$target" "$tool_name")
+            if [[ -z "$host" ]]; then
+                local selection_status=0
+                host=$(act_get_native_host "$target" "$tool_name") || selection_status=$?
+                if _act_artifact_transfer_interrupted "$selection_status"; then
+                    local selection_result
+                    selection_result=$(_act_native_preparation_interrupted "$selection_status" \
+                        "$tool_name" "$target" "" "$selected_triple" host_selection null) || true
+                    # Selection observes a real interruption before any worker
+                    # reservation. Retain that cause without inventing an
+                    # attempt, immutable worker receipt or selected host.
+                    final_results["$task_key"]=$(jq -c --arg task "$task_key" \
+                        --argjson attempts "$prior_attempts" \
+                        '. + {task_key:$task,stage:"dispatch",receipt_source:"coordinator",
+                              execution_started:false,attempt:$attempts} |
+                         if .target_triple == null then del(.target_triple) else . end' <<< "$selection_result") || true
+                    _act_cancel_parallel_workers
+                    break
+                fi
+            fi
         fi
         dispatch_hosts[$dispatch_index]="$host"
         local target_sync_receipt=null target_sync_method=native

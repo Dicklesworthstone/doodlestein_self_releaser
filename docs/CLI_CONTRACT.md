@@ -1141,7 +1141,8 @@ authoritative manifest while any target remains unsuccessful.
 Both local and SSH rsync transfers use checksums to detect edited files whose
 sizes and timestamps match the older destination files.
 
-Source synchronization treats exit `130` and `143` as interruption. Once observed,
+Source synchronization treats native signal exits `129` through `192`, except
+the owned forced-deadline status `137`, as interruption. Once observed,
 it stops the remaining sibling and host transfers, including when an interrupted
 Git inventory or archive writer causes a secondary receiver failure. The internal
 receipt has `status: "interrupted"`, the original `exit_code`, and
@@ -1151,6 +1152,16 @@ completed host rows and source paths remain evidence, but this invocation does
 not admit any compilation or automatic recovery after the interruption.
 Ordinary transport failures, including SSH exit `255`, keep their existing
 partial-failure behavior.
+
+Host readiness preserves the same terminal statuses through connectivity,
+storage, compiler, Docker and clock probes, fleet enumeration and native host
+selection. A cancelled probe cannot supply healthy evidence from its partial
+stdout or write a completed health-cache entry. Source admission and native
+builds stop before another host, transfer or compiler is started, including the
+final writable-path check after build preparation. Native interruption receipts
+identify `host_selection` or `host_readiness` as the execution phase. Owned
+deadline outcomes `124`, `125` and `137`, and SSH transport failure `255`, retain
+their ordinary admission-failure behavior.
 
 The public `build` command, including `--sync-only`, returns exit `5` for this
 initial synchronization interruption. Its JSON details include
@@ -1421,7 +1432,8 @@ snapshot inspection or Cargo metadata preparation; an existing snapshot cannot
 override a current host or storage refusal. No successful target is rebuilt by
 relocation admission.
 
-An interrupted relocation source transfer returns its original `130` or `143`
+An interrupted relocation source transfer or repeated readiness admission returns
+its original native signal status
 through the coordinator after releasing its owned build lock. That invocation
 does not attempt snapshot recovery, update the checkpoint, reserve an attempt,
 or dispatch a worker. The watcher treats the result as terminal until an explicit
@@ -3930,6 +3942,15 @@ mapping and the string `schema_version: 1.0.0`. It applies the same scalar
 admission checks as loading before checking the other configuration files and
 repository release contracts. A successful earlier load cannot make a changed
 or invalid file pass validation.
+
+For a `repos.d` recipe with `publication_mode: source-only`, validation applies
+the source-only metadata rules used by `repos info` and `repos validate`.
+It accepts a boolean `enabled: false` and an absent registry, but refuses
+binary build settings, inheritance, invalid source identities or paths, and
+any same-tool entry in `repos.yaml`. Source recipes must be regular files
+containing one mapping without duplicate keys. Native recipes retain their
+release-contract validation. These checks inspect configuration without
+creating files, backups or logs.
 
 `get` distinguishes a present empty string from a missing key. Literal strings
 retain equals signs, backslashes, tabs and embedded or trailing newlines;

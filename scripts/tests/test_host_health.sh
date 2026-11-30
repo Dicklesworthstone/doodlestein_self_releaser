@@ -2145,6 +2145,185 @@ test_unix_split_concurrent_capacity() {
     fi
 }
 
+# Use a real transport process that prints a plausible response and then dies
+# from the requested signal. No health, selector, timeout or cache function is
+# substituted; the fixture owns only the receiving host's observations.
+test_readiness_interruption() {
+    ((TESTS_RUN+=1))
+    if python3 -I - "$PROJECT_ROOT" <<'PY'
+import json, os, pathlib, signal, subprocess, sys, tempfile
+
+root = pathlib.Path(sys.argv[1])
+work = pathlib.Path(tempfile.mkdtemp(prefix="dsr-health-interruption-"))
+print("Retained readiness interruption evidence: " + str(work), flush=True)
+environment = {k: v for k, v in os.environ.items() if not k.startswith("BASH_FUNC_")}
+bindir = work / "bin"
+bindir.mkdir()
+ssh = bindir / "ssh"
+ssh.write_text(r'''#!/usr/bin/env python3
+import json, os, pathlib, signal, sys, time
+cmd, host = sys.argv[-1], sys.argv[-2]
+if cmd == "echo ok": stage, output = "connectivity", "ok"
+elif "DSR_UNIX_WRITABLE_PY" in cmd:
+    stage = "disk"
+    roles = []
+    for role in ("root", "home", "cargo_home", "temp", "build_root"):
+        path = "/" if role == "root" else "/var/tmp" if role == "build_root" else "/fixture/" + role
+        roles.append(dict(role=role, path=path, probe_path=path, filesystem_id="10",
+                          capacity_group="filesystem:10", usage_percent=50,
+                          available_bytes=1099511627776, total_bytes=2199023255552))
+    output = json.dumps(dict(requested_paths=[], roles=roles))
+elif "df -Pk" in cmd:
+    stage, output = "df", "Filesystem 1024-blocks Used Available Capacity Mounted\nfixture 2147483648 1073741824 1073741824 50% /"
+elif "go version" in cmd: stage, output = "go", "go version go1.24.0 linux/amd64"
+elif "bun --version" in cmd: stage, output = "bun", "1.2.0"
+elif "docker --version" in cmd: stage, output = "docker_toolchain", "Docker version 25.0.0"
+elif "docker version --format" in cmd: stage, output = "docker", "25.0.0"
+elif "docker info --format" in cmd: stage, output = "docker_fallback", "25.0.0"
+elif "command -v docker" in cmd: stage, output = "docker_exists", "yes"
+elif "date +%s" in cmd or "ToUnixTimeSeconds" in cmd: stage, output = "clock", str(int(time.time()))
+else:
+    print("Unexpected host command: " + cmd, file=sys.stderr)
+    sys.exit(91)
+with open(os.environ["DSR_PROBE_TRACE"], "a") as stream:
+    stream.write(json.dumps(dict(host=host, stage=stage)) + "\n")
+print(output, flush=True)
+if os.environ["DSR_PROBE_STAGE"] in (stage, "*"):
+    failure = os.environ["DSR_PROBE_FAILURE"]
+    if failure.startswith("SIG"):
+        number = getattr(signal, failure)
+        signal.signal(number, signal.SIG_DFL)
+        os.kill(os.getpid(), number)
+    sys.exit(int(failure))
+''')
+ssh.chmod(0o755)
+driver = r'''
+set -uo pipefail
+source "${DSR_TEST_HOST_HEALTH:-$1/src/host_health.sh}" || exit 90
+case "$2" in
+  host) host_health_check fixture --no-cache --json ;;
+  all) host_health_check_all --no-cache --json ;;
+  healthy) host_health_get_healthy_hosts --json ;;
+  ready) host_health_is_ready fixture ;;
+  selector) source "$1/src/host_selector.sh"; selector_choose_host --target linux/amd64 ;;
+  clock) _hh_check_clock_drift fixture ssh fixture linux/amd64 ;;
+  docker) _hh_check_docker_status fixture ssh fixture ;;
+  toolchains) _hh_check_toolchains fixture ssh fixture "go bun" linux/amd64 ;;
+  split) _hh_unix_split_storage_admission fixture ssh fixture \
+    '{"build_root":"/var/tmp","root_min_free_bytes":21474836480}' 50 1073741824 ok ;;
+esac
+'''
+checks = failures = 0
+records = []
+
+def check(label, condition):
+    global checks, failures
+    checks += 1
+    failures += not condition
+    print(("PASS: " if condition else "FAIL: ") + label, flush=True)
+
+def run(label, operation, stage, failure):
+    case = work / label
+    config = case / "config"
+    config.mkdir(parents=True)
+    host = dict(platform="linux/amd64", connection="ssh", ssh_host="fixture",
+                capabilities=["go", "bun", "docker"], concurrency=1)
+    hosts = dict(fixture=host, later=dict(host, ssh_host="later"))
+    (config / "hosts.yaml").write_text(json.dumps(dict(schema_version="1.0.0", hosts=hosts)))
+    (config / "config.yaml").write_text('{"schema_version":"1.0.0"}')
+    trace = case / "transport.jsonl"
+    env = dict(environment, PATH=str(bindir) + os.pathsep + environment["PATH"],
+               DSR_CONFIG_DIR=str(config), DSR_CONFIG_FILE=str(config / "config.yaml"),
+               DSR_HOSTS_FILE=str(config / "hosts.yaml"), DSR_STATE_DIR=str(case / "state"),
+               DSR_CACHE_DIR=str(case / "cache"), DSR_PROBE_STAGE=stage,
+               DSR_PROBE_FAILURE=str(failure), DSR_PROBE_TRACE=str(trace), NO_COLOR="1")
+    result = subprocess.run(["bash", "-c", driver, "_", str(root), operation],
+                            env=env, text=True, capture_output=True, timeout=15)
+    try: payload = json.loads(result.stdout)
+    except ValueError: payload = None
+    rows = [json.loads(line) for line in trace.read_text().splitlines()] if trace.exists() else []
+    records.append(dict(case=label, exit_code=result.returncode, stdout=result.stdout,
+                        stderr=result.stderr, requests=rows))
+    (case / "stdout").write_text(result.stdout)
+    (case / "stderr").write_text(result.stderr)
+    return result.returncode, payload, rows, case
+
+for stage, phase in (("connectivity", "connectivity"), ("disk", "disk_space"),
+                     ("go", "toolchains"), ("docker", "docker"), ("clock", "clock_drift")):
+    code, payload, rows, case = run("host-" + stage, "host", stage, "SIGTERM")
+    check(stage + ": genuine TERM retains143 and an explicit unhealthy interruption",
+          code == 143 and isinstance(payload, dict) and payload.get("status") == "interrupted"
+          and payload.get("healthy") is False and
+          payload.get("interruption") == dict(stage=phase, exit_code=143))
+    check(stage + ": stops at the killed probe and never caches its partial stdout",
+          bool(rows) and rows[-1]["stage"] == stage and
+          not list((case / "cache" / "health").glob("*.json")))
+
+for failure in ("SIGHUP", "SIGINT", "SIGPIPE"):
+    code, payload, rows, case = run("clock-" + failure, "host", "clock", failure)
+    expected = 128 + getattr(signal, failure)
+    check(failure + ": informational clock probe remains terminal despite numeric stdout",
+          code == expected and payload.get("interruption", {}).get("exit_code") == expected
+          and not list((case / "cache" / "health").glob("*.json")))
+
+for operation in ("all", "healthy", "ready", "selector"):
+    code, payload, rows, case = run(operation + "-HUP", operation, "connectivity", "SIGHUP")
+    check(operation + ": terminal admission stops before later hosts or selection",
+          code == 129 and rows == [dict(host="fixture", stage="connectivity")] and
+          not list((case / "cache" / "health").glob("*.json")))
+    if operation == "all":
+        check("fleet: interrupted enumeration never emits a success summary",
+              payload.get("status") == "interrupted" and "summary" not in payload)
+
+code, payload, rows, case = run("split-disk-TERM", "split", "disk", "SIGTERM")
+check("split storage: final complete-role probe preserves TERM after successful df",
+      code == 143 and [row["stage"] for row in rows] == ["df", "disk"])
+code, payload, rows, case = run("toolchains-PIPE", "toolchains", "go", "SIGPIPE")
+check("toolchains: PIPE stops before a second capability probe",
+      code == 141 and [row["stage"] for row in rows] == ["go"])
+code, payload, rows, case = run("docker-TERM", "docker", "docker", "SIGTERM")
+check("Docker: TERM stops before daemon fallback or installation detection",
+      code == 143 and [row["stage"] for row in rows] == ["docker"])
+
+for failure in (124, 125, 137, 255):
+    code, payload, rows, case = run("transport-" + str(failure), "host", "connectivity", failure)
+    check(str(failure) + ": owned deadline or SSH failure stays ordinary unhealthy data",
+          code == 1 and payload.get("status") == "error" and payload.get("healthy") is False
+          and "interruption" not in payload)
+    code, payload, rows, case = run("clock-" + str(failure), "clock", "clock", failure)
+    check(str(failure) + ": failed clock cannot turn numeric stdout into success",
+          code == 1 and payload.get("status") == "error")
+
+code, payload, rows, case = run("docker-fallback", "docker", "docker", 255)
+check("Docker: ordinary version failure still permits a successful daemon fallback",
+      code == 0 and payload.get("running") is True and
+      [row["stage"] for row in rows] == ["docker", "docker_fallback"])
+code, payload, rows, case = run("clock-warning", "host", "clock", 255)
+check("clock: ordinary diagnostic failure retains the existing overall admission policy",
+      code == 0 and payload.get("healthy") is True and
+      payload["checks"]["clock_drift"]["status"] == "error")
+code, payload, rows, case = run("healthy", "host", "", 0)
+check("healthy control: complete probes retain reusable health evidence",
+      code == 0 and payload.get("healthy") is True and
+      len(list((case / "cache" / "health").glob("*.json"))) == 1)
+
+(work / "results.json").write_text(json.dumps(records, indent=2) + "\n")
+print("Readiness interruption: %d checks, %d failures" % (checks, failures), flush=True)
+raise SystemExit(1 if failures else 0)
+PY
+    then
+        pass "Readiness interruption preserves terminal status without false health or later work"
+    else
+        fail "Readiness interruption regression"
+    fi
+}
+
+if [[ "${1:-}" == --interruption-only ]]; then
+    test_readiness_interruption
+    [[ $TESTS_FAILED -eq 0 ]]
+    exit $?
+fi
+
 if [[ "${1:-}" == --disk-cache-only ]]; then
     test_cache_requires_disk_evidence
     test_cache_apfs_and_split_evidence
@@ -2234,6 +2413,7 @@ test_local_toolchains_check
 test_local_clock_drift
 
 # Full health check tests
+test_readiness_interruption
 test_remote_health_preserves_caller_stdin
 test_health_check_local_host
 test_health_check_returns_healthy_for_local

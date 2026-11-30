@@ -61,7 +61,7 @@
       "additionalProperties": false,
       "properties": {
         "stage": { "const": "source_sync" },
-        "exit_code": { "enum": [130, 143] },
+        "exit_code": { "type": "integer", "minimum": 129, "maximum": 192, "not": { "const": 137 } },
         "outcome": { "const": "unconfirmed" }
       }
     },
@@ -106,7 +106,7 @@
       "description": "Most recent native execution boundary, or the later verification boundary that refused the result. This is observed command/transport evidence, not proof that Cargo or rustc ran or that a timeout supervisor fired.",
       "properties": {
         "phase": {
-          "enum": ["source_verification", "toolchain_observation", "build_preparation", "build_execution", "cargo_final_verification", "toolchain_final_verification", "cache_receipt_verification"]
+          "enum": ["host_selection", "host_readiness", "source_verification", "toolchain_observation", "build_preparation", "build_execution", "cargo_final_verification", "toolchain_final_verification", "cache_receipt_verification"]
         },
         "timeout_seconds": {
           "type": ["integer", "null"],

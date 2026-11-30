@@ -4873,7 +4873,7 @@ EOF
 
         # A stopped receiver must not authorize another host, compilation, or
         # automatic retry, even if it could not finish its diagnostic receipt.
-        if [[ "$sync_exit" == 130 || "$sync_exit" == 143 ]]; then
+        if _act_source_sync_interrupted "$sync_exit"; then
             log_error "Source synchronization interrupted (exit $sync_exit); explicit retry is required"
             if $JSON_MODE; then
                 local sync_interruption_json

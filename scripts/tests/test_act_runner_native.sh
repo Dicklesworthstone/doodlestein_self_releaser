@@ -14,6 +14,176 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 SRC_DIR="$PROJECT_ROOT/src"
 
+# Exercise actual native/source admission and the public build command with a
+# real child transport that kills itself. No readiness or selection function
+# is replaced, and all selected work must stop before staging or compilation.
+test_native_readiness_interruption() {
+    python3 -I - "$PROJECT_ROOT" <<'PY'
+import json, os, pathlib, signal, subprocess, sys, tempfile
+
+root = pathlib.Path(sys.argv[1])
+work = pathlib.Path(tempfile.mkdtemp(prefix="dsr-native-readiness-interruption-"))
+print("Retained native readiness interruption evidence: " + str(work), flush=True)
+environment = {k: v for k, v in os.environ.items() if not k.startswith("BASH_FUNC_")}
+bindir = work / "bin"
+bindir.mkdir()
+ssh = bindir / "ssh"
+ssh.write_text(r'''#!/usr/bin/env python3
+import json, os, signal, sys
+with open(os.environ["DSR_READINESS_TRACE"], "a") as stream:
+    stream.write(json.dumps(sys.argv[1:]) + "\n")
+print("ok", flush=True)
+failure = os.environ["DSR_READINESS_FAILURE"]
+if failure.startswith("SIG"):
+    number = getattr(signal, failure)
+    signal.signal(number, signal.SIG_DFL)
+    os.kill(os.getpid(), number)
+sys.exit(int(failure))
+''')
+ssh.chmod(0o755)
+driver = r'''
+set -uo pipefail
+source "$1/src/host_health.sh" || exit 90
+source "${DSR_TEST_ACT_RUNNER:-$1/src/act_runner.sh}" || exit 91
+source "$1/src/host_selector.sh" || exit 92
+case "$2" in
+  native) act_run_native_build tool linux/amd64 v1.0.0 readiness '' '' '' fixture ;;
+  native-selection) act_run_native_build tool linux/amd64 v1.0.0 readiness ;;
+  source) act_sync_sources tool -- linux/amd64 linux/arm64 ;;
+  source-selection) act_sync_sources tool -- linux/amd64 linux/arm64 ;;
+  resolve) act_get_native_host linux/amd64 tool ;;
+  writable) _act_native_writable_paths_ready fixture go '[{"role":"source","path":"/fixture/source"}]' ;;
+  repos) act_ensure_repos_ready tool v1.0.0 linux/amd64 linux/arm64 ;;
+  orchestration) act_orchestrate_build tool v1.0.0 --no-source-sync-gate --parallel-jobs 1 -- linux/amd64 linux/arm64 ;;
+esac
+'''
+checks = failures = 0
+records = []
+
+def check(label, condition):
+    global checks, failures
+    checks += 1
+    failures += not condition
+    print(("PASS: " if condition else "FAIL: ") + label, flush=True)
+
+def run(label, operation, failure):
+    case = work / label
+    config, source = case / "config", case / "source"
+    (config / "repos.d").mkdir(parents=True)
+    source.mkdir()
+    (source / "go.mod").write_text("module fixture/tool\n\ngo 1.24.0\n")
+    (source / "main.go").write_text('package main\nfunc main() {}\n')
+    git = ["git", "-C", str(source)]
+    for args in (["init", "-q"], ["add", "go.mod", "main.go"],
+                 ["-c", "user.name=DSR Test", "-c", "user.email=dsr-test@example.invalid",
+                  "commit", "-qm", "readiness fixture"], ["tag", "v1.0.0"]):
+        subprocess.run(git + args, env=environment, check=True, capture_output=True, timeout=10)
+    host = dict(platform="linux/amd64", connection="ssh", ssh_host="fixture",
+                capabilities=["go"], concurrency=1)
+    hosts = dict(fixture=host, later=dict(host, platform="linux/arm64", ssh_host="later"))
+    (config / "hosts.yaml").write_text(json.dumps(dict(
+        schema_version="1.0.0", hosts=hosts,
+        platform_mapping={"linux/amd64":"fixture", "linux/arm64":"later"})))
+    (config / "config.yaml").write_text('{"schema_version":"1.0.0"}')
+    (config / "repos.yaml").write_text(json.dumps(dict(schema_version="1.0.0",
+        tools=dict(tool=dict(repo="fixture/tool", local_path=str(source), enabled=True)))))
+    recipe = dict(tool_name="tool", repo="fixture/tool", local_path=str(source),
+                  language="go", build_cmd="go build -o tool .", binary_name="tool",
+                  targets=["linux/amd64", "linux/arm64"],
+                  act_job_map={"linux/amd64":None, "linux/arm64":None})
+    if operation not in ("resolve", "native-selection", "source-selection", "repos", "orchestration"):
+        recipe["hosts"] = {"linux/amd64":"fixture", "linux/arm64":"later"}
+    (config / "repos.d" / "tool.yaml").write_text(json.dumps(recipe))
+    trace = case / "transport.jsonl"
+    env = dict(environment, PATH=str(bindir) + os.pathsep + environment["PATH"],
+               DSR_CONFIG_DIR=str(config), DSR_CONFIG_FILE=str(config / "config.yaml"),
+               DSR_HOSTS_FILE=str(config / "hosts.yaml"), DSR_REPOS_FILE=str(config / "repos.yaml"),
+               DSR_STATE_DIR=str(case / "state"), DSR_CACHE_DIR=str(case / "cache"),
+               ACT_REPOS_DIR=str(config / "repos.d"), ACT_LOGS_DIR=str(case / "logs"),
+               ACT_ARTIFACTS_DIR=str(case / "artifacts"), RCH_REQUIRE_REMOTE="0",
+               DSR_READINESS_FAILURE=str(failure), DSR_READINESS_TRACE=str(trace), NO_COLOR="1")
+    if operation == "public":
+        command = ["bash", str(root / "dsr"), "--json", "build", "tool",
+                   "--version", "v1.0.0", "--target", "linux/amd64",
+                   "--output-dir", str(case / "output")]
+    else:
+        command = ["bash", "-c", driver, "_", str(root), operation]
+    result = subprocess.run(command, env=env, text=True, capture_output=True, timeout=25)
+    try: payload = json.loads(result.stdout)
+    except ValueError: payload = None
+    rows = [json.loads(line) for line in trace.read_text().splitlines()] if trace.exists() else []
+    records.append(dict(case=label, exit_code=result.returncode, stdout=result.stdout,
+                        stderr=result.stderr, requests=rows))
+    (case / "stdout").write_text(result.stdout)
+    (case / "stderr").write_text(result.stderr)
+    return result.returncode, payload, rows, case
+
+for operation in ("native", "source", "native-selection", "source-selection", "repos"):
+    code, payload, rows, case = run(operation + "-TERM", operation, "SIGTERM")
+    expected_stage = "host_selection" if operation in ("native-selection", "source-selection", "repos") else "host_readiness"
+    check(operation + ": genuine readiness TERM remains143 with unpublishable execution evidence",
+          code == 143 and isinstance(payload, dict) and payload.get("exit_code") == 143
+          and payload.get("stage") == expected_stage
+          and payload.get("native_execution", {}).get("build_program_dispatched") is False
+          and payload.get("native_execution", {}).get("command_exit_code") == 143
+          and payload.get("artifact_path") == "" and payload.get("artifact_paths") == [])
+    check(operation + ": no later host, source write, compiler or artifact collection",
+          len(rows) == 1 and rows[0][-2:] == ["fixture", "echo ok"] and
+          not (case / "artifacts").exists() and not (case / "source" / "tool").exists() and
+          not list((case / "cache" / "health").glob("*.json")))
+
+for operation in ("resolve", "writable"):
+    code, payload, rows, case = run(operation + "-PIPE", operation, "SIGPIPE")
+    check(operation + ": PIPE propagates without static host fallback",
+          code == 141 and len(rows) == 1 and rows[0][-2:] == ["fixture", "echo ok"])
+
+code, payload, rows, case = run("orchestration-HUP", "orchestration", "SIGHUP")
+check("coordinator: interrupted selection stops before another queued target",
+      code == 130 and isinstance(payload, dict) and payload.get("status") == "failed"
+      and len(rows) == 1 and rows[0][-2:] == ["fixture", "echo ok"] and
+      not (case / "artifacts").exists())
+targets = payload.get("targets", []) if isinstance(payload, dict) else []
+check("coordinator: selected task retains HUP while queued work has no invented execution",
+      len(targets) == 2 and targets[0].get("exit_code") == 129 and
+      targets[0].get("stage") == "dispatch" and targets[0].get("execution_started") is False and
+      targets[0].get("receipt_source") == "coordinator" and targets[0].get("attempt") == 0 and
+      targets[0].get("native_execution", {}).get("phase") == "host_selection" and
+      targets[0].get("native_execution", {}).get("command_exit_code") == 129 and
+      targets[0].get("native_execution", {}).get("build_program_dispatched") is False and
+      targets[0].get("target_triple", "") == "" and
+      not targets[0].get("result_path") and not targets[0].get("artifact_paths") and
+      targets[1].get("exit_code") == 130 and targets[1].get("execution_started") is False)
+
+for failure in ("SIGHUP", "SIGPIPE"):
+    code, payload, rows, case = run("public-" + failure, "public", failure)
+    details = payload.get("details", {}) if isinstance(payload, dict) else {}
+    check("public build " + failure + ": emits interruption exit5 with the original source status",
+          code == 5 and isinstance(payload, dict) and payload.get("exit_code") == 5 and
+          details.get("stage") == "source_sync" and
+          details.get("sync_exit_code") == 128 + getattr(signal, failure))
+    check("public build " + failure + ": no later staging, build or release inventory",
+          len(rows) == 1 and rows[0][-2:] == ["fixture", "echo ok"] and
+          not (case / "output" / "manifest.json").exists() and
+          not (case / "source" / "tool").exists())
+
+for failure in (124, 125, 137, 255):
+    code, payload, rows, case = run("ordinary-" + str(failure), "native", failure)
+    check(str(failure) + ": ordinary readiness refusal keeps exit4",
+          code == 4 and isinstance(payload, dict) and payload.get("exit_code") == 4
+          and payload.get("stage") == "host_readiness" and len(rows) == 1
+          and "native_execution" not in payload and not (case / "artifacts").exists())
+
+(work / "results.json").write_text(json.dumps(records, indent=2) + "\n")
+print("Native readiness interruption: %d checks, %d failures" % (checks, failures), flush=True)
+raise SystemExit(1 if failures else 0)
+PY
+}
+
+if [[ "${1:-}" == --readiness-interruption-only ]]; then
+    test_native_readiness_interruption
+    exit $?
+fi
+
 # Real Bun compilation through the native backend and collector. The only
 # runtime adapter is local host readiness; no compiler or artifact bytes are
 # mocked. Planner cases also cover CMD paths without claiming a Windows run.
