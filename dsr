@@ -2531,7 +2531,18 @@ _watch_run_attempt() (
     export DSR_RUN_ID="watch-$run_id-$attempt"
     # The worker reports the terminal event only after its completion receipt
     # is durable. Suppress the fallback command's earlier terminal event.
-    DSR_NOTIFY_ENABLED=false DSR_NOTIFY_METHODS=none "$0" "${args[@]}" > "$directory/result.json" || rc=$?
+    DSR_NOTIFY_ENABLED=false DSR_NOTIFY_METHODS=none "$0" "${args[@]}" > "$directory/result.json" &
+    local fallback_pid=$!
+    # Report the start only after the actual fallback child exists. Delivery
+    # belongs to this independent worker, never to watcher admission, and must
+    # not prevent that child from building while a notification channel waits.
+    if [[ "${DSR_NOTIFY_ENABLED:-false}" == true ]]; then
+        notify_event "watch.fallback_started" "info" \
+            "Fallback started" \
+            "Tool $tool run $run_id fallback started (attempt $attempt)" \
+            "$run_id:$attempt" || true
+    fi
+    wait "$fallback_pid" || rc=$?
     result_identity=$(jq -nc --arg tool "$tool" --arg version "$version" --arg sha "$sha" \
         --arg output "$output" --arg run "$DSR_RUN_ID" --argjson admission "$watch_admission" \
         --argjson parallel_jobs "$parallel_jobs" --argjson prerelease "$prerelease" --argjson draft "$draft" '
@@ -2588,10 +2599,13 @@ _watch_run_attempt() (
     return "$rc"
 )
 
-_watch_launch_attempt() (
+# Keep admission in the actual watcher shell. A detached launcher could retain
+# watch.lock after stop and start a release after its owning watcher has exited.
+_watch_launch_attempt() {
     local run_id="$1" tool="$2" repo="$3" version="$4" sha="$5" attempt="$6" resume="$7"
     local isolate_source="$8" watch_admission="$9" parallel_jobs="${10}" prerelease="${11}" draft="${12}"
-    local state directory now timestamp attempt_fd output="$_WATCH_STATE_DIR/watch-artifacts/$run_id"
+    local state launch_state directory now timestamp attempt_fd output="$_WATCH_STATE_DIR/watch-artifacts/$run_id"
+    local fallback_log="$_WATCH_STATE_DIR/fallback-${run_id}.log" worker_pid launch_status=5
     if [[ -n "${DSR_WATCH_DAEMON_LIFETIME_FD:-}" ]]; then
         python3 "$SCRIPT_DIR/src/watch_daemon.py" alive || return 5
     fi
@@ -2604,30 +2618,40 @@ _watch_launch_attempt() (
     [[ ! -L "$_WATCH_STATE_DIR/watch-attempts" && ! -L "$_WATCH_STATE_DIR/watch-artifacts" ]] || return 4
     directory=$(mktemp -d "$_WATCH_STATE_DIR/watch-attempts/$run_id.XXXXXXXX") || return 4
     exec {attempt_fd}>> "$directory/active.lock" || return 4
-    _build_state_wait_lock "$attempt_fd" 0 || return 4
-    now=$(date +%s) || return 4
-    timestamp=$(date -u +"%Y-%m-%dT%H:%M:%SZ") || return 4
-    state=$(_watch_load_triggered) || return 4
-    state=$(jq -c --arg id "$run_id" --arg tool "$tool" --arg repo "$repo" --arg version "$version" \
+    if ! _build_state_wait_lock "$attempt_fd" 0 ||
+       ! now=$(date +%s) ||
+       ! timestamp=$(date -u +"%Y-%m-%dT%H:%M:%SZ") ||
+       ! state=$(_watch_load_triggered); then
+        exec {attempt_fd}>&-
+        return 4
+    fi
+    if [[ -L "$fallback_log" ]] ||
+       ! printf '\n--- Watch attempt %s: %s %s (%s) ---\n' "$attempt" "$tool" "$version" "$sha" >> "$fallback_log"; then
+        exec {attempt_fd}>&-
+        return 4
+    fi
+    if ! launch_state=$(jq -c --arg id "$run_id" --arg tool "$tool" --arg repo "$repo" --arg version "$version" \
         --arg sha "$sha" --arg directory "${directory##*/}" --arg resume "$resume" --arg timestamp "$timestamp" \
         --argjson attempt "$attempt" --argjson now "$now" --argjson isolate_source "$isolate_source" \
         --argjson admission "$watch_admission" --argjson parallel_jobs "$parallel_jobs" \
         --argjson prerelease "$prerelease" --argjson draft "$draft" '
         del(.pending[$id]) | .runs[$id] = $timestamp | .last_check = $timestamp |
         .attempts[$id] = {attempt:$attempt,attempt_id:$directory,tool:$tool,repo:$repo,version:$version,
-            head_sha:$sha,status:"running",started_epoch:$now,next_retry_at:null,resume_run_id:$resume,
+            head_sha:$sha,status:"starting",started_epoch:$now,next_retry_at:null,resume_run_id:$resume,
             isolate_source:$isolate_source,watch_admission:$admission,parallel_jobs:$parallel_jobs,
             prerelease_requested:$prerelease,draft_requested:$draft}
-    ' <<< "$state") || return 4
-    _watch_save_triggered "$state" || return 4
-    local fallback_log="$_WATCH_STATE_DIR/fallback-${run_id}.log"
-    [[ ! -L "$fallback_log" ]] || return 4
-    printf '\n--- Watch attempt %s: %s %s (%s) ---\n' "$attempt" "$tool" "$version" "$sha" >> "$fallback_log" || return 4
-    if [[ "${DSR_NOTIFY_ENABLED:-false}" == true ]]; then
-        notify_event "watch.fallback_started" "info" \
-            "Fallback started" \
-            "Repo $repo run $run_id fallback started (attempt $attempt)" \
-            "$run_id:$attempt" || true
+    ' <<< "$state") || ! _watch_save_triggered "$launch_state"; then
+        exec {attempt_fd}>&-
+        return 4
+    fi
+    # Supervisor loss need not deliver a signal. Check its authenticated
+    # lifetime at the fork boundary, after every preparation step. No worker
+    # exists on this refusal path, so restoring the prior journal is safe.
+    if [[ -n "${DSR_WATCH_DAEMON_LIFETIME_FD:-}" ]] &&
+       ! python3 "$SCRIPT_DIR/src/watch_daemon.py" alive; then
+        _watch_save_triggered "$state" || launch_status=4
+        exec {attempt_fd}>&-
+        return "$launch_status"
     fi
     (
         # Close in the background supervisor too, before invoking the worker
@@ -2636,8 +2660,47 @@ _watch_launch_attempt() (
         _watch_daemon_close_channels
         _watch_run_attempt "$run_id" "$attempt" "$directory" "$tool" "$version" "$sha" "$output" "$resume" "$attempt_fd" "$isolate_source" "$watch_admission" "$parallel_jobs" "$prerelease" "$draft"
     ) >> "$fallback_log" 2>&1 &
-    log_info "Fallback started (PID: $!, attempt: $attempt, log: $fallback_log)"
-)
+    worker_pid=$!
+    exec {attempt_fd}>&-
+    # The child now owns its lease independently. Never restore the old
+    # journal after this point, even if this update or the watcher is lost.
+    # A retained "starting" record still counts its live lease and reconciles
+    # only through the worker's verified completion, exactly like "running".
+    launch_state=$(jq -c --arg id "$run_id" '.attempts[$id].status = "running"' <<< "$launch_state") || return 4
+    _watch_save_triggered "$launch_state" || return 4
+    log_info "Fallback started (PID: $worker_pid, attempt: $attempt, log: $fallback_log)"
+}
+
+# A notification is an observation-side effect until an independent fallback
+# worker exists. Keep daemon delivery descendants under the same stop/supervisor
+# lifetime as polling, while preserving best-effort channel failures and logs.
+_watch_notify_event() {
+    if [[ "${daemon_worker:-false}" != true ]]; then
+        notify_event "$@" || true
+        return 0
+    fi
+    local delivery_output delivery_status=0
+    delivery_output=$(mktemp "$_WATCH_STATE_DIR/watch-daemon/.notification.XXXXXXXX") || return 4
+    BASH_ENV='' ENV='' DSR_CONFIG_DIR="$DSR_CONFIG_DIR" DSR_CONFIG_FILE="$DSR_CONFIG_FILE" \
+        DSR_STATE_DIR="$DSR_STATE_DIR" DSR_CACHE_DIR="$DSR_CACHE_DIR" \
+        DSR_REPOS_FILE="$DSR_REPOS_FILE" DSR_HOSTS_FILE="$DSR_HOSTS_FILE" \
+        _watch_daemon_probe "$delivery_output" 0 bash -c '
+        exec 2>&1
+        module_dir=$1
+        shift
+        for module in guardrails logging config secrets notify; do
+            source "$module_dir/$module.sh" || exit 3
+        done
+        notify_event "$@"
+    ' dsr-watch-notification "$SCRIPT_DIR/src" "$@" || delivery_status=$?
+    cat -- "$delivery_output" >&2 || { rm -f -- "$delivery_output"; return 4; }
+    rm -f -- "$delivery_output"
+    if _watch_interrupted_exit "$delivery_status"; then
+        log_error "Watcher notification interrupted"
+        return 5
+    fi
+    return 0
+}
 
 # Calculate jittered sleep interval
 _watch_jittered_sleep() {
@@ -3271,10 +3334,10 @@ _watch_iteration() {
             log_warn "Throttled run detected: $run_id ($repo)"
         fi
         if ! $dry_run && [[ "$retry_reason" != upstream_failure && "${DSR_NOTIFY_ENABLED:-false}" == "true" ]]; then
-            notify_event "watch.throttled" "warn" \
+            _watch_notify_event "watch.throttled" "warn" \
                 "Throttle detected" \
                 "Repo $repo run $run_id exceeded threshold" \
-                "$run_id" || true
+                "$run_id" || return $?
         fi
 
         # The dsr tool configured for this repository, and the release

@@ -165,6 +165,20 @@ if command == "check":
     if (case / "halt").exists(): raise SystemExit(5)
     value = json.loads((case / "check.json").read_text())
     print(json.dumps(value)); raise SystemExit(1 if value["details"]["throttled"] else 0)
+if command == "webhook": raise SystemExit(0)
+if command in ("notification", "notification-apple"):
+    title = args[0] if command == "notification" else args[-1].rsplit(' with title "', 1)[-1][:-1]
+    stage = {"Throttle detected": "throttled", "Fallback started": "started"}.get(title, "")
+    if stage and os.environ.get("DSR_WATCH_TEST_NOTIFICATION") == stage:
+        heartbeat = case / "notification.heartbeat"
+        child = subprocess.Popen([sys.executable, "-c", "import pathlib,sys,time\np=pathlib.Path(sys.argv[1]); end=time.monotonic()+35\nwhile time.monotonic()<end and not (p.parent/'notification.release').exists():\n p.write_text(str(time.time_ns())); time.sleep(0.04)", str(heartbeat)])
+        (case / "notification.descendant").write_text(str(child.pid))
+        deadline = time.monotonic() + 35
+        while not (case / "notification.release").exists():
+            if time.monotonic() > deadline: raise SystemExit(98)
+            time.sleep(0.04)
+        child.wait(timeout=3)
+    raise SystemExit(int(os.environ.get("DSR_WATCH_TEST_NOTIFICATION_STATUS", "0")))
 if command == "fallback":
     (case / "fallback.started").write_text(json.dumps({"pid": os.getpid(), "args": args}))
     def stopped(number, frame):
@@ -204,6 +218,11 @@ python3 "${DSR_WATCH_TEST_CASE%/*}/fixture/boundary.py" watch "$@" || exit
 source "$DSR_WATCH_TEST_ROOT/dsr" "$@"
 ''')
 driver.chmod(0o755)
+for executable, command in (("notify-send", "notification"), ("osascript", "notification-apple"), ("curl", "webhook")):
+    (fixture / executable).write_text(
+        '#!/usr/bin/env bash\nexec python3 "${DSR_WATCH_TEST_CASE%/*}/fixture/boundary.py" '
+        + command + ' "$@"\n')
+    (fixture / executable).chmod(0o755)
 (fixture / "gh").write_text(r'''#!/usr/bin/env python3
 import json, os, signal, subprocess, sys, time
 from pathlib import Path
@@ -566,6 +585,185 @@ try:
           read_json(state_dir(recovery) / "triggered.json", {}).get("attempts", {}).get("12345", {}).get(
               "watch_admission", {}).get("reason") == "upstream_failure")
 
+    # A daemon must own notification delivery until release-worker admission.
+    # Desktop and HTTP endpoints above are local fixtures; no message leaves
+    # this test, while real delivery guards, descendants and locks execute.
+    for ending in ("stop", "supervisor-loss"):
+        notification = new_case("notification-throttled-" + ending, throttled=True)
+        retained = retain_pending(notification)
+        result = call(notification, "--daemon", "--interval", "10", "--auto-fallback", "--notify", "desktop",
+                      extra={"DSR_WATCH_TEST_NOTIFICATION": "throttled", "DSR_NOTIFY_TIMEOUT": "30"})
+        envelope(ending + " daemon with blocked throttle notification", result, 0)
+        if result["rc"] == 0: live.append(notification)
+        reached = wait_for(lambda: (notification / "notification.heartbeat").exists(), timeout=7)
+        check(ending + " reaches a real notification descendant before release admission", reached)
+        if not reached: continue
+        descendant = int((notification / "notification.descendant").read_text())
+        if ending == "stop":
+            stopped = stop(notification)
+            details = envelope("stop blocked throttle notification", stopped, 0)
+            check("notification stop does not wait for delivery timeout or forced watcher death",
+                  stopped["elapsed"] < 3 and details.get("forced") is False)
+        else:
+            authority = envelope("authenticate supervisor during notification", call(notification, "--status"), 0)
+            supervisor, watcher = authority["supervisor_pid"], authority["pid"]
+            if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+                descriptor = os.pidfd_open(supervisor)
+                try: signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+                finally: os.close(descriptor)
+            else:
+                os.kill(supervisor, signal.SIGKILL)
+            gone = wait_for(lambda: not alive(watcher), timeout=4)
+            check("supervisor loss stops the watcher during notification delivery", gone)
+            if gone and notification in live: live.remove(notification)
+        check(ending + " drains notification descendants",
+              wait_for(lambda: not alive(descendant), timeout=3))
+        heartbeat = (notification / "notification.heartbeat").read_bytes()
+        time.sleep(0.2)
+        check(ending + " freezes notification writes and releases the watcher mutex",
+              (notification / "notification.heartbeat").read_bytes() == heartbeat
+              and unlocked(state_dir(notification) / "watch.lock"))
+        check(ending + " cannot spend a pending attempt or start fallback during notification cancellation",
+              (state_dir(notification) / "triggered.json").read_bytes() == retained
+              and not records(notification, "fallback")
+              and not (state_dir(notification) / "watch-attempts").exists())
+        (notification / "notification.release").write_text("complete\n")
+
+    for ending in ("stop", "supervisor-loss"):
+        worker = new_case("notification-worker-" + ending, throttled=True)
+        result = call(worker, "--daemon", "--interval", "10", "--auto-fallback", "--notify", "desktop",
+                      extra={"DSR_WATCH_TEST_NOTIFICATION": "started", "DSR_NOTIFY_TIMEOUT": "30"})
+        envelope(ending + " daemon with blocked started notification", result, 0)
+        if result["rc"] == 0: live.append(worker)
+        reached = wait_for(lambda: (worker / "notification.heartbeat").exists(), timeout=7)
+        check(ending + " reaches the worker's real notification descendant", reached)
+        if not reached: continue
+        descendant = int((worker / "notification.descendant").read_text())
+        launched = wait_for(lambda: (worker / "fallback.started").exists(), timeout=3)
+        check("a slow started notification does not delay the actual fallback child", launched)
+        invocation = read_json(worker / "fallback.started", {})
+        if ending == "stop":
+            stopped = stop(worker)
+            details = envelope("stop while worker notification waits", stopped, 0)
+            check("worker notification does not delay daemon stop or require forced death",
+                  stopped["elapsed"] < 3 and details.get("forced") is False)
+        else:
+            authority = envelope("authenticate supervisor while worker notifies", call(worker, "--status"), 0)
+            supervisor, watcher = authority["supervisor_pid"], authority["pid"]
+            if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+                descriptor = os.pidfd_open(supervisor)
+                try: signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+                finally: os.close(descriptor)
+            else:
+                os.kill(supervisor, signal.SIGKILL)
+            gone = wait_for(lambda: not alive(watcher) and unlocked(state_dir(worker) / "watch.lock"), timeout=4)
+            check("supervisor loss stops monitoring while the admitted worker notifies", gone)
+            if gone and worker in live: live.remove(worker)
+        leases = list((state_dir(worker) / "watch-attempts").glob("*/active.lock"))
+        check(ending + " preserves the already launched fallback and its notification",
+              launched and alive(invocation.get("pid")) and alive(descendant)
+              and len(leases) == 1 and not unlocked(leases[0])
+              and unlocked(state_dir(worker) / "watch.lock")
+              and not (worker / "fallback.signalled").exists())
+
+        # Simulate losing only the watcher's post-fork promotion. A starting
+        # record is still owned by the real live worker, not free capacity.
+        journal_path = state_dir(worker) / "triggered.json"
+        journal = read_json(journal_path, {})
+        attempt = journal.get("attempts", {}).get("12345")
+        if attempt is not None:
+            attempt["status"] = "starting"
+            journal_path.write_text(json.dumps(journal) + "\n")
+            once = call(worker, "--once", "--auto-fallback", "--max-concurrent", "1")
+            check("a surviving starting worker still occupies its admission slot",
+                  once["rc"] == 0 and (once["document"] or {}).get("details", {}).get("active_attempts") == 1
+                  and len(records(worker, "fallback")) == 1
+                  and read_json(journal_path, {}).get("attempts", {}).get("12345", {}).get("status") == "starting")
+
+        (worker / "notification.release").write_text("complete\n")
+        (worker / "fallback.release").write_text("complete\n")
+        check(ending + " admitted fallback finishes normally after notification release",
+              wait_for(lambda: (worker / "fallback.finished").exists(), timeout=7)
+              and not (worker / "fallback.signalled").exists())
+        check(ending + " completed worker drains its notification and releases its lease",
+              wait_for(lambda: not alive(descendant) and all(unlocked(path) for path in leases), timeout=5))
+        (worker / "check.json").write_text('{"details":{"throttled":[]}}\n')
+        once = call(worker, "--once")
+        check("the retained starting record reconciles only from its real successful completion",
+              once["rc"] == 0 and read_json(journal_path, {}).get("attempts", {}).get("12345", {}).get("status") == "succeeded"
+              and len(records(worker, "fallback")) == 1)
+
+    orphan = new_case("starting-without-worker", throttled=True)
+    retain_pending(orphan)
+    orphan_record = dict(read_json(state_dir(orphan) / "triggered.json")["pending"]["12345"],
+                         attempt=1, status="starting", started_epoch=1, next_retry_at=None,
+                         attempt_id="12345.NoChild1", resume_run_id="")
+    orphan_directory = state_dir(orphan) / "watch-attempts" / orphan_record["attempt_id"]
+    orphan_directory.mkdir(parents=True)
+    (orphan_directory / "active.lock").touch()
+    (state_dir(orphan) / "triggered.json").write_text(json.dumps({"schema_version": 2,
+        "runs": {"12345": "2000-01-01T00:00:00Z"}, "attempts": {"12345": orphan_record},
+        "pending": {}, "last_check": None}) + "\n")
+    once = call(orphan, "--once", "--auto-fallback", "--retry-delay", "1")
+    orphan_saved = read_json(state_dir(orphan) / "triggered.json", {}).get("attempts", {}).get("12345", {})
+    check("a starting record without a worker or completion is blocked instead of retried",
+          once["rc"] == 0 and orphan_saved.get("status") == "blocked"
+          and orphan_saved.get("next_retry_at") is None and not records(orphan, "fallback"))
+
+    configured = new_case("configured-notifications", throttled=True)
+    sensitive_name = "ghp_" + "A" * 36
+    configured_repo = "example/" + sensitive_name
+    configured_run = read_json(configured / "check.json")
+    configured_run["details"]["throttled"][0]["repo"] = configured_repo
+    (configured / "check.json").write_text(json.dumps(configured_run) + "\n")
+    (configured / "config/repos.d/ntm.yaml").write_text(
+        "tool_name: ntm\nrepo: " + configured_repo + "\nworkflow: .github/workflows/release.yml\n")
+    selected_config = configured / "notification-config.yaml"
+    webhooks = ("https://hooks.slack.com/services/fixture/controlled/delivery",
+                "https://discord.com/api/webhooks/12345/controlled_delivery")
+    selected_config.write_text("threshold_seconds: 600\nnotifications:\n  slack_webhook: "
+                              + webhooks[0] + "\n  discord_webhook: " + webhooks[1] + "\n")
+    result = call(configured, "--daemon", "--interval", "10", "--tool", "ntm", "--notify", "slack,discord",
+                  extra={"DSR_CONFIG_FILE": str(selected_config), "DSR_SLACK_WEBHOOK": "", "DSR_DISCORD_WEBHOOK": ""})
+    envelope("configured daemon notifications startup", result, 0)
+    if result["rc"] == 0: live.append(configured)
+    delivered = wait_for(lambda: len(records(configured, "webhook")) == 2, timeout=7)
+    check("managed notification child resolves both webhooks from the selected configuration", delivered
+          and {entry["args"][-1] for entry in records(configured, "webhook")} == set(webhooks))
+    payloads = [entry["args"][entry["args"].index("--data") + 1] for entry in records(configured, "webhook")]
+    check("managed notification child preserves secret redaction before local delivery",
+          len(payloads) == 2 and all(sensitive_name not in payload and "***" in payload for payload in payloads))
+    envelope("stop after configured local notification delivery", stop(configured), 0)
+
+    failed_delivery = new_case("notification-failure", throttled=True)
+    (failed_delivery / "fallback.release").write_text("complete\n")
+    result = call(failed_delivery, "--daemon", "--interval", "10", "--auto-fallback", "--notify", "desktop",
+                  extra={"DSR_WATCH_TEST_NOTIFICATION_STATUS": "1"})
+    envelope("ordinary notification failure startup", result, 0)
+    if result["rc"] == 0: live.append(failed_delivery)
+    check("ordinary delivery failure does not withdraw admitted fallback",
+          wait_for(lambda: (failed_delivery / "fallback.finished").exists(), timeout=7)
+          and len(records(failed_delivery, "fallback")) == 1)
+    envelope("stop after ordinary notification failure", stop(failed_delivery), 0)
+    check("failed delivery remains eligible for notification retry",
+          not (state_dir(failed_delivery) / "notifications/sent.jsonl").exists())
+
+    refused_log = new_case("launch-log-refusal", throttled=True)
+    log_target = refused_log / "unrelated.log"
+    log_target.write_text("preserve\n")
+    (state_dir(refused_log) / "fallback-12345.log").symlink_to(log_target)
+    result = call(refused_log, "--daemon", "--interval", "10", "--auto-fallback")
+    envelope("launcher local refusal startup", result, 0)
+    if result["rc"] == 0: live.append(refused_log)
+    def refused_lease_released():
+        leases = list((state_dir(refused_log) / "watch-attempts").glob("*/active.lock"))
+        return len(leases) == 1 and unlocked(leases[0])
+    check("direct-shell launcher releases its private attempt descriptor on preparation failure",
+          wait_for(refused_lease_released, timeout=7)
+          and not records(refused_log, "fallback") and log_target.read_text() == "preserve\n"
+          and not read_json(state_dir(refused_log) / "triggered.json", {}).get("attempts"))
+    envelope("stop after local launch refusal", stop(refused_log), 0)
+
     for name in ("instance.json", "watch.log"):
         fifo = new_case("fifo-" + name.replace(".", "-"))
         daemon_dir(fifo).mkdir(mode=0o700)
@@ -581,7 +779,7 @@ try:
                   and not records(fifo, "doctor"))
 finally:
     for case in cases:
-        for marker in ("fallback.release", "doctor.release", "check.release", "recovery.release"):
+        for marker in ("fallback.release", "doctor.release", "check.release", "recovery.release", "notification.release"):
             (case / marker).write_text("cleanup\n")
     for case in list(live):
         if case in owned_records:

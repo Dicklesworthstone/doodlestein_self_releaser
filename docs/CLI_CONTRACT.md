@@ -592,10 +592,22 @@ owns the actual watcher child and authenticates control requests; a recorded PID
 alone cannot authorize signalling a process. Stop and supervisor loss also drain
 retained-run recovery requests, including their credential checks, retries and
 transport descendants, before releasing watcher custody. Recovery requests use
-the same API retry and deadline policy as foreground monitoring. Stopping
-monitoring leaves existing fallback workers and their independent completion
-records intact. Foreground and one-shot watchers retain their existing dependency
-and recovery behavior.
+the same API retry and deadline policy as foreground monitoring.
+
+Notifications emitted while monitoring remain under that supervisor's lifetime.
+Their delivery descendants are drained on stop or supervisor loss, while normal
+channel failures remain best-effort. Managed delivery preserves the resolved
+configuration paths, configured webhook credentials and secret redaction.
+Fallback admission stays in the owning watcher shell and checks supervisor
+lifetime again immediately before starting its independent worker. Its journal
+records `starting` before the fork and `running` after the worker owns its lease;
+a lost response cannot turn uncertain work into an automatic retry.
+
+The worker launches the actual fallback command before sending its started
+notification. A slow channel therefore does not delay compilation. Stopping
+monitoring leaves existing fallback workers, their notifications and their
+independent completion records intact. Foreground and one-shot watchers retain
+their existing dependency and recovery behavior.
 
 `--daemon` refuses `--once` and either form of dry-run before creating daemon
 state. `--status` and `--stop` accept global output/path flags and refuse
