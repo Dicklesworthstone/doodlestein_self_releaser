@@ -2926,7 +2926,20 @@ _watch_terminal_retry_runs() {
         workflow_path=$(jq -r '(.watch_admission // .).workflow_path // ""' <<< "$record") || return 4
         _watch_configured_repo_matches "$tool" "$repo" "$run_id" "$workflow_path" || continue
         observed_status=0
-        observed=$(gh_api "repos/$repo/actions/runs/$run_id" --no-cache) || observed_status=$?
+        if [[ "${daemon_worker:-false}" == true ]]; then
+            local request_output
+            request_output=$(mktemp "$_WATCH_STATE_DIR/watch-daemon/.recovery-request.XXXXXXXX") || return 4
+            # This helper runs in the actual watcher shell in daemon mode.
+            # Its trap must own the probe controller while the adapter waits
+            # for credentials, transport, retries or an inner request deadline.
+            BASH_ENV='' ENV='' GH_MAX_RETRIES="$GH_MAX_RETRIES" GH_RETRY_DELAY="$GH_RETRY_DELAY" \
+                _watch_daemon_probe "$request_output" 0 bash -c 'gh_api "$@"' \
+                    dsr-watch-recovery "repos/$repo/actions/runs/$run_id" --no-cache || observed_status=$?
+            observed=$(cat -- "$request_output") || { rm -f -- "$request_output"; return 4; }
+            rm -f -- "$request_output"
+        else
+            observed=$(gh_api "repos/$repo/actions/runs/$run_id" --no-cache) || observed_status=$?
+        fi
         if ((observed_status != 0)); then
             if _gh_monitoring_interrupted "$observed_status"; then
                 # Withdraw every candidate from this poll, including
@@ -3131,7 +3144,23 @@ _watch_iteration() {
         # Waiting candidates cannot launch while every slot is occupied.
         # Avoid polling each original run until fresh admission is possible.
         ((active_count < _WATCH_MAX_CONCURRENT)) || include_pending=false
-        terminal_retries=$(_watch_terminal_retry_runs "$state" "$check_output" "$now" "$include_pending") || return $?
+        if [[ "${daemon_worker:-false}" == true ]]; then
+            local recovery_output recovery_status=0
+            recovery_output=$(mktemp "$_WATCH_STATE_DIR/watch-daemon/.recovery.XXXXXXXX") || return 4
+            # A command substitution would copy cancellation custody into a
+            # shell unknown to the daemon trap and retain the watcher mutex.
+            # Keep recovery probes owned by the watcher that must drain them.
+            _watch_terminal_retry_runs "$state" "$check_output" "$now" "$include_pending" \
+                > "$recovery_output" || recovery_status=$?
+            if ((recovery_status != 0)); then
+                rm -f -- "$recovery_output"
+                return "$recovery_status"
+            fi
+            terminal_retries=$(cat -- "$recovery_output") || { rm -f -- "$recovery_output"; return 4; }
+            rm -f -- "$recovery_output"
+        else
+            terminal_retries=$(_watch_terminal_retry_runs "$state" "$check_output" "$now" "$include_pending") || return $?
+        fi
         if [[ -n "$terminal_retries" ]]; then
             throttled_runs="${throttled_runs:+$throttled_runs$'\n'}$terminal_retries"
         fi

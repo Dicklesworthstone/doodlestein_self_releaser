@@ -130,6 +130,19 @@ def new_case(label, throttled=False):
     return case
 
 
+def retain_pending(case):
+    payload = {"ref": "refs/tags/v1.2.3"}
+    digest = hashlib.sha256((json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode()).hexdigest()
+    pending = {"tool": "ntm", "repo": "example/ntm", "version": "v1.2.3", "head_sha": "1" * 40,
+        "isolate_source": True, "queued_epoch": 1, "workflow_path": ".github/workflows/release.yml",
+        "workflow_id": 17, "run_attempt": 1,
+        "workflow_event": {"event": "push", "payload": payload, "payload_sha256": digest}}
+    path = state_dir(case) / "triggered.json"
+    path.write_text(json.dumps({"schema_version": 2, "runs": {}, "attempts": {},
+        "pending": {"12345": pending}, "last_check": None}) + "\n")
+    return path.read_bytes()
+
+
 (fixture / "boundary.py").write_text(r'''#!/usr/bin/env python3
 import json, os, signal, subprocess, sys, time
 from pathlib import Path
@@ -192,7 +205,7 @@ source "$DSR_WATCH_TEST_ROOT/dsr" "$@"
 ''')
 driver.chmod(0o755)
 (fixture / "gh").write_text(r'''#!/usr/bin/env python3
-import json, os, sys
+import json, os, signal, subprocess, sys, time
 from pathlib import Path
 args = sys.argv[1:]
 case = Path(os.environ["DSR_WATCH_TEST_CASE"])
@@ -203,6 +216,21 @@ if args and args[0] == "api":
     endpoint = next((arg for arg in args[1:] if arg.startswith("repos/")), "")
     fd = os.open(case / "gh.jsonl", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     os.write(fd, (json.dumps(args) + "\n").encode()); os.close(fd)
+    if endpoint == "repos/example/ntm/actions/runs/12345":
+        if os.environ.get("DSR_WATCH_TEST_BLOCK") == "recovery":
+            heartbeat = case / "recovery.heartbeat"
+            child = subprocess.Popen([sys.executable, "-c", "import pathlib,sys,time\np=pathlib.Path(sys.argv[1]); end=time.monotonic()+30\nwhile time.monotonic()<end and not (p.parent/'recovery.release').exists():\n p.write_text(str(time.time_ns())); time.sleep(0.04)", str(heartbeat)])
+            (case / "recovery.descendant").write_text(str(child.pid))
+            deadline = time.monotonic() + 30
+            while not (case / "recovery.release").exists():
+                if time.monotonic() > deadline: raise SystemExit(98)
+                time.sleep(0.04)
+            child.wait(timeout=3)
+        if (case / "recovery.status").exists():
+            status = int((case / "recovery.status").read_text())
+            if status == 143:
+                os.kill(os.getpid(), signal.SIGTERM)
+            raise SystemExit(status)
     if endpoint.split("?")[0].endswith("/jobs"): result = {"total_count": 0, "jobs": []}
     elif endpoint == "repos/example/ntm/actions/runs/12345": result = json.loads((case / "upstream.json").read_text())
     else:
@@ -463,6 +491,81 @@ try:
               and read_json(state_dir(worker) / "triggered.json", {}).get("attempts", {}).get("12345", {}).get("status") == "succeeded")
         check(ending + " cannot replay the completed fallback", len(records(worker, "fallback")) == 1)
 
+    for ending in ("stop", "supervisor-loss"):
+        recovery = new_case("recovery-" + ending)
+        retained = retain_pending(recovery)
+        result = call(recovery, "--daemon", "--interval", "10", "--tool", "ntm", "--auto-fallback",
+                      extra={"DSR_WATCH_TEST_BLOCK": "recovery", "GH_API_TIMEOUT": "20"})
+        envelope(ending + " daemon with retained recovery", result, 0)
+        if result["rc"] == 0: live.append(recovery)
+        reached = wait_for(lambda: (recovery / "recovery.heartbeat").exists(), timeout=7)
+        check(ending + " reaches the real retained-run API descendant", reached)
+        if not reached: continue
+        descendant = int((recovery / "recovery.descendant").read_text())
+        if ending == "stop":
+            envelope("stop blocked retained-run recovery", stop(recovery), 0)
+        else:
+            authority = envelope("authenticate supervisor during recovery", call(recovery, "--status"), 0)
+            supervisor, watcher = authority["supervisor_pid"], authority["pid"]
+            if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+                descriptor = os.pidfd_open(supervisor)
+                try: signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+                finally: os.close(descriptor)
+            else:
+                os.kill(supervisor, signal.SIGKILL)
+            gone = wait_for(lambda: not alive(watcher), timeout=4)
+            check("supervisor loss stops watcher during retained recovery", gone)
+            if gone and recovery in live: live.remove(recovery)
+        check(ending + " drains retained-run API descendants",
+              wait_for(lambda: not alive(descendant), timeout=3))
+        heartbeat = (recovery / "recovery.heartbeat").read_bytes()
+        time.sleep(0.2)
+        check(ending + " prevents further recovery writes and releases the watch mutex",
+              (recovery / "recovery.heartbeat").read_bytes() == heartbeat
+              and unlocked(state_dir(recovery) / "watch.lock"))
+        check(ending + " retains pending identity without a new attempt or fallback",
+              (state_dir(recovery) / "triggered.json").read_bytes() == retained
+              and not records(recovery, "fallback")
+              and not (state_dir(recovery) / "watch-attempts").exists())
+        (recovery / "recovery.release").write_text("complete\n")
+
+    for status in (8, 143):
+        recovery = new_case("recovery-status-" + str(status))
+        retained = retain_pending(recovery)
+        (recovery / "recovery.status").write_text(str(status))
+        result = call(recovery, "--daemon", "--interval", "10", "--auto-fallback")
+        envelope("recovery API status " + str(status) + " startup", result, 0)
+        if result["rc"] == 0: live.append(recovery)
+        if status == 143:
+            check("interrupted recovery stops the daemon with the public interrupted status", wait_for(
+                lambda: read_json(daemon_dir(recovery) / "instance.json", {}).get("last_exit_code") == 5))
+            if recovery in live: live.remove(recovery)
+        else:
+            log = daemon_dir(recovery) / "watch.log"
+            check("unavailable recovery retains monitoring for a later check",
+                  wait_for(lambda: log.exists() and b"Next check in" in log.read_bytes()))
+            envelope("stop after ordinary recovery API failure", stop(recovery), 0)
+        check("API status " + str(status) + " retains pending work without starting fallback",
+              (state_dir(recovery) / "triggered.json").read_bytes() == retained
+              and not records(recovery, "fallback") and unlocked(state_dir(recovery) / "watch.lock"))
+
+    recovery = new_case("recovery-success")
+    retain_pending(recovery)
+    observed = read_json(recovery / "upstream.json")
+    observed.update(status="completed", conclusion="failure")
+    (recovery / "upstream.json").write_text(json.dumps(observed) + "\n")
+    (recovery / "fallback.release").write_text("complete\n")
+    result = call(recovery, "--daemon", "--interval", "10", "--tool", "ntm", "--auto-fallback")
+    envelope("verified upstream failure recovery startup", result, 0)
+    if result["rc"] == 0: live.append(recovery)
+    check("owned recovery probe still authorizes a valid retained fallback",
+          wait_for(lambda: (recovery / "fallback.finished").exists(), timeout=7)
+          and len(records(recovery, "fallback")) == 1)
+    envelope("stop after successful retained recovery", stop(recovery), 0)
+    check("recovered fallback keeps the original source and terminal-failure admission",
+          read_json(state_dir(recovery) / "triggered.json", {}).get("attempts", {}).get("12345", {}).get(
+              "watch_admission", {}).get("reason") == "upstream_failure")
+
     for name in ("instance.json", "watch.log"):
         fifo = new_case("fifo-" + name.replace(".", "-"))
         daemon_dir(fifo).mkdir(mode=0o700)
@@ -478,7 +581,7 @@ try:
                   and not records(fifo, "doctor"))
 finally:
     for case in cases:
-        for marker in ("fallback.release", "doctor.release", "check.release"):
+        for marker in ("fallback.release", "doctor.release", "check.release", "recovery.release"):
             (case / marker).write_text("cleanup\n")
     for case in list(live):
         if case in owned_records:

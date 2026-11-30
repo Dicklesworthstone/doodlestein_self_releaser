@@ -589,9 +589,13 @@ preflight.
 
 Daemon controls require Python 3 and Unix named pipes. A private supervisor
 owns the actual watcher child and authenticates control requests; a recorded PID
-alone cannot authorize signalling a process. Stopping monitoring leaves existing
-fallback workers and their independent completion records intact. Foreground and
-one-shot watchers retain their existing dependency and recovery behavior.
+alone cannot authorize signalling a process. Stop and supervisor loss also drain
+retained-run recovery requests, including their credential checks, retries and
+transport descendants, before releasing watcher custody. Recovery requests use
+the same API retry and deadline policy as foreground monitoring. Stopping
+monitoring leaves existing fallback workers and their independent completion
+records intact. Foreground and one-shot watchers retain their existing dependency
+and recovery behavior.
 
 `--daemon` refuses `--once` and either form of dry-run before creating daemon
 state. `--status` and `--stop` accept global output/path flags and refuse
