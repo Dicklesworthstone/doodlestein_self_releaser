@@ -892,11 +892,29 @@ _tc_bun_requirements() {
     [[ -f "$manifest" && ! -L "$manifest" ]] || return 4
     jq -ces '
         def text: type == "string" and (test("[[:cntrl:]]") | not);
-        def release: test("^[0-9]+\\.[0-9]+\\.[0-9]+$");
+        def number: "(?:0|[1-9][0-9]{0,8})";
+        def release: test("^" + number + "\\." + number + "\\." + number + "$");
+        # Bun can treat malformed ranges as an unconstrained wildcard. Admit
+        # the same bounded stable numeric grammar as the Windows installer
+        # before asking the selected compiler whether its version satisfies it.
+        def engine_range:
+            if (text | not) or length > 1024 then false
+            elif . == "" then true
+            else
+                (number + "(?:\\." + number + "){0,2}") as $numeric |
+                ("(?:[xX*]|" + number + "\\.[xX*]|" + number + "\\." + number + "\\.[xX*])") as $wildcard |
+                ("(?:[<>]=?|[=~^])?(?:" + $numeric + "|" + $wildcard + ")") as $term |
+                split("||") | all(.[]; gsub("^\\s+|\\s+$"; "") |
+                    test("^" + $numeric + " - " + $numeric + "$") or
+                    test("^" + $term + "(?: +" + $term + ")*$"))
+            end;
         if length != 1 or (.[0]|type) != "object" then error("invalid package.json") else .[0] end |
+        if .engines != null and (.engines | type) != "object"
+        then error("package.json engines must be an object") else . end |
         (.packageManager | if . == null then "" else . end) as $manager |
         (.engines.bun | if . == null then "" else . end) as $engine |
-        if ($manager|text|not) or ($engine|text|not) then error("invalid Bun compiler requirements")
+        if ($manager | text | not) or ($manager | length) > 256 or ($engine | engine_range | not)
+        then error("unsupported Bun compiler requirements: use a numeric packageManager pin and stable numeric engines.bun range")
         elif ($manager|startswith("bun@")) then
             ($manager|ltrimstr("bun@")) as $version |
             if ($version|release) then {version:$version, engine:$engine}

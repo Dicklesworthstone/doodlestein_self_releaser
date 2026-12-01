@@ -1517,12 +1517,34 @@ timeout or interruption is terminal.
 Without `--install-toolchain`, no compiler download or replacement is authorized:
 an existing incompatible compiler can still fail the source build. Global Go
 executables, homes and profiles remain untouched even when a private compiler
-is selected. For Bun and TypeScript, bootstrap consent checks the installed Bun
-against the exact `packageManager` pin and any `engines.bun` range in the
-selected dependency root's `package.json`. A matching Bun stays in use. A
-mismatch selects the checksum-verified private distribution, including when a
-workspace needs an older Bun than the one on the host. A cancelled or timed-out
-probe stops before any download.
+is selected.
+
+For Bun and TypeScript, every source build checks the installed Bun against
+the exact `packageManager` pin and any `engines.bun` range in the selected
+dependency root's `package.json`, including builds without `--install-toolchain`.
+A matching Bun stays in use. Without provisioning consent, a mismatch returns
+dependency exit 3 before installing dependencies or compiling and explains how
+to select a compatible compiler. With consent, a mismatch selects the
+checksum-verified private distribution, including when a workspace needs an
+older Bun than the host. A cancelled or timed-out probe stops before any download.
+
+The Bash installer admits the same stable numeric Bun requirement syntax as
+the Windows installer: exact or partial versions, wildcards, comparisons,
+caret/tilde ranges, space-separated intersections, `||` alternatives and numeric
+hyphen ranges. Version components cannot have leading zeroes and are limited
+to nine digits. `engines.bun` is limited to 1,024 characters and `packageManager`
+to 256. Unsupported or malformed requirements return configuration exit 4
+before any compiler probe or distribution request. This validation is needed
+because Bun can treat malformed ranges as unconstrained wildcards. Bun's own
+predicate still checks semantic compatibility after syntax admission.
+
+The generated-installer regression uses a real Bun compiler and pinned Git
+workspace, installs both executable family members, and verifies that rejected
+requirements preserve the previous installation:
+
+```bash
+bash scripts/tests/test_generated_installer_source.sh --bun-requirements-only
+```
 
 For Rust, bootstrap consent checks compiler availability, the committed
 toolchain selector and the declared minimum version of the packages that supply

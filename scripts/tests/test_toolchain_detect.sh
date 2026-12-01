@@ -1652,6 +1652,54 @@ test_bootstrap_bun_incompatible_engine() (
   [[ "$BOOT_STATUS" == 7 && ! -e "$BOOT_CASE/output/receipt.json" ]]
 )
 
+# Requirements are admitted before a private compiler request or any execution
+# of the downloaded distribution. In particular, Bun itself treats several of
+# these malformed strings as unconstrained ranges rather than reporting them.
+test_bootstrap_bun_invalid_requirement() (
+  local mode="$1" manifest
+  bootstrap_fixture || return 1
+  case "$mode" in
+    word) manifest='{"engines":{"bun":"not-a-range"}}' ;;
+    operator) manifest='{"engines":{"bun":"^"}}' ;;
+    reversed-operator) manifest='{"engines":{"bun":"=>1.2.0"}}' ;;
+    empty-clause) manifest='{"engines":{"bun":"^1.2.0 ||"}}' ;;
+    blank) manifest='{"engines":{"bun":"   "}}' ;;
+    control) manifest='{"engines":{"bun":">=1.2.0\n<2.0.0"}}' ;;
+    prerelease) manifest='{"engines":{"bun":"1.2.3-canary.1"}}' ;;
+    leading-zero) manifest='{"packageManager":"bun@01.2.3"}' ;;
+    oversized-number) manifest='{"packageManager":"bun@1000000000.2.3"}' ;;
+    engines-type) manifest='{"engines":[]}' ;;
+    range-type) manifest='{"engines":{"bun":true}}' ;;
+    manager-type) manifest='{"packageManager":true}' ;;
+    long-range) manifest=$(jq -nc '{engines:{bun:("*" * 1025)}}') || return 1 ;;
+    long-manager) manifest=$(jq -nc '{packageManager:("x" * 257)}') || return 1 ;;
+    *) return 1 ;;
+  esac
+  printf '%s\n' "$manifest" > "$BOOT_CASE/tree/package.json" || return 1
+  bootstrap_run bun
+  [[ "$BOOT_STATUS" == 4 && ! -e "$BOOT_CASE/requests" && ! -e "$BOOT_CASE/executed" &&
+     ! -e "$BOOT_CASE/output/receipt.json" && ! -s "$BOOT_CASE/result.json" ]]
+)
+
+test_bootstrap_bun_supported_requirements() (
+  local tree range requirements
+  tree=$(mktemp -d "$TEMP_DIR/bun-ranges.XXXXXXXX") || return 1
+  for range in '' '*' 'x' 'X' '1' '1.2' '1.2.3' '1.x' '1.2.X' '=1.2.3' '^1.2.0' \
+      '~1.2' '>=1.2.0 <2.0.0' '1.2.0 - 1.2.99' '  ^1.2.0 || ^2.0.0  '; do
+    jq -nc --arg range "$range" '{packageManager:"bun@1.2.3",engines:{bun:$range}}' \
+      > "$tree/package.json" || return 1
+    requirements=$(_tc_bun_requirements "$tree") || return 1
+    jq -e --arg range "$range" '.version == "1.2.3" and .engine == $range' \
+      <<< "$requirements" >/dev/null || return 1
+  done
+  printf '%s\n' '{"packageManager":"npm@10.0.0","engines":{"bun":"1.2.3"}}' > "$tree/package.json"
+  requirements=$(_tc_bun_requirements "$tree") || return 1
+  jq -e '.version == "1.2.3" and .engine == "1.2.3"' <<< "$requirements" >/dev/null || return 1
+  printf '%s\n' '{"packageManager":null,"engines":null}' > "$tree/package.json"
+  requirements=$(_tc_bun_requirements "$tree") || return 1
+  jq -e '.version == "" and .engine == ""' <<< "$requirements" >/dev/null
+)
+
 # Exercise the bounded compiler selection used by Bun and TypeScript installers.
 # The private distribution and HTTP transport come from bootstrap_fixture.
 test_bootstrap_bun_installed() (
@@ -1667,12 +1715,13 @@ printf '%s\n' "$1" >> "$BOOT_CASE/probe-calls"
 case "$1" in
   --version)
     case "$BOOT_BUN_CASE" in
-      wrong-pin) echo 1.2.9 ;;
+      wrong-pin|no-consent-wrong-pin) echo 1.2.9 ;;
       interrupted) exit 143 ;;
       timeout) sleep 20 ;;
       *) echo 1.2.3 ;;
     esac ;;
-  --eval) [[ "$DSR_BOOTSTRAP_BUN_RANGE" == '^1.2.0' && "$BOOT_BUN_CASE" != wrong-range ]] ;;
+  --eval) [[ "$DSR_BOOTSTRAP_BUN_RANGE" == '^1.2.0' &&
+             "$BOOT_BUN_CASE" != wrong-range && "$BOOT_BUN_CASE" != no-consent-wrong-range ]] ;;
   *) exit 90 ;;
 esac
 BUN
@@ -1681,10 +1730,12 @@ BUN
   original_path="$PATH"
   _ISB_INSTALL_TOOLCHAIN=true
   local timeout=10
+  [[ "$mode" != no-consent* ]] || _ISB_INSTALL_TOOLCHAIN=false
   case "$mode" in
-    no-consent) _ISB_INSTALL_TOOLCHAIN=false ;;
     timeout) timeout=1 ;;
-    invalid) printf '%s\n' '{"packageManager":"bun@"}' > "$BOOT_CASE/tree/package.json" ;;
+    invalid|no-consent-invalid) printf '%s\n' '{"packageManager":"bun@"}' > "$BOOT_CASE/tree/package.json" ;;
+    invalid-range|no-consent-invalid-range)
+      printf '%s\n' '{"packageManager":"bun@1.2.3","engines":{"bun":"not-a-range"}}' > "$BOOT_CASE/tree/package.json" ;;
   esac
   _isb_prepare_toolchain "$language" "$BOOT_CASE/tree" "$BOOT_CASE/build" "$timeout" \
     > "$BOOT_CASE/out" 2> "$BOOT_CASE/log" || status=$?
@@ -1692,15 +1743,17 @@ BUN
     wrong-pin|wrong-range)
       [[ "$status" == 0 && "$(command -v bun)" == "$BOOT_ROOT/bun/bin/bun" ]] &&
         jq -e '.version == "1.2.3" and .language == "bun"' "$BOOT_ROOT/receipt.json" >/dev/null ;;
-    compatible)
+    compatible|no-consent)
       [[ "$status" == 0 && "$PATH" == "$original_path" && ! -e "$BOOT_CASE/requests" && ! -e "$BOOT_ROOT" ]] &&
         grep -Fxq -- --eval "$BOOT_CASE/probe-calls" ;;
-    invalid)
+    invalid|invalid-range|no-consent-invalid|no-consent-invalid-range)
       [[ "$status" == 4 && ! -e "$BOOT_CASE/probe-calls" && ! -e "$BOOT_CASE/requests" && ! -e "$BOOT_ROOT" ]] ;;
     interrupted|timeout)
       [[ "$status" == 5 && ! -e "$BOOT_CASE/requests" && ! -e "$BOOT_ROOT" ]] ;;
-    no-consent)
-      [[ "$status" == 0 && ! -e "$BOOT_CASE/probe-calls" && ! -e "$BOOT_CASE/requests" && ! -e "$BOOT_ROOT" ]] ;;
+    no-consent-wrong-pin|no-consent-wrong-range)
+      [[ "$status" == 3 && "$PATH" == "$original_path" && -e "$BOOT_CASE/probe-calls" &&
+         ! -e "$BOOT_CASE/requests" && ! -e "$BOOT_ROOT" ]] &&
+        grep -Fq -- '--install-toolchain' "$BOOT_CASE/log" ;;
   esac
 )
 
@@ -1866,13 +1919,24 @@ main() {
   run_test "bootstrap_bun_pinned" test_bootstrap_bun_pinned
   run_test "bootstrap_bun_bad_hash" test_bootstrap_bun_bad_hash
   run_test "bootstrap_bun_incompatible_engine" test_bootstrap_bun_incompatible_engine
+  run_test "bootstrap_bun_supported_requirements" test_bootstrap_bun_supported_requirements
+  local requirement
+  for requirement in word operator reversed-operator empty-clause blank control prerelease leading-zero \
+      oversized-number engines-type range-type manager-type long-range long-manager; do
+    run_test "bootstrap_bun_invalid_$requirement" test_bootstrap_bun_invalid_requirement "$requirement"
+  done
   run_test "bootstrap_bun_installed_compatible" test_bootstrap_bun_installed compatible bun
   run_test "bootstrap_bun_installed_wrong_pin" test_bootstrap_bun_installed wrong-pin bun
   run_test "bootstrap_bun_installed_wrong_range" test_bootstrap_bun_installed wrong-range typescript
   run_test "bootstrap_bun_installed_invalid_pin" test_bootstrap_bun_installed invalid bun
+  run_test "bootstrap_bun_installed_invalid_range" test_bootstrap_bun_installed invalid-range typescript
   run_test "bootstrap_bun_installed_interrupted" test_bootstrap_bun_installed interrupted bun
   run_test "bootstrap_bun_installed_timeout" test_bootstrap_bun_installed timeout bun
   run_test "bootstrap_bun_installed_no_consent" test_bootstrap_bun_installed no-consent bun
+  run_test "bootstrap_bun_installed_no_consent_wrong_pin" test_bootstrap_bun_installed no-consent-wrong-pin bun
+  run_test "bootstrap_bun_installed_no_consent_wrong_range" test_bootstrap_bun_installed no-consent-wrong-range typescript
+  run_test "bootstrap_bun_installed_no_consent_invalid_pin" test_bootstrap_bun_installed no-consent-invalid bun
+  run_test "bootstrap_bun_installed_no_consent_invalid_range" test_bootstrap_bun_installed no-consent-invalid-range typescript
 
   teardown
 

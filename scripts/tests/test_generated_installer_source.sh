@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Exercise the generated installer and embedded source engine together.
-# Git checkout/tag peeling and Go compilation are real. Only release HTTP
+# Git checkout/tag peeling and Go/Bun compilation are real. Only release HTTP
 # transports, compiler distribution delivery and selected command failures are
 # fixtures; no network is used. Existing bootstrap controls delegate to real
 # Go; workspace bootstrap controls extract and run the genuine distribution.
@@ -11,8 +11,8 @@ TEST_MODE="${1:-}"
 [[ $# -eq 0 || ( $# -eq 1 && ( "$TEST_MODE" == --go-workspace-bootstrap-only ||
     "$TEST_MODE" == --libc-source-fallback-only || "$TEST_MODE" == --acquisition-fallback-only ||
     "$TEST_MODE" == --github-timeout-only || "$TEST_MODE" == --source-verification-timeout-only ||
-    "$TEST_MODE" == --go-module-subdir-only ) ) ]] || {
-    printf 'Usage: %s [--go-workspace-bootstrap-only|--go-module-subdir-only|--libc-source-fallback-only|--acquisition-fallback-only|--github-timeout-only|--source-verification-timeout-only]\n' "$0" >&2
+    "$TEST_MODE" == --go-module-subdir-only || "$TEST_MODE" == --bun-requirements-only ) ) ]] || {
+    printf 'Usage: %s [--go-workspace-bootstrap-only|--go-module-subdir-only|--bun-requirements-only|--libc-source-fallback-only|--acquisition-fallback-only|--github-timeout-only|--source-verification-timeout-only]\n' "$0" >&2
     exit 4
 }
 for dependency in git jq go tar; do
@@ -441,6 +441,125 @@ workspace_binary_receipt() {
         [.source.binaries[] | select(.name == $name and .sha256 == $digest and (has("path") | not))] | length == 1
     ' "$CASE/out.json" >/dev/null
 }
+
+# Exercise the public generator, pinned Git acquisition, real frozen workspace
+# installation and actual executable replacement. Only the existing transport
+# adapters are fixtures; the Bun compiler and its version predicate are genuine.
+test_bun_compiler_requirements() (
+    local passed=0 failed=0 dependency version source="$TEMP/bun-source" pin mode tag index=0
+    local manager engine original_app original_helper name
+    for dependency in bun yq; do
+        if ! command -v "$dependency" >/dev/null; then
+            printf 'SKIP: Bun requirement integration needs %s\n' "$dependency"
+            [[ "$TEST_MODE" != --bun-requirements-only ]]
+            return $?
+        fi
+    done
+    export BUN_REAL
+    BUN_REAL=$(command -v bun) || return 1
+    version=$("$BUN_REAL" --version) || return 1
+    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    export GIT_CONFIG_GLOBAL="$TEMP/bun-gitconfig"
+    local config="$TEMP/bun-config" _IG_OUTPUT_DIR="$TEMP/bun-installers"
+    mkdir -p "$source/lib" "$config/repos.d" || return 1
+    "$GIT_REAL" init -q -b main "$source" || return 1
+    "$GIT_REAL" -C "$source" config user.name 'DSR test' || return 1
+    "$GIT_REAL" -C "$source" config user.email 'test@example.invalid' || return 1
+    "$GIT_REAL" config --file "$GIT_CONFIG_GLOBAL" \
+        url."file://$source".insteadOf https://github.com/example/bun-app.git || return 1
+    printf '%s\n' '{"name":"pinned-message","version":"1.0.0","main":"index.ts"}' > "$source/lib/package.json"
+    printf '%s\n' 'export const message = "pinned-bun-requirements";' > "$source/lib/index.ts"
+    for name in app helper; do
+        printf 'import {message} from "pinned-message"; console.log("%s:" + message);\n' "$name" > "$source/$name.ts"
+        # Source immutability is checked separately. Keep bin entrypoints
+        # executable in this fixture so compiler selection does not rely on
+        # whether a particular Bun release chmods its workspace bin links.
+        chmod 755 "$source/$name.ts" || return 1
+    done
+    printf 'node_modules/\n' > "$source/.gitignore"
+    jq -nc --arg version "$version" '
+        {name:"bun-requirements-fixture",private:true,packageManager:("bun@" + $version),
+         engines:{bun:"*"},workspaces:["lib"],dependencies:{"pinned-message":"workspace:*"},
+         bin:{app:"app.ts",helper:"helper.ts"}}
+    ' > "$source/package.json" || return 1
+    (cd "$source" && "$BUN_REAL" install --lockfile-only) > "$TEMP/bun-lock.log" 2>&1 || return 1
+    [[ -f "$source/bun.lock" || -f "$source/bun.lockb" ]] || return 1
+    cat > "$config/repos.d/bun-app.yaml" <<'YAML'
+tool_name: bun-app
+repo: example/bun-app
+binary_name: app
+language: typescript
+workspace_binaries: [app, helper]
+artifact_naming: '${name}-${version}-${os}-${arch}'
+YAML
+    INSTALLER=$(install_gen_create bun-app --config-dir "$config") || return 1
+    bash -n "$INSTALLER" || return 1
+    cat > "$TEMP/bin/bun" <<'BUN'
+#!/usr/bin/env bash
+printf 'bun %s\n' "$*" >> "$CALLS"
+exec "$BUN_REAL" "$@"
+BUN
+    chmod +x "$TEMP/bin/bun" || return 1
+    for mode in compatible compatible-optin pin-conflict range-conflict malformed malformed-optin; do
+        manager="bun@$version"; engine='*'
+        case "$mode" in
+            pin-conflict) manager=bun@0.0.0 ;;
+            range-conflict) engine='<0.0.0' ;;
+            malformed|malformed-optin) engine=not-a-range ;;
+        esac
+        jq --arg manager "$manager" --arg engine "$engine" \
+            '.packageManager=$manager | .engines.bun=$engine' "$source/package.json" \
+            > "$TEMP/bun-manifest.json" || return 1
+        cp "$TEMP/bun-manifest.json" "$source/package.json" || return 1
+        "$GIT_REAL" -C "$source" add . || return 1
+        "$GIT_REAL" -C "$source" commit -qm "Bun requirement $mode" --allow-empty || return 1
+        pin=$("$GIT_REAL" -C "$source" rev-parse HEAD) || return 1
+        index=$((index + 1)); tag="v1.0.$index"
+        "$GIT_REAL" -C "$source" tag "$tag" || return 1
+        CASE="$TEMP/results/bun-$mode"
+        mkdir -p "$CASE/install" || return 1
+        for name in app helper; do
+            printf '#!/usr/bin/env bash\nprintf "previous-%s\\n"\n' "$name" > "$CASE/install/$name"
+            chmod 755 "$CASE/install/$name" || return 1
+        done
+        original_app=$(_isb_sha256 "$CASE/install/app") || return 1
+        original_helper=$(_isb_sha256 "$CASE/install/helper") || return 1
+        local -a options=(--from-source --version "$tag" --yes --source-timeout 60)
+        [[ "$mode" != *-optin ]] || options+=(--install-toolchain)
+        run_case "bun-$mode" discovery-fail "${options[@]}"
+        check "$mode never acquires an unneeded or unconsented compiler" no_http
+        if [[ "$mode" == compatible* ]]; then
+            check "$mode completes the public source installation" equal "$status" 0
+            check "$mode runs the real primary built from the pinned workspace" workspace_binary_runs \
+                "$CASE/install/app" app:pinned-bun-requirements
+            check "$mode runs the real companion built from the same workspace" workspace_binary_runs \
+                "$CASE/install/helper" helper:pinned-bun-requirements
+            check "$mode binds both installed executables to source receipts" jq -e --arg pin "$pin" '
+                [.binaries[].name] == ["app","helper"] and .source.source_commit == $pin and
+                .source.repository == "example/bun-app" and (.source | has("toolchain") | not)
+            ' "$CASE/out.json"
+            check "$mode binds the installed primary bytes" workspace_binary_receipt app
+            check "$mode binds the installed companion bytes" workspace_binary_receipt helper
+        else
+            local expected=3
+            [[ "$mode" != malformed* ]] || expected=4
+            check "$mode refuses before dependency installation or compilation" equal "$status" "$expected"
+            check "$mode never invokes dependency installation or compilation" bash -c \
+                '! grep -Eq "^bun (install|build) " "$1"' _ "$CALLS"
+            check "$mode preserves the previous primary" equal "$original_app" "$(_isb_sha256 "$CASE/install/app")"
+            check "$mode preserves the previous companion" equal "$original_helper" "$(_isb_sha256 "$CASE/install/helper")"
+            check "$mode reports an error instead of a successful install" error_json
+            if [[ "$mode" == malformed* ]]; then
+                check "$mode rejects malformed requirements before probing the compiler" bash -c \
+                    '! grep -q "^bun " "$1"' _ "$CALLS"
+            else
+                check "$mode explains the explicit compiler provisioning option" grep -Fq -- '--install-toolchain' "$CASE/err"
+            fi
+        fi
+    done
+    printf 'Generated Bun requirements: %s passed, %s failed\n' "$passed" "$failed"
+    [[ "$failed" == 0 ]]
+)
 
 test_go_module_subdir() (
     local passed=0 failed=0 source="$TEMP/module-source" pin hash
@@ -1166,6 +1285,11 @@ fi
 
 if [[ "$TEST_MODE" == --go-module-subdir-only ]]; then
     test_go_module_subdir
+    exit $?
+fi
+
+if [[ "$TEST_MODE" == --bun-requirements-only ]]; then
+    test_bun_compiler_requirements
     exit $?
 fi
 
