@@ -1207,9 +1207,13 @@ _act_release_tree_file_metadata() {
     local repo_path="$1"
     local revision="$2"
     local include="$3"
-    local tree_entry tree_metadata tree_mode tree_type tree_object tree_path
+    local tree_entry tree_metadata tree_mode tree_type tree_object tree_path tree_status=0
 
-    tree_entry=$(_act_strict_git -C "$repo_path" ls-tree -r --full-tree "$revision" -- "$include" 2>/dev/null) || return 7
+    tree_entry=$(_act_strict_git -C "$repo_path" ls-tree -r --full-tree "$revision" -- "$include" 2>/dev/null) || tree_status=$?
+    if [[ "$tree_status" -ne 0 ]]; then
+        _act_artifact_transfer_interrupted "$tree_status" && return "$tree_status"
+        return 7
+    fi
     [[ -n "$tree_entry" && "$tree_entry" != *$'\n'* ]] || return 7
     IFS=$'\t' read -r tree_metadata tree_path <<< "$tree_entry"
     read -r tree_mode tree_type tree_object <<< "$tree_metadata"
@@ -1226,7 +1230,7 @@ _act_stage_git_blob_exclusive() {
     local mode="$4"
 
     (
-        local descriptor_identity path_identity staged_object_id
+        local descriptor_identity path_identity staged_object_id operation_status=0
         set -C
         umask 077
         exec 9> "$destination" || exit 4
@@ -1234,11 +1238,19 @@ _act_stage_git_blob_exclusive() {
         path_identity=$(_act_file_identity "$destination") || exit 4
         [[ "$descriptor_identity" == "$path_identity" ]] || exit 4
 
-        _act_strict_git -C "$repo_path" cat-file blob "$object_id" >&9 2>/dev/null || exit 7
+        _act_strict_git -C "$repo_path" cat-file blob "$object_id" >&9 2>/dev/null || {
+            operation_status=$?
+            _act_artifact_transfer_interrupted "$operation_status" && exit "$operation_status"
+            exit 7
+        }
         chmod "$mode" /dev/fd/9 || exit 4
         path_identity=$(_act_file_identity "$destination") || exit 4
         [[ "$descriptor_identity" == "$path_identity" ]] || exit 4
-        staged_object_id=$(_act_strict_git -C "$repo_path" hash-object --no-filters "$destination" 2>/dev/null) || exit 4
+        staged_object_id=$(_act_strict_git -C "$repo_path" hash-object --no-filters "$destination" 2>/dev/null) || {
+            operation_status=$?
+            _act_artifact_transfer_interrupted "$operation_status" && exit "$operation_status"
+            exit 4
+        }
         [[ "$staged_object_id" == "$object_id" ]] || exit 4
         path_identity=$(_act_file_identity "$destination") || exit 4
         [[ "$descriptor_identity" == "$path_identity" ]] || exit 4
@@ -1247,7 +1259,11 @@ _act_stage_git_blob_exclusive() {
         [[ -f "$destination" && ! -L "$destination" ]] || exit 4
         path_identity=$(_act_file_identity "$destination") || exit 4
         [[ "$descriptor_identity" == "$path_identity" ]] || exit 4
-        staged_object_id=$(_act_strict_git -C "$repo_path" hash-object --no-filters "$destination" 2>/dev/null) || exit 4
+        staged_object_id=$(_act_strict_git -C "$repo_path" hash-object --no-filters "$destination" 2>/dev/null) || {
+            operation_status=$?
+            _act_artifact_transfer_interrupted "$operation_status" && exit "$operation_status"
+            exit 4
+        }
         [[ "$staged_object_id" == "$object_id" ]] || exit 4
     )
 }
@@ -1258,13 +1274,16 @@ _act_stage_git_blob_exclusive() {
 # ambient worktree, whose clean/smudge filters need not preserve committed
 # bytes. Paths are deliberately narrow, source symlinks are rejected, and an
 # include may never overwrite a downloaded binary or another include.
+# A stopped Git/copy producer is terminal collection cancellation, even when
+# it emitted complete bytes before the signal; only an explicit retry may
+# restart collection from a fresh attempt directory.
 _act_stage_workspace_include_files() {
     local config_file="$1"
     local source_root="$2"
     local artifact_dir="$3"
     local revision="${4:-}"
     local emit_receipts="${5:-false}"
-    local configured=""
+    local configured="" include_status=0
 
     [[ "$emit_receipts" == true || "$emit_receipts" == false ]] || return 7
     [[ -f "$config_file" && ! -L "$config_file" ]] || return 7
@@ -1275,11 +1294,20 @@ _act_stage_workspace_include_files() {
         # Flat-archive repo: extras never enter the archive payload.
         return 0
     fi
-    configured=$(yq -r '.include_files // [] | .[]' "$config_file" 2>/dev/null) || return 7
+    configured=$(yq -r '.include_files // [] | .[]' "$config_file" 2>/dev/null) || {
+        include_status=$?
+        _act_artifact_transfer_interrupted "$include_status" && return "$include_status"
+        return 7
+    }
     if [[ -n "$revision" ]]; then
         local resolved_revision
-        if [[ ! "$revision" =~ ^[0-9a-f]{40}$ || "$revision" =~ ^0{40}$ ]] || \
-           ! resolved_revision=$(_act_strict_git -C "$source_root" rev-parse --verify "${revision}^{commit}" 2>/dev/null) || \
+        if [[ ! "$revision" =~ ^[0-9a-f]{40}$ || "$revision" =~ ^0{40}$ ]]; then
+            _log_error "Workspace include revision is missing or not an exact commit"
+            return 7
+        fi
+        resolved_revision=$(_act_strict_git -C "$source_root" rev-parse --verify "${revision}^{commit}" 2>/dev/null) || include_status=$?
+        _act_artifact_transfer_interrupted "$include_status" && return "$include_status"
+        if [[ "$include_status" -ne 0 ]] || \
            [[ "$resolved_revision" != "$revision" ]]; then
             _log_error "Workspace include revision is missing or not an exact commit"
             return 7
@@ -1304,8 +1332,12 @@ _act_stage_workspace_include_files() {
                 return 7
             fi
         else
-            if ! tree_metadata=$(_act_release_tree_file_metadata \
+            if tree_metadata=$(_act_release_tree_file_metadata \
                 "$source_root" "$revision" "$include"); then
+                :
+            else
+                include_status=$?
+                _act_artifact_transfer_interrupted "$include_status" && return "$include_status"
                 _log_error "Workspace include is not a regular file in release tree: $include"
                 return 7
             fi
@@ -1323,17 +1355,29 @@ _act_stage_workspace_include_files() {
             return 7
         fi
         if [[ -n "$revision" ]]; then
-            if ! _act_stage_git_blob_exclusive \
+            if _act_stage_git_blob_exclusive \
                 "$source_root" "$tree_object" "$destination" "$file_mode"; then
+                :
+            else
+                include_status=$?
+                _act_artifact_transfer_interrupted "$include_status" && return "$include_status"
                 _log_error "Unable to stage exact release-tree workspace include: $include"
                 return 7
             fi
-        elif ! cp -p "$source_path" "$destination"; then
-            _log_error "Unable to stage workspace include: $include"
-            return 7
+        else
+            cp -p "$source_path" "$destination" || {
+                include_status=$?
+                _act_artifact_transfer_interrupted "$include_status" && return "$include_status"
+                _log_error "Unable to stage workspace include: $include"
+                return 7
+            }
         fi
         if [[ "$emit_receipts" == true ]]; then
-            _act_workspace_member_receipt "$artifact_dir" "$include" || return 7
+            _act_workspace_member_receipt "$artifact_dir" "$include" || {
+                include_status=$?
+                _act_artifact_transfer_interrupted "$include_status" && return "$include_status"
+                return 7
+            }
         else
             printf '%s\n' "$include"
         fi
@@ -1580,34 +1624,47 @@ _act_validate_workspace_archive_release_tree_includes() {
     local config_file="$3"
     local repo_path="$4"
     local revision="$5"
-    local resolved_revision configured=""
+    local resolved_revision configured="" include_status=0
 
     [[ -f "$archive" && ! -L "$archive" ]] || return 4
     [[ -f "$config_file" && ! -L "$config_file" ]] || return 4
     [[ -d "$repo_path" && ! -L "$repo_path" ]] || return 4
     command -v yq &>/dev/null || return 4
-    if [[ ! "$revision" =~ ^[0-9a-f]{40}$ || "$revision" =~ ^0{40}$ ]] || \
-       ! resolved_revision=$(_act_strict_git -C "$repo_path" rev-parse --verify "${revision}^{commit}" 2>/dev/null) || \
-       [[ "$resolved_revision" != "$revision" ]]; then
+    if [[ ! "$revision" =~ ^[0-9a-f]{40}$ || "$revision" =~ ^0{40}$ ]]; then
         return 4
     fi
+    resolved_revision=$(_act_strict_git -C "$repo_path" rev-parse --verify "${revision}^{commit}" 2>/dev/null) || include_status=$?
+    _act_artifact_transfer_interrupted "$include_status" && return "$include_status"
+    [[ "$include_status" -eq 0 && "$resolved_revision" == "$revision" ]] || return 4
     if [[ "$(_act_include_files_in_archives "$config_file")" == "false" ]]; then
         # Flat-archive repo: no extras are expected inside the archive.
         return 0
     fi
-    configured=$(yq -r '.include_files // [] | .[]' "$config_file" 2>/dev/null) || return 4
+    configured=$(yq -r '.include_files // [] | .[]' "$config_file" 2>/dev/null) || {
+        include_status=$?
+        _act_artifact_transfer_interrupted "$include_status" && return "$include_status"
+        return 4
+    }
 
     local include tree_metadata tree_mode tree_object archived_object mode
     while IFS= read -r include; do
         [[ -n "$include" ]] || continue
         _act_is_safe_workspace_include_path "$include" || return 4
         tree_metadata=$(_act_release_tree_file_metadata \
-            "$repo_path" "$revision" "$include") || return 4
+            "$repo_path" "$revision" "$include") || {
+            include_status=$?
+            _act_artifact_transfer_interrupted "$include_status" && return "$include_status"
+            return 4
+        }
         IFS=$'\t' read -r tree_mode tree_object <<< "$tree_metadata"
         archived_object=$(
             _act_archive_entry_stream "$archive" "$format" "$include" |
                 _act_strict_git -C "$repo_path" hash-object --stdin 2>/dev/null
-        ) || return 4
+        ) || {
+            include_status=$?
+            _act_artifact_transfer_interrupted "$include_status" && return "$include_status"
+            return 4
+        }
         [[ "$archived_object" == "$tree_object" ]] || return 4
 
         mode=$(_act_archive_member_mode "$archive" "$format" "$include") || return 4
@@ -17916,7 +17973,7 @@ EOF
                 archive_files+=("$(basename "$p")")
             done
 
-            local staged_workspace_includes=""
+            local staged_workspace_includes="" workspace_include_status=0
             local workspace_include_revision=""
             if [[ -z "$archive_ext" ]]; then
                 :
@@ -17931,11 +17988,13 @@ EOF
                 fi
                 workspace_include_revision="$release_git_sha"
             fi
-            if ! staged_workspace_includes=$(
+            staged_workspace_includes=$(
                 _act_stage_workspace_include_files \
                     "$config_file" "$local_path" "$artifact_dir" "$workspace_include_revision" \
                     true
-            ); then
+            ) || workspace_include_status=$?
+            if _act_stop_native_collection "$workspace_include_status"; then return "$workspace_include_status"; fi
+            if [[ "$workspace_include_status" -ne 0 ]]; then
                 _log_error "Failed to stage configured workspace companion files for $platform"
                 jq -nc --arg platform "$platform" \
                     '{status:"failed",exit_code:7,platform:$platform,
@@ -17990,57 +18049,80 @@ EOF
                 esac
             fi
             if _act_stop_native_collection "$archive_status"; then return "$archive_status"; fi
-            if [[ -n "$archive_receipt" ]] && \
-               ! _act_validate_release_archive_metadata "$archive_path" "$archive_ext"; then
-                _log_error "Workspace archive metadata is not normalized for publication: $platform"
-                archive_receipt=""
+            local archive_validation_status=0
+            if [[ -n "$archive_receipt" ]]; then
+                _act_validate_release_archive_metadata "$archive_path" "$archive_ext" || {
+                    archive_validation_status=$?
+                    if _act_stop_native_collection "$archive_validation_status"; then return "$archive_validation_status"; fi
+                    _log_error "Workspace archive metadata is not normalized for publication: $platform"
+                    archive_receipt=""
+                }
             fi
             if $strict_native_build; then
-                if [[ -n "$archive_receipt" ]] && \
-                   ! _act_validate_workspace_archive_release_tree_includes \
+                if [[ -n "$archive_receipt" ]]; then
+                    _act_validate_workspace_archive_release_tree_includes \
                        "$archive_path" "$archive_ext" "$config_file" \
-                       "$local_path" "$release_git_sha"; then
-                    _log_error "Strict workspace archive includes do not match release tree for $platform"
-                    archive_receipt=""
+                       "$local_path" "$release_git_sha" || {
+                        archive_validation_status=$?
+                        if _act_stop_native_collection "$archive_validation_status"; then return "$archive_validation_status"; fi
+                        _log_error "Strict workspace archive includes do not match release tree for $platform"
+                        archive_receipt=""
+                    }
                 fi
-                if [[ -n "$archive_receipt" ]] && \
-                   ! _act_validate_workspace_archive_collection_receipts \
+                if [[ -n "$archive_receipt" ]]; then
+                    _act_validate_workspace_archive_collection_receipts \
                        "$archive_path" "$archive_ext" "$platform" "$config_file" \
-                       "${strict_collection_receipts[@]}"; then
-                    _log_error "Strict workspace archive binaries do not match collection receipts for $platform"
-                    archive_receipt=""
+                       "${strict_collection_receipts[@]}" || {
+                        archive_validation_status=$?
+                        if _act_stop_native_collection "$archive_validation_status"; then return "$archive_validation_status"; fi
+                        _log_error "Strict workspace archive binaries do not match collection receipts for $platform"
+                        archive_receipt=""
+                    }
                 fi
                 if [[ -n "$archive_receipt" && "$tool_name" == frankenterm && \
-                      "$platform" == windows/amd64 ]] && \
-                   ! _act_validate_frankenterm_windows_archive \
-                       "$archive_path" "$release_git_sha" "$version" "$atomic_identity"; then
-                    _log_error "Windows family ZIP failed final component-manifest verification"
-                    archive_receipt=""
+                      "$platform" == windows/amd64 ]]; then
+                    _act_validate_frankenterm_windows_archive \
+                       "$archive_path" "$release_git_sha" "$version" "$atomic_identity" || {
+                        archive_validation_status=$?
+                        if _act_stop_native_collection "$archive_validation_status"; then return "$archive_validation_status"; fi
+                        _log_error "Windows family ZIP failed final component-manifest verification"
+                        archive_receipt=""
+                    }
                 fi
             else
                 local validate_workspace_architecture=false
                 case "$language" in rust|go|bun|typescript) validate_workspace_architecture=true ;; esac
-                if [[ -n "$archive_receipt" ]] && \
-                   ! _act_validate_workspace_archive \
+                if [[ -n "$archive_receipt" ]]; then
+                    _act_validate_workspace_archive \
                          "$archive_path" "$archive_ext" "$platform" "$config_file" \
-                         "$validate_workspace_architecture"; then
-                    _log_error "Workspace archive does not match its configured members for $platform"
-                    archive_receipt=""
+                         "$validate_workspace_architecture" || {
+                        archive_validation_status=$?
+                        if _act_stop_native_collection "$archive_validation_status"; then return "$archive_validation_status"; fi
+                        _log_error "Workspace archive does not match its configured members for $platform"
+                        archive_receipt=""
+                    }
                 fi
             fi
-            if [[ -n "$archive_receipt" ]] && \
-               ! _act_validate_workspace_member_receipts \
+            if [[ -n "$archive_receipt" ]]; then
+                _act_validate_workspace_member_receipts \
                    "$archive_path" "$archive_ext" "$artifact_dir" \
-                   "${workspace_member_receipts[@]}"; then
-                _log_error "Workspace archive does not match its frozen member receipts for $platform"
-                archive_receipt=""
+                   "${workspace_member_receipts[@]}" || {
+                    archive_validation_status=$?
+                    if _act_stop_native_collection "$archive_validation_status"; then return "$archive_validation_status"; fi
+                    _log_error "Workspace archive does not match its frozen member receipts for $platform"
+                    archive_receipt=""
+                }
             fi
             # Member validators must not replace/rewrite the archive that the
             # exclusive producer accepted, even with another valid archive.
             local verified_archive_receipt=""
             if [[ -n "$archive_receipt" ]]; then
                 verified_archive_receipt=$(_act_workspace_member_receipt \
-                    "$artifact_dir" "$archive_name") || verified_archive_receipt=""
+                    "$artifact_dir" "$archive_name") || {
+                    archive_validation_status=$?
+                    if _act_stop_native_collection "$archive_validation_status"; then return "$archive_validation_status"; fi
+                    verified_archive_receipt=""
+                }
                 if [[ -z "$verified_archive_receipt" ]] || \
                    ! jq -e --argjson collected "$archive_receipt" '
                        .path == $collected.path and .sha256 == $collected.sha256 and

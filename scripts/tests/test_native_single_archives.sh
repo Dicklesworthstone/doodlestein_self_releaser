@@ -3,11 +3,12 @@
 # No remote build execution, signing or GitHub publication is claimed.
 # --remote-retry-only exercises bare Windows output collection and packaging.
 # --executable-kind-only exercises executable admission and archive staging.
+# --companion-cancellation-only checks interrupted committed companion staging.
 # DSR_TEST_EXECUTABLE_KIND_GROUP partitions only that lane into elf-pe or macho.
 set -uo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 command -v python3 >/dev/null || { echo "python3 is required" >&2; exit 3; }
-case "$#:${1:-}" in 0:|1:--remote-retry-only|1:--executable-kind-only) ;; *) echo "Usage: $0 [--remote-retry-only|--executable-kind-only]" >&2; exit 4 ;; esac
+case "$#:${1:-}" in 0:|1:--remote-retry-only|1:--executable-kind-only|1:--companion-cancellation-only) ;; *) echo "Usage: $0 [--remote-retry-only|--executable-kind-only|--companion-cancellation-only]" >&2; exit 4 ;; esac
 python3 - "$ROOT" "${1:-}" <<'PY'
 #!/usr/bin/env python3
 """Exercise the real native packaging block and its collection validators.
@@ -26,6 +27,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import signal
 import stat
 import struct
 import subprocess
@@ -37,6 +39,7 @@ import zipfile
 root = Path(sys.argv[1])
 retry_only = sys.argv[2] == '--remote-retry-only'
 executable_kind_only = sys.argv[2] == '--executable-kind-only'
+companion_cancellation_only = sys.argv[2] == '--companion-cancellation-only'
 executable_kind_group = os.environ.get('DSR_TEST_EXECUTABLE_KIND_GROUP', 'all')
 if executable_kind_group not in ('all', 'elf-pe', 'macho'):
     print('DSR_TEST_EXECUTABLE_KIND_GROUP must be all, elf-pe or macho', file=sys.stderr)
@@ -113,7 +116,7 @@ def shell(function, *args, rc=0):
 def selection(label, value, target='linux/amd64', expected='app', rc=0, function='_act_workspace_binaries_for_target', purpose=None, inherited=False):
     # The default lane owns the inventory/configuration matrix. Keep the
     # independent executable-kind lane focused on collected image admission.
-    if executable_kind_only:
+    if executable_kind_only or companion_cancellation_only:
         return
     file = work / ('selection-' + str(passed) + '.json')
     file.write_text(value if isinstance(value, str) else json.dumps(value))
@@ -185,7 +188,7 @@ else:
     begin = '        # Package workspace binaries into a single tarball\n'
     # Stop at the next outer result branch. Readiness and timeout handling
     # are outside this archive-only fixture; retain the whole success block.
-    end = '\n    elif [['
+    end = '\n    elif _act_artifact_transfer_interrupted "$exit_code"; then\n'
     if source.count(begin) != 1:
         raise AssertionError('native packaging block is ambiguous or unavailable')
     start = source.index(begin)
@@ -202,6 +205,12 @@ binary_begin = '        # Determine which binaries to download\n'
 if source.count(binary_begin) != 1:
     raise AssertionError('native binary collection block is ambiguous or unavailable')
 binary_collection_block = source[source.index(binary_begin):source.index(collect_begin)]
+stop_begin = '    _act_stop_native_collection() {\n'
+stop_end = '    if [[ $exit_code -eq 0 ]]; then\n'
+if source.count(stop_begin) != 1:
+    raise AssertionError('native collection cancellation helper is ambiguous or unavailable')
+stop_start = source.index(stop_begin)
+stop_collection_block = source[stop_start:source.index(stop_end, stop_start)]
 
 driver = work / 'package-driver.sh'
 driver.write_text(r'''#!/usr/bin/env bash
@@ -276,8 +285,12 @@ _test_native_packaging() {
     # This extraction starts after native command-output discovery. Its input
     # is the supplied compiled file, not a Go command whose outputs need
     # resolution; retain the production default for that earlier context.
-    local go_output_plan=null go_outputs=null go_output_directory=''
+    local command_output_plan=null command_outputs=null command_output_directory=''
+    local duration=0 native_target_triple='' native_execution_phase=build
+    local native_execution_timeout=120 native_execution_transport_timeout=120 native_execution_exit=0
+    local native_build_program_dispatched=false
     local download_failed=false
+''' + stop_collection_block + r'''
     workspace_binaries=$(_act_workspace_binaries_for_target "$config_file" "$platform") || return $?
     binary_name=$(jq -r '.binary_name' "$config_file") || return 4
     bin="$binary_name"
@@ -579,7 +592,7 @@ counter=0
 generated_companions={'metadata.json':(b'{"release":"original"}\n',0o600),
                       'verify.sh':(b'#!/bin/sh\nprintf "original verifier\\n"\n',0o700)}
 
-def package(config,target,expected=0,preexisting=False,tamper=False,companion_fault=None,remote_retry=None):
+def package(config,target,expected=0,preexisting=False,tamper=False,companion_fault=None,remote_retry=None,git_failure=None):
     global counter
     counter+=1
     folder=work/('case-'+str(counter)); folder.mkdir()
@@ -602,8 +615,14 @@ def package(config,target,expected=0,preexisting=False,tamper=False,companion_fa
     if preexisting:
         path.write_bytes(b'previous immutable archive')
         prior=(sha(path),path.stat().st_ino)
+    environment = dict(os.environ)
+    if git_failure:
+        environment.update(PATH=str(git_failure['bin'])+os.pathsep+environment['PATH'],
+                           DSR_TEST_GIT_OPERATION=git_failure['operation'],
+                           DSR_TEST_GIT_FAILURE=str(git_failure['failure']),
+                           DSR_TEST_GIT_LOG=str(folder/'git-operations.jsonl'))
     p=subprocess.run(['bash',str(driver),str(module),str(cf),str(repo),revision,target,str(folder),str(fixtures[target])],
-                     env=dict(os.environ,DSR_CONFIG_DIR=str(config_dir),
+                     env=dict(environment,DSR_CONFIG_DIR=str(config_dir),
                               DSR_TEST_TAMPER_COLLECTED=str(int(tamper)),DSR_TEST_ARCHIVE_INPUTS=str(inputs),
                               DSR_TEST_NATIVE_RETRY=remote_retry['mode'] if remote_retry else '',
                               DSR_TEST_COLLECTION_LOG=str(folder/'collection-handoffs.jsonl'),
@@ -622,6 +641,81 @@ def package(config,target,expected=0,preexisting=False,tamper=False,companion_fa
     if prior:
         check('existing archive is not replaced or rewritten',prior==(sha(path),path.stat().st_ino))
     return result,cf,folder
+
+def companion_cancellation_regressions():
+    # The adapter executes genuine Git, with unmodified argv and output, then
+    # signals its own process. This injects interruption at the process-status
+    # boundary; it does not manufacture source blobs, hashes or receipts.
+    fault_bin = work/'companion-git-fault'
+    fault_bin.mkdir()
+    real_git = str(Path(shutil.which('git')).resolve())
+    adapter = fault_bin/'git'
+    adapter.write_text('#!/usr/bin/env python3\n' + 'REAL_GIT = '+repr(real_git)+'\n' + r'''
+import json, os, signal, subprocess, sys
+arguments = sys.argv[1:]
+operation = ''
+if 'ls-tree' in arguments:
+    operation = 'tree'
+elif 'cat-file' in arguments:
+    operation = 'blob'
+elif 'hash-object' in arguments:
+    operation = 'archive-hash' if '--stdin' in arguments else 'staged-hash'
+status = subprocess.run([REAL_GIT, *arguments]).returncode
+selected = status == 0 and operation == os.environ['DSR_TEST_GIT_OPERATION']
+with open(os.environ['DSR_TEST_GIT_LOG'], 'a') as stream:
+    stream.write(json.dumps(dict(operation=operation, arguments=arguments,
+                                git_exit=status, interrupted=selected))+'\n')
+if selected:
+    failure = os.environ['DSR_TEST_GIT_FAILURE']
+    if failure.startswith('SIG'):
+        number = getattr(signal, failure)
+        signal.signal(number, signal.SIG_DFL)
+        os.kill(os.getpid(), number)
+    sys.exit(int(failure))
+sys.exit(status)
+''')
+    adapter.chmod(0o755)
+    stopped_attempts = {}
+    for operation in ('tree', 'blob', 'staged-hash', 'archive-hash'):
+        for failure in ('SIGINT', 'SIGTERM', '73'):
+            cfg = copy.deepcopy(base)
+            asset = 'companion-interruption.tar.gz'
+            cfg['release_contract']['exact_primary_assets'][host] = asset
+            expected = 128 + getattr(signal, failure) if failure.startswith('SIG') else 7
+            result, _, folder = package(cfg, host, expected=expected, git_failure=dict(
+                bin=fault_bin, operation=operation, failure=failure))
+            rows = [json.loads(row) for row in (folder/'git-operations.jsonl').read_text().splitlines()]
+            stops = [index for index, row in enumerate(rows) if row['interrupted']]
+            label = operation+' '+failure
+            check(label+' follows a successful genuine Git operation and stops later Git work',
+                  len(stops) == 1 and stops[0] == len(rows)-1 and rows[-1]['git_exit'] == 0)
+            check(label+' preserves collected executable bytes without publishing them',
+                  sha(folder/'app') == sha(local_binary) and not result.get('artifact_path') and
+                  not result.get('artifact_paths') and not result.get('additional_artifacts'))
+            if operation == 'archive-hash':
+                check(label+' retains the completed archive as unadvertised evidence',
+                      read_archive(folder/asset, 'tar.gz') == dict(committed, app=(local_binary.read_bytes(),0o755)))
+            else:
+                check(label+' stops before another companion or archive creation',
+                      not (folder/'docs/README.md').exists() and not (folder/asset).exists())
+            if failure.startswith('SIG'):
+                check(label+' retains terminal collection cancellation',
+                      result.get('stage') == 'artifact_collection' and
+                      result.get('native_execution', {}).get('command_exit_code') == 0 and
+                      result.get('collected_sha256') is None and result.get('collected_identity') is None)
+            for name in ('app', 'LICENSE', asset):
+                path = folder/name
+                if path.is_file():
+                    stopped_attempts[path] = metadata_snapshot(path)
+    # A fresh explicit retry can complete from the same untouched source and
+    # compiler bytes. It does not erase or adopt any stopped attempt's files.
+    cfg = copy.deepcopy(base)
+    cfg['release_contract']['exact_primary_assets'][host] = 'companion-retry.tar.gz'
+    result, _, _ = package(cfg, host)
+    check('explicit healthy retry packages the exact committed companions',
+          read_archive(Path(result['artifact_path']), 'tar.gz') == dict(committed, app=(local_binary.read_bytes(),0o755)))
+    check('explicit retry leaves every stopped attempt byte and inode unchanged',
+          all(metadata_snapshot(path) == snapshot for path, snapshot in stopped_attempts.items()))
 
 def remote_retry_regressions():
     target = 'windows/amd64'
@@ -863,6 +957,10 @@ def executable_kind_regressions():
         check(label+' validation leaves producer bytes and permissions unchanged',
               metadata_snapshot(original)==source_before)
 
+if companion_cancellation_only:
+    companion_cancellation_regressions()
+    print(f'Committed companion interruption: {passed} passed; fixtures: {work}')
+    raise SystemExit(0)
 if not executable_kind_only:
     remote_retry_regressions()
 if retry_only:
@@ -872,6 +970,8 @@ if executable_kind_only:
     executable_kind_regressions()
     print(f'Executable admission: {passed} assertions passed; {skipped} unavailable-fixture skips; group: {executable_kind_group}; fixtures: {work}')
     raise SystemExit(0)
+
+companion_cancellation_regressions()
 
 for target,binary in fixtures.items():
     for fmt in ('tar.gz','tar.xz','zip'):
