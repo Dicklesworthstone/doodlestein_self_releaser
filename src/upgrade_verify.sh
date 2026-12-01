@@ -67,7 +67,7 @@ upgrade_verify_tool() (
 
     local binary_name
     binary_name=$(_upgrade_tool_binary_name "$tool_name")
-    local built=false build_planned=false output="" exit_code=null latest_version="" platform
+    local built=false build_planned=false output="" exit_code=null latest_version="" platform source_go_tags=null
     platform="$(uname -s | tr '[:upper:]' '[:lower:]')/$(uname -m)"
 
     # Both public output modes report the same attempt. A check that never
@@ -79,12 +79,13 @@ upgrade_verify_tool() (
             --arg platform "$platform" --arg status "$verdict" --arg error "$error" \
             --arg expected "${version#v}" --arg latest "$latest_version" \
             --argjson dry_run "$dry_run" --argjson built "$built" \
-            --argjson plan "$build_planned" --argjson code "$exit_code" '
+            --argjson plan "$build_planned" --argjson code "$exit_code" --argjson go_tags "$source_go_tags" '
             {tool:$tool, binary:$binary, platform:$platform, status:$status,
              dry_run:$dry_run, built_from_source:$built, build_planned:$plan,
              found_asset:($status == "passed"), exit_code:$code,
              expected_version:(if $expected == "" then null else $expected end),
              latest_version:(if $latest == "" then null else $latest end), output:.}
+             + (if $built and $go_tags != null then {go_tags:$go_tags} else {} end)
              + (if $error == "" then {} else {error:$error} end)'
     }
 
@@ -144,6 +145,20 @@ upgrade_verify_tool() (
             # Track the tmpdir for cleanup (bin_path is like /tmp/xxx/tool)
             built_tmpdir=$(dirname "$bin_path")
             built=true
+            # Retain the selection admitted by the build before the updater
+            # runs or its private directory is removed. A recipe reread here
+            # could describe tags different from those actually compiled.
+            if [[ -e "$built_tmpdir/.build/go-tags.json" || -L "$built_tmpdir/.build/go-tags.json" ]]; then
+                if [[ ! -f "$built_tmpdir/.build/go-tags.json" || -L "$built_tmpdir/.build/go-tags.json" ]] ||
+                   ! source_go_tags=$(jq -cse 'select(length == 1) | .[0] |
+                       select(type == "array" and length <= 64 and length == (unique | length) and
+                           all(.[]; type == "string" and length > 0 and length <= 128 and
+                               test("\\A[A-Za-z0-9_][A-Za-z0-9_.]*\\z")))' "$built_tmpdir/.build/go-tags.json"); then
+                    source_go_tags=null
+                    _upgrade_result error 'Invalid Go build selection evidence'
+                    return 4
+                fi
+            fi
         fi
     fi
 
@@ -745,8 +760,8 @@ _upgrade_build_tool() (
     local repo_dir="$2"
     local binary_name="${3:-$tool_name}"
     local source_dir configuration='{}' selection config_file root tree subdir entry package language
-    local cargo_arguments limit="${DSR_BUILD_TIMEOUT:-3600}" status=0 log_file selected package_name
-    local -a cargo_options=()
+    local cargo_arguments limit="${DSR_BUILD_TIMEOUT:-3600}" status=0 log_file selected package_name go_tags_json go_tags_text go_tag_list
+    local -a cargo_options=() go_tags=() go_options=()
     command -v jq >/dev/null && command -v ps >/dev/null || return 3
     [[ "$limit" =~ ^[1-9][0-9]{0,4}$ ]] || return 4
     source_dir="${_DSR_UPGRADE_VERIFY_DIR:-}"
@@ -812,6 +827,31 @@ _upgrade_build_tool() (
     [[ "$language" == rust || -z "$package" ]] || return 4
     cargo_arguments=$(_upgrade_source_cargo_arguments "$tool_name" "$language") || return $?
     [[ -z "$cargo_arguments" ]] || mapfile -t cargo_options <<< "$cargo_arguments"
+    go_tags_json=$(jq -ce --arg language "$language" '
+        if has("source_go_tags") and (.language != "go" or $language != "go")
+        then error("Go build tags require an explicit Go language") else . end |
+        (if has("source_go_tags") then .source_go_tags else [] end) |
+        select(type == "array" and all(.[]; type == "string" and length > 0 and (test("[[:cntrl:]]") | not)))
+    ' <<< "$configuration") || {
+        status=$?
+        if ((status == 124 || status >= 129)); then return "$status"; fi
+        return 4
+    }
+    # A process substitution hides its producer's status. Capture the complete
+    # selection before constructing argv so interrupted jq output cannot build
+    # fewer tags than the receipt records. Nonempty names were admitted above;
+    # command substitution may safely remove their trailing line delimiters.
+    go_tags_text=$(jq -r '.[]' <<< "$go_tags_json") || {
+        status=$?
+        if ((status == 124 || status >= 129)); then return "$status"; fi
+        return 4
+    }
+    [[ -z "$go_tags_text" ]] || mapfile -t go_tags <<< "$go_tags_text"
+    _isb_go_tags_valid ${go_tags[@]+"${go_tags[@]}"} || return 4
+    if ((${#go_tags[@]})); then
+        go_tag_list=$(IFS=,; printf '%s' "${go_tags[*]}") || return 4
+        go_options=(-tags "$go_tag_list")
+    fi
     local tmpdir
     umask 077
     tmpdir=$(mktemp -d) || return 1
@@ -851,7 +891,7 @@ _upgrade_build_tool() (
         log_debug "Building Go project..."
         _isb_run "$limit" "$tmpdir/.build/package.log" _upgrade_capture_stdout \
             "$tmpdir/.build/package-name" _isb_in_dir "$tree" \
-            go list -f '{{.Name}}' "./$selected" || status=$?
+            go list ${go_options[@]+"${go_options[@]}"} -f '{{.Name}}' "./$selected" || status=$?
         if ((status == 0)); then
             package_name=$(cat "$tmpdir/.build/package-name") || status=$?
             if ((status == 0)) && [[ "$package_name" != main ]]; then
@@ -861,7 +901,10 @@ _upgrade_build_tool() (
         fi
         if ((status == 0)); then
             _isb_run "$limit" "$tmpdir/.build/compile.log" _isb_in_dir "$tree" \
-                go build -o "$bin_path" "./$selected" || status=$?
+                go build ${go_options[@]+"${go_options[@]}"} -o "$bin_path" "./$selected" || status=$?
+        fi
+        if ((status == 0)); then
+            (set -C; printf '%s\n' "$go_tags_json" > "$tmpdir/.build/go-tags.json") || status=$?
         fi
     else
         command -v cargo >/dev/null || return 3

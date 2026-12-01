@@ -20,10 +20,24 @@ function Test-DsrSourceRelativePath {
 
 function Assert-DsrSourcePolicy {
     param($Source)
-    Assert-DsrFields $Source @('language', 'subdir') @('entry', 'package', 'features', 'no_default_features')
+    Assert-DsrFields $Source @('language', 'subdir') @('entry', 'package', 'features', 'no_default_features', 'go_tags')
     if (-not (Test-DsrSourceRelativePath $Source.subdir -Root)) { Stop-DsrInstall 'Invalid embedded Windows source directory' }
     if ($Source.language -cin @('go', 'bun', 'typescript')) {
-        Assert-DsrFields $Source @('language', 'subdir', 'entry')
+        if ($Source.language -ceq 'go') {
+            Assert-DsrFields $Source @('language', 'subdir', 'entry') @('go_tags')
+            if ($Source.Contains('go_tags')) {
+                if ($Source.go_tags -isnot [array] -or $Source.go_tags.Count -gt 64) {
+                    Stop-DsrInstall 'Go source tags must be an array of at most 64 literal names' 4
+                }
+                $tags = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+                foreach ($tag in $Source.go_tags) {
+                    if ($tag -isnot [string] -or $tag.Length -gt 128 -or
+                        $tag -cnotmatch '\A[A-Za-z0-9_][A-Za-z0-9_.]*\z' -or -not $tags.Add($tag)) {
+                        Stop-DsrInstall 'Go source tags must be unique literal names' 4
+                    }
+                }
+            }
+        } else { Assert-DsrFields $Source @('language', 'subdir', 'entry') }
         if ($Source.entry -isnot [string] -or ($Source.entry -and -not (Test-DsrSourceRelativePath $Source.entry -Root))) {
             Stop-DsrInstall 'Invalid embedded Windows Go/Bun source selection'
         }
@@ -1941,6 +1955,10 @@ function Build-DsrSourceFamily {
     $primary = $Policy.binary_name
     if (-not $primary.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) { $primary += '.exe' }
     if ($Policy.source.language -ceq 'go') {
+        [string[]]$goTags = @()
+        if ($Policy.source.Contains('go_tags')) { $goTags = @($Policy.source.go_tags) }
+        [string[]]$goTagArguments = @()
+        if ($goTags.Count -gt 0) { $goTagArguments = @('-tags', [string]::Join(',', $goTags)) }
         $entries = @()
         foreach ($name in $Selection.binaries) {
             $entry = ''
@@ -1979,20 +1997,20 @@ function Build-DsrSourceFamily {
         $environment.GOWORK = $goContext.workspace
         $moduleMode = $goContext.module_mode
         for ($index = 0; $index -lt $entries.Count; $index++) {
-            $goArguments = @('list', ('-mod=' + $moduleMode), '-f', '{{.Name}}', ('./' + $entries[$index]))
+            $goArguments = @('list', ('-mod=' + $moduleMode)) + $goTagArguments + @('-f', '{{.Name}}', ('./' + $entries[$index]))
             $provider = (Invoke-DsrSourceCommand @goBase -Arguments $goArguments -Log ([IO.Path]::Combine($logs, ('package-' + $index))) -Capture).Trim()
             if ($provider -cne 'main') { Stop-DsrInstall ('Requested Go package is not one executable: ' + $Selection.binaries[$index]) 6 }
         }
         for ($index = 0; $index -lt $entries.Count; $index++) {
             $target = [IO.Path]::Combine($output, $Selection.binaries[$index])
-            $goArguments = @('build', ('-mod=' + $moduleMode), '-trimpath', '-o', $target, ('./' + $entries[$index]))
+            $goArguments = @('build', ('-mod=' + $moduleMode)) + $goTagArguments + @('-trimpath', '-o', $target, ('./' + $entries[$index]))
             $null = Invoke-DsrSourceCommand @goBase -Arguments $goArguments -Log ([IO.Path]::Combine($logs, ('build-' + $index)))
         }
         $sourceEntries = @()
         for ($index = 0; $index -lt $Selection.binaries.Count; $index++) {
             $sourceEntries += @{ name = $Selection.binaries[$index]; entry = $entries[$index] }
         }
-        $compilerDetails = @{ compiler = $compiler; go_target = @{ os = 'windows'; arch = $environment.GOARCH };
+        $compilerDetails = @{ compiler = $compiler; go_tags = @($goTags); go_target = @{ os = 'windows'; arch = $environment.GOARCH };
             source_entry = $Policy.source.entry; source_entries = @($sourceEntries) }
         if ($null -ne $toolchain -and $null -ne $toolchain.receipt) { $compilerDetails.toolchain = $toolchain.receipt }
         if ($null -ne $goContext.receipt) { $compilerDetails.go_workspace = $goContext.receipt }

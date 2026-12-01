@@ -1,7 +1,7 @@
 # Native Windows tests exercise real CreateProcess/JobObject custody. On other
 # PowerShell 7.4+ hosts only the platform observation is explicitly substituted;
 # that portable lane does not qualify Windows process or filesystem behavior.
-param([switch]$RequireNative, [switch]$RequireCompilers)
+param([switch]$RequireNative, [switch]$RequireCompilers, [switch]$GoTagsOnly)
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath([IO.Path]::Combine($PSScriptRoot, '..', '..'))
 . ([IO.Path]::Combine($root, 'src', 'upgrade_verify_windows.ps1'))
@@ -114,7 +114,66 @@ function Wait-UpgradePid {
     return -not (Test-UpgradePidAlive $Identity)
 }
 
+function Test-UpgradeGoTags {
+    $go = Find-DsrUpgradeApplication go
+    if (-not $go) {
+        if ($RequireCompilers -or $GoTagsOnly) { throw 'Go tag qualification requires a real Go compiler' }
+        $script:skipped++; Write-Host 'SKIP: Go tag compilation requires Go.'; return
+    }
+    $source = [IO.Path]::Combine($work, 'go-tags-source')
+    $entry = [IO.Path]::Combine($source, 'app', 'cmd', 'dsr-upgrade-tags')
+    $selection = [IO.Path]::Combine($source, 'app', 'internal', 'selection')
+    $null = [IO.Directory]::CreateDirectory($entry)
+    $null = [IO.Directory]::CreateDirectory($selection)
+    [IO.File]::WriteAllText([IO.Path]::Combine($source, 'go.work'), "go 1.20`nuse ./app`n")
+    [IO.File]::WriteAllText([IO.Path]::Combine($source, 'app', 'go.mod'), "module example.invalid/upgrade-tags`n`ngo 1.20`n")
+    [IO.File]::WriteAllText([IO.Path]::Combine($selection, 'selected.go'), "//go:build release`n`npackage selection`nconst Version = `"2.4.1-rc.2+build.7`"`n")
+    [IO.File]::WriteAllText([IO.Path]::Combine($selection, 'default.go'), "//go:build !release`n`npackage selection`nconst Version = `"0.0.1`"`n")
+    [IO.File]::WriteAllText([IO.Path]::Combine($entry, 'main.go'), @'
+//go:build cli
+
+package main
+import ("fmt"; "os"; "strings"; "example.invalid/upgrade-tags/internal/selection")
+func main() {
+    if strings.Join(os.Args[1:], "|") != "upgrade|--check" { os.Exit(95) }
+    fmt.Println("Latest version: v" + selection.Version)
+}
+'@)
+    $request = New-UpgradeRequest; $request.build_from_source = $true
+    $request.config = @{ binary_name = 'dsr-upgrade-tags'; local_path = $source;
+        language = 'go'; source_subdir = 'app'; source_entry = 'cmd/dsr-upgrade-tags' }
+    $env:GOOS = 'invalid-target'; $env:GOARCH = 'invalid-arch'; $env:GOFLAGS = '-invalid-ambient-flag'
+    $env:GOWORK = [IO.Path]::Combine($work, 'unrelated-go.work'); $env:GOENV = 'invalid'
+    $missing = Invoke-UpgradeFixture $request 6
+    Assert-Upgrade 'unselected required Go tag fails without running an updater' (-not $missing.built_from_source -and -not $missing.found_asset)
+    $request.config.source_go_tags = @('cli')
+    $wrongSelection = Invoke-UpgradeFixture $request 1
+    Assert-Upgrade 'real compiler exposes the wrong feature-selected updater version' ($wrongSelection.built_from_source -and $wrongSelection.latest_version -ceq '0.0.1')
+    $request.config.source_go_tags = @('cli', 'release')
+    $selected = Invoke-UpgradeFixture $request 0
+    Assert-Upgrade 'real Go workspace builds and executes the selected updater feature set' ($selected.built_from_source -and $selected.found_asset -and
+        $selected.latest_version -ceq $expected -and (@($selected.go_tags) -join ',') -ceq 'cli,release')
+    foreach ($json in @('null', '"cli"', '["cli","cli"]', '["bad,tag"]', '["-race"]', '["bad tag"]', '["$(command)"]', '["tag\n"]')) {
+        $request.config.source_go_tags = ConvertFrom-Json -InputObject $json -NoEnumerate
+        $invalid = Invoke-UpgradeFixture $request 4
+        Assert-Upgrade ('invalid Go tag policy refuses before source success: ' + $json) (-not $invalid.built_from_source -and -not $invalid.found_asset)
+    }
+    $request.config.source_go_tags = @('x' * 129)
+    $null = Invoke-UpgradeFixture $request 4
+    $request.config.source_go_tags = @(1..65 | ForEach-Object { 'tag' + $_ })
+    $null = Invoke-UpgradeFixture $request 4
+    foreach ($language in @('rust', 'bun', '')) {
+        $request.config.language = $language; $request.config.source_go_tags = @()
+        $null = Invoke-UpgradeFixture $request 4
+    }
+}
+
 try {
+    if ($GoTagsOnly) {
+        Test-UpgradeGoTags
+        Write-Host ("Windows Go tag upgrade checks: $script:passed passed, $script:skipped skipped")
+        exit 0
+    }
     $request = New-UpgradeRequest
     $literals = @('value with spaces', 'quote"value', 'C:\path with spaces\', '$(never-evaluated); & echo bad')
     $request.config.upgrade_check_args += $literals
@@ -267,6 +326,7 @@ func main() {
         $null = Invoke-UpgradeFixture $request 4
     } elseif ($RequireCompilers) { throw 'Native source qualification requires Go' }
     else { $script:skipped++; Write-Host 'SKIP: Go source execution requires an installed Go compiler.' }
+    Test-UpgradeGoTags
 
     $cargo = Find-DsrUpgradeApplication cargo
     if ($cargo) {

@@ -431,6 +431,8 @@ fi
 dependencies=(pwsh git go cargo rustc minisign python3 jq yq)
 if [[ " $* " == *' --bun-only '* || " $* " == *' --bun-workspaces-only '* ]]; then
     dependencies=(pwsh git bun minisign python3 jq yq)
+elif [[ " $* " == *' --go-tags-only '* ]]; then
+    dependencies=(pwsh git go minisign python3 jq yq)
 elif [[ " $* " == *' --go-bootstrap-only '* ]]; then
     dependencies=(pwsh git go python3 jq yq)
 elif [[ " $* " == *' --bun-bootstrap-only '* ]]; then
@@ -470,6 +472,7 @@ arguments.add_argument("--baseline-project", type=Path, help="Frozen checkout be
 arguments.add_argument("--rust-baseline-project", type=Path, help="Frozen checkout before Windows Rust source installation")
 arguments.add_argument("--workspace-baseline-project", type=Path, help="Frozen checkout before committed Go workspace support")
 arguments.add_argument("--go-workspace-only", action="store_true", help="Run the generated Go workspace caller regression")
+arguments.add_argument("--go-tags-only", action="store_true", help="Run generated Go tag selection and real Windows family compilation")
 arguments.add_argument("--go-modules-only", action="store_true", help="Run ordinary Go module source-custody and vendoring controls")
 arguments.add_argument("--go-bootstrap-only", action="store_true", help="Run explicit private Go compiler acquisition and source activation controls")
 arguments.add_argument("--bun-bootstrap-only", action="store_true", help="Run private Bun acquisition, committed version selection and genuine TypeScript family controls")
@@ -614,7 +617,7 @@ if not options.bun_only and not options.bun_workspaces_only:
     if generated.returncode or policy is None:
         raise SystemExit(1)
     check("embedded source selectors and both target-specific families match configuration",
-          policy.get("source") == {"language": "go", "subdir": "project", "entry": "apps/primary"} and
+          policy.get("source") == {"language": "go", "subdir": "project", "entry": "apps/primary", "go_tags": []} and
           policy["platforms"]["windows/amd64"]["binaries"] == ["app.exe", "helper.exe"] and
           policy["platforms"]["windows/arm64"]["binaries"] == ["app.exe", "arm-helper.exe"])
 
@@ -627,6 +630,13 @@ $marker = '# DSR_WINDOWS_INSTALL_DISPATCH:'
 $offset = $text.IndexOf($marker, [StringComparison]::Ordinal)
 if ($offset -le 0 -or $text.LastIndexOf($marker, [StringComparison]::Ordinal) -ne $offset) { throw 'Dispatch marker is not unique' }
 . ([scriptblock]::Create($text.Substring(0, $offset)))
+if ($fixture.Contains('source_policy_override')) {
+    # Explicit policy-admission fault injection; source and compiler bytes
+    # still come from the genuine pinned Git/Go operations below.
+    $policy = ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($script:DsrWindowsInstallPolicyBase64))) -AsHashtable
+    $policy.source = $fixture.source_policy_override
+    $script:DsrWindowsInstallPolicyBase64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($policy | ConvertTo-Json -Depth 30 -Compress)))
+}
 $script:Fixture = $fixture
 $script:ParentCompilerEnvironment = @{}
 foreach ($name in @('PATH', 'BUN_INSTALL', 'BUN_INSTALL_CACHE_DIR', 'NODE_OPTIONS', 'BUN_OPTIONS',
@@ -1181,6 +1191,89 @@ def calls(fixture):
 def no_http(fixture):
     path = Path(fixture["requests"])
     return not path.exists() or not path.read_bytes()
+
+
+def test_go_tags():
+    repository = root / 'go-tags-upstream'
+    repository.mkdir()
+    required(['git', 'init', '--quiet', '--initial-branch=main', repository], 'go-tags-init')
+    required(['git', '-C', repository, 'config', 'user.email', 'fixture@example.invalid'], 'go-tags-email')
+    required(['git', '-C', repository, 'config', 'user.name', 'DSR Go Tags Fixture'], 'go-tags-name')
+    main = ('//go:build cli\n\npackage main\nimport ("fmt"; "example.invalid/tag-shared")\n'
+            'func main() { fmt.Println(shared.Value) }\n')
+    source_files = {
+        'go.work': 'go 1.22\nuse (\n ./project\n ./shared\n)\n',
+        'project/go.mod': 'module example.invalid/tag-app\n\ngo 1.22\nrequire example.invalid/tag-shared v0.0.0\n',
+        'project/apps/primary/main.go': main,
+        'project/cmd/helper/main.go': main,
+        'project/cmd/arm-helper/main.go': main,
+        'shared/go.mod': 'module example.invalid/tag-shared\n\ngo 1.22\n',
+        'shared/selected.go': '//go:build release\n\npackage shared\nconst Value = "selected-go-feature"\n',
+        'shared/default.go': '//go:build !release\n\npackage shared\nconst Value = "wrong-go-feature"\n',
+    }
+    for name, content in source_files.items():
+        path = repository / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    required(['git', '-C', repository, 'add', '.'], 'go-tags-add')
+    required(['git', '-C', repository, 'commit', '--quiet', '-m', 'Pinned tagged Go family'], 'go-tags-commit')
+    revision = required(['git', '-C', repository, 'rev-parse', 'HEAD'], 'go-tags-pin')
+    selected_env = dict(GOPROXY='off', GOSUMDB='off', GOFLAGS='-invalid-ambient-flag',
+                        GOWORK=str(root / 'foreign.go.work'), GOENV='invalid', GOTOOLCHAIN='go0.0.0+auto')
+    config('go-tags-source', local_path=str(repository))
+    generated, untagged_runtime, _ = generate('go-tags-source', 'go-tags-untagged-generate')
+    absent, _, absent_fixture = invoke('go-tags-absent', selected_runtime=untagged_runtime,
+        parameters={'SourceRef': revision}, repository_url=repository.as_uri(), extra=selected_env)
+    check('real Go package selection refuses a family whose required tag is absent', generated.returncode == 0 and
+          absent.returncode == 6 and not any(row['arguments'][0] == 'build' for row in calls(absent_fixture)),
+          absent.stderr.decode(errors='replace'))
+    config('go-tags-source', local_path=str(repository), source_go_tags=['cli', 'release'])
+    generated, tagged_runtime, tagged_policy = generate('go-tags-source', 'go-tags-selected-generate')
+    check('public Windows generator retains the exact ordered Go tag selection', generated.returncode == 0 and
+          tagged_policy['source'].get('go_tags') == ['cli', 'release'], generated.stderr.decode(errors='replace'))
+    if generated.returncode:
+        return
+    for platform, binaries, expected_machine in (
+        ('windows/amd64', {'app.exe', 'helper.exe'}, 0x8664),
+        ('windows/arm64', {'app.exe', 'arm-helper.exe'}, 0xAA64),
+    ):
+        label = 'go-tags-' + platform.split('/')[1]
+        installed, result, fixture = invoke(label, selected_runtime=tagged_runtime,
+            parameters={'SourceRef': revision}, repository_url=repository.as_uri(), platform=platform, extra=selected_env)
+        check(label + ' compiles the complete real PE family from its pinned workspace', installed.returncode == 0 and
+              result.get('source', {}).get('source_commit') == revision and
+              result.get('source', {}).get('go_tags') == ['cli', 'release'] and
+              {row['name'] for row in result.get('binaries', [])} == binaries, installed.stderr.decode(errors='replace'))
+        if installed.returncode:
+            continue
+        prefix = Path(fixture['parameters']['Prefix'])
+        check(label + ' selects dependency code and retains independently hashed executable bytes', all(
+              machine(prefix / row['name']) == expected_machine and digest(prefix / row['name']) == row['sha256'] and
+              b'selected-go-feature' in (prefix / row['name']).read_bytes() and
+              b'wrong-go-feature' not in (prefix / row['name']).read_bytes() for row in result['binaries']))
+        compiler_calls = [row for row in calls(fixture) if row['arguments'][0] in ('list', 'build')]
+        check(label + ' passes the same literal tags to provider selection and every compiler', len(compiler_calls) == 4 and all(
+              row['arguments'][row['arguments'].index('-tags') + 1] == 'cli,release' and
+              row['go_environment']['GOFLAGS'] == '' for row in compiler_calls) and no_http(fixture))
+    for index, tags in enumerate((None, 'cli', ['cli', 'cli'], ['bad,tag'], ['-race'], ['bad tag'], ['tag\n'], ['x' * 129], ['x' + str(n) for n in range(65)])):
+        override = copy.deepcopy(tagged_policy['source']); override['go_tags'] = tags
+        refused, _, fixture = invoke('go-tags-invalid-' + str(index), selected_runtime=tagged_runtime,
+            source_policy_override=override, parameters={'SourceRef': revision}, repository_url=repository.as_uri())
+        check('invalid embedded Go tag policy refuses before Git/compiler execution ' + str(index),
+              refused.returncode == 4 and calls(fixture) == [] and no_http(fixture), refused.stderr.decode(errors='replace'))
+    original_installer = tagged_runtime.read_bytes()
+    for index, tags in enumerate((['cli', 'cli'], ['bad,tag'])):
+        config('go-tags-source', local_path=str(repository), source_go_tags=tags)
+        refused, _, _ = generate('go-tags-source', 'go-tags-invalid-generation-' + str(index))
+        check('invalid recipe cannot replace the existing Windows installer ' + str(index),
+              refused.returncode == 4 and tagged_runtime.read_bytes() == original_installer)
+
+
+if options.go_tags_only:
+    test_go_tags()
+    print(f'Windows Go tag installation checks: {passed} passed, {failed} failed', flush=True)
+    print('Real Go PE compilation and Git pins with portable PowerShell; native Windows remains unqualified.', flush=True)
+    raise SystemExit(1 if failed else 0)
 
 
 def test_rust_bootstrap():
@@ -3478,6 +3571,8 @@ def test_go_module_replacements():
           legacy.stderr.decode(errors="replace"))
 
 
+if not options.go_workspace_only and not options.go_modules_only:
+    test_go_tags()
 if not options.go_workspace_only:
     test_go_module_replacements()
 if options.go_modules_only:

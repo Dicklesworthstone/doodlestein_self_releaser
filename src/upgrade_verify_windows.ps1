@@ -485,7 +485,7 @@ function Build-DsrUpgradeBunExecutable {
 }
 
 function Build-DsrUpgradeExecutable {
-    param($Config, [string]$Binary, [string]$Work, [int]$Timeout)
+    param($Config, [string]$Binary, [string]$Work, [int]$Timeout, [Collections.IDictionary]$BuildEvidence)
     if ($Config['local_path'] -isnot [string] -or -not [IO.Path]::IsPathFullyQualified($Config['local_path'])) {
         Stop-DsrUpgradeVerification 'Source verification needs an absolute host-local repository path' 4
     }
@@ -504,6 +504,20 @@ function Build-DsrUpgradeExecutable {
     $tree = Resolve-DsrUpgradeSourcePath $root $subdir -Directory
     $language = if ($Config.Contains('language')) { $Config.language } else { '' }
     if ($language -isnot [string]) { Stop-DsrUpgradeVerification 'Source language must be a string' 4 }
+    [string[]]$goTags = @()
+    if ($Config.Contains('source_go_tags')) {
+        if ($language -cne 'go' -or $Config.source_go_tags -isnot [array] -or $Config.source_go_tags.Count -gt 64) {
+            Stop-DsrUpgradeVerification 'Go source tags require explicit language go and a bounded literal array' 4
+        }
+        $tags = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($tag in $Config.source_go_tags) {
+            if ($tag -isnot [string] -or $tag.Length -gt 128 -or
+                $tag -cnotmatch '\A[A-Za-z0-9_][A-Za-z0-9_.]*\z' -or -not $tags.Add($tag)) {
+                Stop-DsrUpgradeVerification 'Go source tags must be unique literal names' 4
+            }
+        }
+        $goTags = @($Config.source_go_tags)
+    }
     if (-not $language) {
         if (Test-Path -LiteralPath ([IO.Path]::Combine($tree, 'Cargo.toml')) -PathType Leaf) { $language = 'rust' }
         elseif (Test-Path -LiteralPath ([IO.Path]::Combine($tree, 'go.mod')) -PathType Leaf) { $language = 'go' }
@@ -588,14 +602,16 @@ function Build-DsrUpgradeExecutable {
         $null = Resolve-DsrUpgradeSourcePath $tree $entry -Directory
         $environment = @{ GOENV = 'off'; GOWORK = $(if ($workspace) { $workspace } else { 'off' });
             GOFLAGS = ''; GO111MODULE = 'on'; GOTOOLCHAIN = 'local'; GOOS = ''; GOARCH = '' }
+        [string[]]$goTagArguments = @()
+        if ($goTags.Count -gt 0) { $goTagArguments = @('-tags', [string]::Join(',', $goTags)) }
         $run.Timeout = Get-DsrUpgradeBuildDeadline $clock $Timeout
-        $listed = Invoke-DsrUpgradeCommand $compiler @('list', '-f', '{{.Name}}', "./$entry") @run -Environment $environment
+        $listed = Invoke-DsrUpgradeCommand $compiler (@('list') + $goTagArguments + @('-f', '{{.Name}}', "./$entry")) @run -Environment $environment
         if ($listed.timed_out -or (Test-DsrUpgradeInterrupted $listed.exit_code)) { Stop-DsrUpgradeVerification 'Go package selection interrupted or timed out' 5 }
         if ($listed.exit_code -ne 0 -or $listed.stdout.Trim() -cne 'main') {
             Stop-DsrUpgradeVerification 'Selected Go source is not one executable package' 6
         }
         $run.Timeout = Get-DsrUpgradeBuildDeadline $clock $Timeout
-        $built = Invoke-DsrUpgradeCommand $compiler @('build', '-o', $output, "./$entry") @run -Environment $environment
+        $built = Invoke-DsrUpgradeCommand $compiler (@('build') + $goTagArguments + @('-o', $output, "./$entry")) @run -Environment $environment
         if ($built.timed_out -or (Test-DsrUpgradeInterrupted $built.exit_code)) { Stop-DsrUpgradeVerification 'Go verification build interrupted or timed out' 5 }
         if ($built.exit_code -ne 0) { Stop-DsrUpgradeVerification ('Go verification build failed: ' + $built.stderr) 6 }
     } elseif ($language -cin @('bun', 'typescript')) {
@@ -609,6 +625,7 @@ function Build-DsrUpgradeExecutable {
     if (-not (Test-Path -LiteralPath $output -PathType Leaf) -or (Get-Item -LiteralPath $output).Length -le 0) {
         Stop-DsrUpgradeVerification 'Source build produced no executable' 6
     }
+    if ($language -ceq 'go' -and $null -ne $BuildEvidence) { $BuildEvidence['go_tags'] = @($goTags) }
     return $output
 }
 
@@ -681,8 +698,10 @@ function Invoke-DsrUpgradeRequest {
             if ($config['language'] -ceq 'python') {
                 Stop-DsrUpgradeVerification ('Python upgrade verification requires the installed updater: ' + $binary) 3
             }
-            $application = Build-DsrUpgradeExecutable $config $binary $work $Request.build_timeout
+            $buildEvidence = @{}
+            $application = Build-DsrUpgradeExecutable $config $binary $work $Request.build_timeout -BuildEvidence $buildEvidence
             $result.built_from_source = $true
+            if ($buildEvidence.Contains('go_tags')) { $result['go_tags'] = @($buildEvidence.go_tags) }
         }
         $checkEnvironment = @{}
         if ($result.built_from_source -and $config['language'] -cin @('bun', 'typescript')) {

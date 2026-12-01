@@ -5,8 +5,8 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SOURCE_MODULE="${DSR_TEST_INSTALL_SOURCE_MODULE:-$ROOT/src/install_source.sh}"
 case "$#:${1:-}" in
-    0:|1:--credentials-only|1:--go-workspaces-only) ;;
-    *) printf 'Usage: %s [--credentials-only|--go-workspaces-only]\n' "$0" >&2; exit 4 ;;
+    0:|1:--credentials-only|1:--go-workspaces-only|1:--go-tags-only) ;;
+    *) printf 'Usage: %s [--credentials-only|--go-workspaces-only|--go-tags-only]\n' "$0" >&2; exit 4 ;;
 esac
 
 # Actual offline Go builds distinguish workspace support from merely passing a
@@ -14,12 +14,15 @@ esac
 # Git's remote is the local fixture, and an independently detected hosted PID
 # namespace mismatch is the only optional watchdog boundary adaptation.
 test_go_workspaces() (
-    local dependency real_go work status=0 passed=0 failed=0 pin base_work_hash
+    local mode="${1:-workspaces}" dependency real_go work status=0 passed=0 failed=0 pin base_work_hash
     for dependency in git jq go ps; do
         command -v "$dependency" >/dev/null 2>&1 || {
             printf 'SKIP: Go workspace source builds require %s\n' "$dependency"; return 3;
         }
     done
+    if [[ "$mode" == tags ]] && ! command -v yq >/dev/null 2>&1; then
+        printf 'SKIP: generated Go tag source installer requires yq\n'; return 3
+    fi
     real_go=$(command -v go)
     "$real_go" version >/dev/null 2>&1 || {
         printf 'SKIP: Go workspace source builds require the Go compiler\n'; return 3;
@@ -66,6 +69,7 @@ test_go_workspaces() (
     local calls='' mutation=false
     go() {
         printf '%s\n' "$*" >> "$calls"
+        jq -nc --args '$ARGS.positional' -- "$@" >> "$calls.jsonl" || return 1
         local code=0
         "$real_go" "$@" || code=$?
         if $mutation && [[ "$1" == build && $code == 0 && "${GOWORK:-off}" != off ]]; then
@@ -137,9 +141,89 @@ GO
     printf '# legacy.example/dependency v1.0.0\n## explicit; go 1.22\n' > "$work/upstream/vendor/modules.txt"
     printf 'go 1.22\nuse ../outside\n' > "$work/ambient/go.work"
     printf 'module example.invalid/outside\ngo 1.22\n' > "$work/outside/go.mod"
+    if [[ "$mode" == tags ]]; then
+        local member
+        for member in app helper; do
+            printf '//go:build cli.feature && sqlite\n\npackage main\nimport ("fmt"; "example.invalid/shared")\nfunc main() { fmt.Println("%s-" + shared.Message) }\n' \
+                "$member" > "$work/upstream/app/cmd/$member/main.go"
+        done
+    fi
     workspace_commit 'Pinned sibling workspace' || return 1
     pin=$(git -C "$work/upstream" rev-parse HEAD) || return 1
     base_work_hash=$(_isb_sha256 "$work/upstream/go.work") || return 1
+    if [[ "$mode" == tags ]]; then
+        GOFLAGS=-tags=cli.feature,sqlite workspace_build ambient-tags app
+        workspace_check 'ambient Go tags cannot select a source executable' workspace_equal "$status" 6
+        workspace_check 'excluded package produces no source receipt' test ! -e "$work/ambient-tags/receipt.json"
+        GOFLAGS=-buildmode=archive GOWORK="$work/ambient/go.work" GOOS=windows GOARCH=arm64 \
+            workspace_build selected-tags app --go-tag cli.feature --go-tag sqlite
+        workspace_check 'declared Go tags build the real pinned executable family offline' workspace_equal "$status" 0
+        workspace_check 'tag-selected primary runs the pinned sibling dependency' workspace_equal \
+            "$("$work/selected-tags/output/bin/app" 2>/dev/null)" app-pinned-sibling
+        workspace_check 'tag-selected companion runs its own package' workspace_equal \
+            "$("$work/selected-tags/output/bin/helper" 2>/dev/null)" helper-pinned-sibling
+        workspace_check 'source receipt retains tag order, commit and workspace evidence' jq -e --arg pin "$pin" '
+            .go_tags == ["cli.feature","sqlite"] and .source_commit == $pin and
+            .go_workspace.path == "go.work" and [.binaries[].name] == ["helper","app"]
+        ' "$work/selected-tags.json"
+        workspace_check 'every Go list and build receives the same single literal tag list' jq -se '
+            [.[] | select(.[0] == "list" or .[0] == "build")] as $calls |
+            ($calls | length) == 4 and all($calls[];
+                ([.[] | select(. == "-tags")] | length) == 1 and
+                .[(index("-tags") + 1)] == "cli.feature,sqlite")
+        ' "$work/selected-tags.calls.jsonl"
+        mkdir -p "$work/installer-config/repos.d" || return 1
+        printf '%s\n' '{"tool_name":"go-tags","repo":"example/workspace-fixture","binary_name":"app","language":"go","source_subdir":"app","source_go_tags":["cli.feature","sqlite"],"workspace_binaries":["helper","app"]}' \
+            > "$work/installer-config/repos.d/go-tags.yaml"
+        local installer
+        installer=$(
+            export DSR_CONFIG_DIR="$work/installer-config" DSR_INSTALLER_DIR="$work/generated"
+            unset DSR_CONFIG_FILE DSR_REPOS_FILE ACT_REPOS_DIR
+            # shellcheck source=../../src/install_gen.sh
+            source "$ROOT/src/install_gen.sh" || exit 3
+            install_gen_create go-tags
+        ) 2> "$work/generation.log" || return $?
+        status=0
+        (
+            export -f gh
+            GOFLAGS=-buildmode=archive bash "$installer" --from-source --source-ref "$pin" \
+                --source-timeout 60 --dir "$work/installed" --non-interactive --yes --json
+        ) > "$work/generated-install.json" 2> "$work/generated-install.log" || status=$?
+        workspace_check 'generated Bash installer builds and installs the tag-selected family' workspace_equal "$status" 0
+        workspace_check 'generated installer reports the admitted tags and exact source commit' jq -e --arg pin "$pin" '
+            .status == "success" and .method == "source" and .source.go_tags == ["cli.feature","sqlite"] and
+            .source.source_commit == $pin and [.source.binaries[].name] == ["helper","app"]
+        ' "$work/generated-install.json"
+        workspace_check 'generated installer primary executes the selected source bytes' workspace_equal \
+            "$("$work/installed/app" 2>/dev/null)" app-pinned-sibling
+        workspace_check 'generated installer companion is committed with its primary' workspace_equal \
+            "$("$work/installed/helper" 2>/dev/null)" helper-pinned-sibling
+        local invalid case_index=0
+        for invalid in '' 'cli.feature,sqlite' 'two tags' '--race' 'cli/feature' $'cli\n' 'cli;echo'; do
+            case_index=$((case_index + 1))
+            workspace_build "invalid-tag-$case_index" app --go-tag "$invalid"
+            workspace_check "invalid Go tag $case_index is rejected before acquisition" \
+                workspace_equal "$status" 4
+            workspace_check "invalid Go tag $case_index creates no destination" test ! -e "$work/invalid-tag-$case_index"
+        done
+        workspace_build duplicate-tags app --go-tag cli.feature --go-tag cli.feature
+        workspace_check 'duplicate Go tags are rejected rather than silently normalized' workspace_equal "$status" 4
+        workspace_check 'duplicate Go tags never start acquisition' test ! -e "$work/duplicate-tags"
+        local -a too_many=()
+        for ((case_index=0; case_index<65; case_index++)); do too_many+=(--go-tag "tag$case_index"); done
+        workspace_build too-many-tags app "${too_many[@]}"
+        workspace_check 'more than 64 Go tags are rejected before acquisition' workspace_equal "$status" 4
+        printf -v invalid '%0129d' 0
+        workspace_build long-tag app --go-tag "$invalid"
+        workspace_check 'Go tags longer than 128 characters are rejected' workspace_equal "$status" 4
+        status=0
+        install_source_build example/workspace-fixture HEAD rust app "$work/non-go-tags" \
+            --allow-build --go-tag cli > "$work/non-go-tags.json" 2> "$work/non-go-tags.log" || status=$?
+        workspace_check 'Go tag options cannot be silently ignored by another language' workspace_equal "$status" 4
+        workspace_check 'non-Go tag rejection precedes acquisition' test ! -e "$work/non-go-tags"
+        printf 'Go source tag tests: %s passed, %s failed\n' "$passed" "$failed"
+        [[ $failed -eq 0 ]]; return $?
+    fi
     GOWORK="$work/ambient/go.work" GOFLAGS=-buildmode=archive GO111MODULE=off GOOS=windows GOARCH=arm64 \
         workspace_build siblings app
     workspace_check 'committed sibling workspace builds offline despite hostile ambient Go selection' workspace_equal "$status" 0
@@ -272,8 +356,9 @@ MOD
     [[ $failed -eq 0 ]]
 )
 
-if [[ "${1:-}" == --go-workspaces-only ]]; then
-    test_go_workspaces
+if [[ "${1:-}" == --go-workspaces-only || "${1:-}" == --go-tags-only ]]; then
+    if [[ "$1" == --go-tags-only ]]; then test_go_workspaces tags
+    else test_go_workspaces; fi
     exit $?
 fi
 
@@ -598,6 +683,8 @@ PY
 if [[ $# -eq 0 ]]; then
     workspace_status=0
     test_go_workspaces || workspace_status=$?
+    [[ "$workspace_status" == 0 ]] || exit "$workspace_status"
+    test_go_workspaces tags || workspace_status=$?
     [[ "$workspace_status" == 0 ]] || exit "$workspace_status"
 fi
 credential_status=0

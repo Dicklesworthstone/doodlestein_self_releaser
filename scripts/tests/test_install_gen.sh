@@ -366,6 +366,101 @@ CONFIG
     teardown
 }
 
+test_go_source_tags() {
+    local dependency
+    ((TESTS_RUN++))
+    for dependency in jq yq python3; do
+        command -v "$dependency" >/dev/null || { fail "Go source tag generation requires $dependency"; return; }
+    done
+    if python3 - "$PROJECT_ROOT" <<'PY'
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+
+project = Path(sys.argv[1])
+work = Path(tempfile.mkdtemp(prefix='dsr-generator-go-tags-'))
+print('Go tag generator evidence: ' + str(work), flush=True)
+config = work / 'config/repos.d/go-tags.yaml'
+config.parent.mkdir(parents=True)
+env = os.environ.copy()
+for name in ('DSR_CONFIG_FILE', 'DSR_REPOS_FILE', 'ACT_REPOS_DIR', 'DSR_HOSTS_FILE'):
+    env.pop(name, None)
+env.update(DSR_CONFIG_DIR=str(work / 'config'), DSR_INSTALLER_DIR=str(work / 'installers'),
+           DSR_CACHE_DIR=str(work / 'cache'), XDG_CONFIG_HOME=str(work / 'xdg-config'))
+base = dict(tool_name='go-tags', repo='example/go-tags', binary_name='go-tags',
+            language='go', targets=['windows/amd64'])
+
+def run(mode):
+    script = 'source "$1/src/install_gen.sh" || exit; if [[ "$2" == bash ]]; then install_gen_create go-tags; else _install_gen_windows_policy "$3" go-tags; fi'
+    return subprocess.run(['bash', '-c', script, '_', str(project), mode, str(config)],
+                          env=env, capture_output=True, text=True, timeout=45)
+
+def values(script, variable):
+    found = re.search(r'^' + variable + r'=\((.*?)\)\n', script, re.M | re.S)
+    assert found, variable
+    return shlex.split(found.group(1))
+
+checks = 0
+for name, changes, tags in (
+    ('absent', {}, []),
+    ('empty', {'source_go_tags': []}, []),
+    ('ordered', {'source_go_tags': ['sqlite', 'cli.feature', 'Case', 'case']}, ['sqlite', 'cli.feature', 'Case', 'case']),
+    ('literal-marker', {'source_go_tags': ['__SOURCE_CARGO_FEATURES__', '__SOURCE_CARGO_NO_DEFAULT_FEATURES__']},
+                      ['__SOURCE_CARGO_FEATURES__', '__SOURCE_CARGO_NO_DEFAULT_FEATURES__']),
+    ('maximum', {'source_go_tags': ['t%d' % i for i in range(63)] + ['a' * 128]},
+                ['t%d' % i for i in range(63)] + ['a' * 128]),
+):
+    config.write_text(json.dumps(dict(base, **changes)))
+    generated = run('bash')
+    assert generated.returncode == 0, (name, generated.stderr)
+    output = Path(generated.stdout.strip())
+    source = output.read_text()
+    assert values(source, 'SOURCE_GO_TAGS') == tags, name
+    assert values(source, 'SOURCE_CARGO_FEATURES') == [], name
+    subprocess.run(['bash', '-n', str(output)], check=True, capture_output=True)
+    windows = run('windows')
+    assert windows.returncode == 0, (name, windows.stderr)
+    assert json.loads(windows.stdout)['source']['go_tags'] == tags, (name, windows.stdout)
+    checks += 1
+    print('PASS: generated Bash and Windows Go tag policy ' + name, flush=True)
+
+config.write_text(json.dumps(dict(base, language='rust', source_features=['__SOURCE_GO_TAGS__'])))
+rust = run('bash')
+assert rust.returncode == 0, rust.stderr
+assert values(Path(rust.stdout.strip()).read_text(), 'SOURCE_CARGO_FEATURES') == ['__SOURCE_GO_TAGS__']
+checks += 1
+print('PASS: Rust feature text resembling the Go marker remains literal', flush=True)
+
+output = work / 'installers/go-tags/install.sh'
+previous = output.read_bytes()
+invalid = [None, 'cli', {}, [False], [2], [''], ['cli', 'cli'], ['cli,sqlite'],
+           ['two tags'], ['-race'], ['cli/feature'], ['cli\n'], ['é'], ['.cli'],
+           ['a' * 129], ['tag%d' % i for i in range(65)]]
+recipes = [('invalid-' + str(index), dict(base, source_go_tags=tags)) for index, tags in enumerate(invalid)]
+recipes += [('non-go-' + language, dict(base, language=language, source_go_tags=[]))
+            for language in ('rust', 'bun', 'typescript')]
+missing_language = dict(base, source_go_tags=[])
+missing_language.pop('language')
+recipes.append(('missing-language', missing_language))
+for name, recipe in recipes:
+    config.write_text(json.dumps(recipe))
+    for mode in ('bash', 'windows'):
+        result = run(mode)
+        assert result.returncode == 4, (name, mode, result.returncode, result.stderr)
+        assert output.read_bytes() == previous, (name, mode, 'replaced an existing installer')
+    checks += 1
+    print('PASS: both generators reject ' + name + ' without replacing the installer', flush=True)
+print('Go tag generation checks: %d passed' % checks, flush=True)
+PY
+    then pass 'Go source tags are typed, literal and consistent across generated runtimes'
+    else fail 'Go source tag generation or admission failed'; fi
+}
+
 # ============================================================================
 # Cleanup
 # ============================================================================
@@ -381,6 +476,11 @@ trap cleanup EXIT
 
 echo "=== Unit Tests: install_gen.sh ==="
 echo ""
+
+if [[ "${1:-}" == --go-tags-only ]]; then
+    test_go_source_tags
+    [[ $TESTS_FAILED -eq 0 ]]; exit $?
+fi
 
 echo "Template Cache Logic:"
 test_template_cache_path_logic
@@ -399,6 +499,7 @@ test_template_has_skill_archive_support
 test_template_maps_windows_arm64_target_triple
 test_generated_installer_embeds_full_skill_tree
 test_generator_preserves_caller_selection
+test_go_source_tags
 
 echo ""
 echo "=========================================="

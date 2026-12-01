@@ -1545,7 +1545,7 @@ def invoke(case, env, config, expected=0, ran=True, extra=(), force_build=True):
     receipt = envelope['details']
     assert receipt['built_from_source'] is ran and receipt['build_planned'] is False, (case.name, receipt)
     assert receipt['binary'] == config['binary_name'] and receipt['expected_version'] == '1.2.3', receipt
-    assert receipt['status'] == ('passed' if expected == 0 else 'failed'), receipt
+    assert receipt['status'] == ('passed' if expected == 0 else 'interrupted' if expected == 5 else 'failed'), receipt
     assert receipt['found_asset'] is (expected == 0), receipt
     calls = case / 'updater.calls'
     if ran:
@@ -1557,6 +1557,7 @@ def invoke(case, env, config, expected=0, ran=True, extra=(), force_build=True):
         assert receipt['exit_code'] is None and receipt['latest_version'] is None and receipt['output'] == '', receipt
     assert not (case / 'shared-cargo-target').exists(), case.name + ': shared Cargo outputs were modified'
     print('PASS: source upgrade recipe ' + case.name, flush=True)
+    return receipt
 
 go_source = r'''package main
 import ("fmt"; "os")
@@ -1573,6 +1574,118 @@ rust_source = r'''fn main() {
 }
 '''
 real_cases = 0
+if sys.argv[2] == 'go-tags':
+    if not go:
+        print('Genuine Go compiler unavailable', flush=True)
+        sys.exit(77)
+    cases = [
+        ('defaults', {}, False, 0),
+        ('empty', {'source_go_tags': []}, False, 0),
+        ('selected', {'source_go_tags': ['cli.feature', 'sqlite']}, True, 0),
+        ('changed-recipe', {'source_go_tags': ['cli.feature', 'sqlite']}, True, 0),
+        ('producer-int', {'source_go_tags': ['cli.feature', 'sqlite']}, False, 5),
+        ('producer-term', {'source_go_tags': ['cli.feature', 'sqlite']}, False, 5),
+        ('producer-deadline', {'source_go_tags': ['cli.feature', 'sqlite']}, False, 5),
+        ('producer-error', {'source_go_tags': ['cli.feature', 'sqlite']}, False, 1),
+        ('admission-int', {'source_go_tags': ['cli.feature', 'sqlite']}, False, 5),
+        ('ambient-only', {}, True, 1),
+        ('duplicate', {'source_go_tags': ['cli', 'cli']}, True, 1),
+        ('scalar', {'source_go_tags': 'cli'}, True, 1),
+        ('null', {'source_go_tags': None}, True, 1),
+        ('number', {'source_go_tags': [7]}, True, 1),
+        ('empty-tag', {'source_go_tags': ['']}, True, 1),
+        ('trailing-empty-tag', {'source_go_tags': ['cli', '']}, True, 1),
+        ('comma', {'source_go_tags': ['cli,sqlite']}, True, 1),
+        ('option', {'source_go_tags': ['-race']}, True, 1),
+        ('newline', {'source_go_tags': ['cli\n']}, True, 1),
+        ('long-tag', {'source_go_tags': ['a' * 129]}, True, 1),
+        ('many-tags', {'source_go_tags': ['tag%d' % i for i in range(65)]}, True, 1),
+        ('wrong-language', {'source_go_tags': [], 'language': 'bun'}, False, 1),
+        ('inferred-language', {'source_go_tags': []}, False, 1),
+    ]
+    real_jq = shutil.which('jq')
+    failures = []
+    for name, changes, gated, expected in cases:
+        case, source, env, config = fixture('go-tags-' + name, 'go')
+        config.update(changes)
+        if name == 'inferred-language':
+            config.pop('language')
+        write(source / 'go.mod', 'module example.invalid/go-tags\n\ngo 1.19\n')
+        write(source / 'main.go', ('//go:build cli.feature && sqlite\n\n' if gated else '') + go_source)
+        write(source / 'ambient.go', '//go:build ambient\n\npackage main\nvar _ = ambientFlagsMustBeIsolated\n')
+        # This recorder delegates every invocation to the genuine compiler.
+        # A successful build can also edit the recipe to prove the returned
+        # receipt records admitted build data rather than a later reread.
+        write(case / 'bin/go', '#!/usr/bin/env python3\n'
+              'import json, os, subprocess, sys\n'
+              'args = sys.argv[1:]\n'
+              'with open(os.environ["DSR_TAG_ARGV"], "a") as out: out.write(json.dumps(args) + "\\n")\n'
+              'status = subprocess.call([' + repr(go) + ', *args])\n'
+              'if status == 0 and args[0] == "build" and os.environ.get("DSR_TAG_MUTATE"):\n'
+              '    path = os.environ["DSR_TAG_MUTATE"]\n'
+              '    with open(path) as src: recipe = json.load(src)\n'
+              '    recipe["source_go_tags"] = ["changed.after.build"]\n'
+              '    with open(path, "w") as out: json.dump(recipe, out)\n'
+              'sys.exit(status)\n')
+        (case / 'bin/go').chmod(0o755)
+        env.update(DSR_TAG_ARGV=str(case / 'go-argv.jsonl'), GOMAXPROCS='2', GOSUMDB='off',
+                   GOTELEMETRY='off', GOCACHE=str(root / 'go-cache'),
+                   GOFLAGS='-tags=cli.feature,sqlite,ambient', GOOS='plan9', GOARCH='386')
+        if name == 'changed-recipe':
+            env['DSR_TAG_MUTATE'] = str(case / 'config/repos.d/layout.yaml')
+        if name.startswith('producer-') or name == 'admission-int':
+            # Only the selected jq producer is interrupted. Every other jq
+            # call and every compiler invocation remains genuine. The main
+            # package is deliberately ungated: accepting a partial selection
+            # would compile, execute and falsely certify the complete array.
+            write(case / 'bin/jq', '#!/usr/bin/env python3\n'
+                  'import json, os, signal, subprocess, sys\n'
+                  'from pathlib import Path\n'
+                  'args = sys.argv[1:]\n'
+                  'admission = os.environ["DSR_TAG_STOP_MODE"] == "admission-int"\n'
+                  'target = (args[:3] == ["-ce", "--arg", "language"] and "source_go_tags" in args[-1]) if admission else args == ["-r", ".[]"]\n'
+                  'if target:\n'
+                  '    data = sys.stdin.read()\n'
+                  '    value = json.loads(data)\n'
+                  '    selected = value.get("source_go_tags") if admission else value\n'
+                  '    if selected == ["cli.feature", "sqlite"]:\n'
+                  '        Path(os.environ["DSR_TAG_STOP_PROOF"]).write_text("partial producer output\\n")\n'
+                  '        print(json.dumps(["cli.feature"]) if admission else "cli.feature", flush=True)\n'
+                  '        mode = os.environ["DSR_TAG_STOP_MODE"]\n'
+                  '        if mode == "producer-deadline": sys.exit(124)\n'
+                  '        if mode == "producer-error": sys.exit(1)\n'
+                  '        stop = signal.SIGTERM if mode == "producer-term" else signal.SIGINT\n'
+                  '        signal.signal(stop, signal.SIG_DFL)\n'
+                  '        os.kill(os.getpid(), stop)\n'
+                  '    sys.exit(subprocess.run([' + repr(real_jq) + ', *args], input=data, text=True).returncode)\n'
+                  'os.execv(' + repr(real_jq) + ', ["jq", *args])\n')
+            (case / 'bin/jq').chmod(0o755)
+            env.update(DSR_TAG_STOP_MODE=name, DSR_TAG_STOP_PROOF=str(case / 'jq-stopped'))
+        try:
+            receipt = invoke(case, env, config, expected=expected, ran=expected == 0)
+            calls_file = case / 'go-argv.jsonl'
+            calls = [json.loads(line) for line in calls_file.read_text().splitlines()] if calls_file.exists() else []
+            if expected == 0:
+                tags = config.get('source_go_tags', [])
+                assert receipt['go_tags'] == tags, (name, receipt)
+                assert [args[0] for args in calls] == ['list', 'build'], (name, calls)
+                for args in calls:
+                    if tags:
+                        assert args.count('-tags') == 1 and args[args.index('-tags')+1] == ','.join(tags), (name, args)
+                    else:
+                        assert '-tags' not in args, (name, args)
+            elif name == 'ambient-only':
+                assert [args[0] for args in calls] == ['list'], calls
+            else:
+                assert calls == [], (name, 'invalid policy reached compiler', calls)
+                if name.startswith('producer-') or name == 'admission-int':
+                    assert (case / 'jq-stopped').is_file(), (name, 'producer fault was not exercised')
+                    assert 'go_tags' not in receipt, (name, 'failed selection emitted build evidence', receipt)
+        except (AssertionError, subprocess.TimeoutExpired) as error:
+            failures.append(name)
+            print('FAIL: Go tags ' + name + ': ' + str(error), flush=True)
+    print('Go source tag upgrade checks: %d passed, %d failed' % (len(cases)-len(failures), len(failures)), flush=True)
+    sys.exit(1 if failures else 0)
 if sys.argv[2] == 'go-workspaces':
     if not go:
         print('Genuine Go compiler unavailable', flush=True)
@@ -2106,8 +2219,9 @@ if [[ "${1:-}" == --bun-source-only ]]; then
         "$TESTS_RUN" "$TESTS_PASSED" "$TESTS_SKIPPED" "$TESTS_FAILED"
     [[ "$TESTS_FAILED" -eq 0 ]]; exit $?
 fi
-if [[ "${1:-}" == --source-layouts-only || "${1:-}" == --go-workspaces-only ]]; then
-    if [[ "$1" == --go-workspaces-only ]]; then test_source_recipe_layouts go-workspaces
+if [[ "${1:-}" == --source-layouts-only || "${1:-}" == --go-workspaces-only || "${1:-}" == --go-tags-only ]]; then
+    if [[ "$1" == --go-tags-only ]]; then test_source_recipe_layouts go-tags
+    elif [[ "$1" == --go-workspaces-only ]]; then test_source_recipe_layouts go-workspaces
     else test_source_recipe_layouts; fi
     printf 'Source layout checks: %s; passed: %s; skipped: %s; failed: %s\n' \
         "$TESTS_RUN" "$TESTS_PASSED" "$TESTS_SKIPPED" "$TESTS_FAILED"
@@ -2159,6 +2273,7 @@ test_bun_source_upgrade
 test_rust_source_features
 test_source_recipe_layouts
 test_source_recipe_layouts go-workspaces
+test_source_recipe_layouts go-tags
 test_source_git_context
 
 echo ""

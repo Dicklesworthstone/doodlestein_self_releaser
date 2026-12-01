@@ -132,6 +132,7 @@ SOURCE_ENTRY='__SOURCE_ENTRY__'
 SOURCE_PACKAGE='__SOURCE_PACKAGE__'
 SOURCE_CARGO_FEATURES=(__SOURCE_CARGO_FEATURES__)
 SOURCE_CARGO_NO_DEFAULT_FEATURES=__SOURCE_CARGO_NO_DEFAULT_FEATURES__
+SOURCE_GO_TAGS=(__SOURCE_GO_TAGS__)
 
 __SOURCE_BUILD_ENGINE__
 
@@ -2973,9 +2974,13 @@ _install_from_source() {
     $_INSTALL_TOOLCHAIN && args+=(--install-toolchain)
     [[ -z "$SOURCE_ENTRY" ]] || args+=(--entry "$SOURCE_ENTRY")
     [[ -z "$SOURCE_PACKAGE" ]] || args+=(--package "$SOURCE_PACKAGE")
-    local feature
+    local feature tag expected_go_tags='[]'
     for feature in ${SOURCE_CARGO_FEATURES[@]+"${SOURCE_CARGO_FEATURES[@]}"}; do args+=(--feature "$feature"); done
     $SOURCE_CARGO_NO_DEFAULT_FEATURES && args+=(--no-default-features)
+    for tag in ${SOURCE_GO_TAGS[@]+"${SOURCE_GO_TAGS[@]}"}; do args+=(--go-tag "$tag"); done
+    if ((${#SOURCE_GO_TAGS[@]})); then
+        expected_go_tags=$(printf '%s\n' "${SOURCE_GO_TAGS[@]}" | jq -Rsc 'split("\n")[:-1]') || return 6
+    fi
     for name in "${_INSTALL_NAMES[@]}"; do args+=(--bin "$name"); done
     _KEEP_SOURCE_LOGS=true
     receipt=$(install_source_build "$REPO" "$ref" "$SOURCE_LANGUAGE" "$BINARY_NAME" \
@@ -2984,10 +2989,11 @@ _install_from_source() {
     # to its member. Compiler output cannot select a different installation set.
     expected_names=$(printf '%s\n' "${_INSTALL_NAMES[@]}" | jq -Rsc 'split("\n")[:-1]') || return 6
     if ! jq -es --arg repo "$REPO" --arg ref "$ref" --arg language "$SOURCE_LANGUAGE" \
-        --arg primary "$_PRIMARY_INSTALL_NAME" --argjson expected "$expected_names" '
+        --arg primary "$_PRIMARY_INSTALL_NAME" --argjson expected "$expected_names" --argjson go_tags "$expected_go_tags" '
         length == 1 and (.[0] | type == "object" and .schema_version == 1 and
         .method == "source" and .signed_release == false and
         .repository == $repo and .requested_ref == $ref and .language == $language and
+        (if $language == "go" then .go_tags == $go_tags else true end) and
         (.source_commit | type == "string" and test("^([0-9a-f]{40}|[0-9a-f]{64})$")) and
         (.sha256 | type == "string" and test("^[0-9a-f]{64}$")) and
         (.size_bytes | type == "number" and floor == . and . > 0) and
@@ -3915,6 +3921,39 @@ _install_gen_cargo_selection() {
     printf '%s\n' "$selection"
 }
 
+# One explicit, typed Go selection drives both generated runtimes. In
+# particular, an empty configured array still requires an explicit Go recipe;
+# otherwise a misspelled or omitted language could silently discard policy.
+_install_gen_go_tags() {
+    local file="$1" language="$2" selection
+    if ! command -v yq >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+        _install_gen_identities "$file" go-policy >/dev/null || return $?
+        if grep -Eq '^[[:space:]]*source_go_tags:' "$file"; then
+            log_error 'yq and jq are required to validate Go source build tags'
+            return 3
+        fi
+        printf '%s\n' '[]'
+        return 0
+    fi
+    if ! selection=$(yq -o=json -I=0 'to_entries' "$file" | jq -ces --arg language "$language" '
+        if length != 1 or (.[0] | type != "array" or
+            (all(.[]; type == "object" and (.key | type == "string")) | not) or
+            (map(.key) | unique | length) != length)
+        then error("expected one unambiguous configuration mapping") else .[0] | from_entries end |
+        if has("source_go_tags") and (.language != "go" or $language != "go")
+        then error("Go build tags require an explicit Go language") else . end |
+        (if has("source_go_tags") then .source_go_tags else [] end) |
+        if type == "array" and length <= 64 and (unique | length) == length and
+            all(.[]; type == "string" and length > 0 and length <= 128 and
+                test("\\A[A-Za-z0-9_][A-Za-z0-9_.]*\\z"))
+        then . else error("invalid Go source build tags") end
+    '); then
+        log_error 'Invalid Go source build tags'
+        return 4
+    fi
+    printf '%s\n' "$selection"
+}
+
 # The key line of a minisign public key: the line itself, or the second line
 # of a minisign.pub file. Prints nothing (status 4) for anything else.
 _install_gen_pubkey_line() {
@@ -4298,7 +4337,7 @@ install_gen_create() {
     local artifact_naming linux_libc_fallback=none workspace_binary_cases libc_independent_go_cases native_variant_cases
     local contract_model strict_release_contract=false contract_asset_cases=''
     local source_subdir source_entry source_package source_engine toolchain_engine field value output_observation
-    local cargo_selection source_cargo_features source_cargo_no_default_features
+    local cargo_selection source_cargo_features source_cargo_no_default_features go_tags source_go_tags
 
     local identities
     identities=$(_install_gen_identities "$config_file" "$tool_name") || return $?
@@ -4306,11 +4345,13 @@ install_gen_create() {
     output_observation=$(_install_gen_output inspect "$_IG_OUTPUT_DIR" "$tool_name") || return $?
     language=$(_install_gen_yaml_get "$config_file" "language" "go")
     cargo_selection=$(_install_gen_cargo_selection "$config_file" "$language") || return $?
+    go_tags=$(_install_gen_go_tags "$config_file" "$language") || return $?
     if command -v jq >/dev/null 2>&1; then
         source_cargo_features=$(jq -r '.features[] | @sh' <<< "$cargo_selection") || return 4
         source_cargo_no_default_features=$(jq -r '.no_default_features' <<< "$cargo_selection") || return 4
+        source_go_tags=$(jq -r '.[] | @sh' <<< "$go_tags") || return 4
     else
-        source_cargo_features=''; source_cargo_no_default_features=false
+        source_cargo_features=''; source_cargo_no_default_features=false; source_go_tags=''
     fi
     workflow_path=$(_install_gen_yaml_get "$config_file" "workflow" ".github/workflows/release.yml")
     local_path=$(_install_gen_yaml_get "$config_file" "local_path" "")
@@ -4619,10 +4660,17 @@ install_gen_create() {
         fi
     fi
 
-    # Substitute these validated literals last. A legal Cargo feature can look
-    # like a template marker; it must remain literal data in the generated list.
+    # Substitute the applicable language's literals last. A legal tag or Cargo
+    # feature can look like the other language's template marker; clear that
+    # inapplicable placeholder before inserting data that must stay literal.
     template="${template//__SOURCE_CARGO_NO_DEFAULT_FEATURES__/"$source_cargo_no_default_features"}"
-    template="${template//__SOURCE_CARGO_FEATURES__/"$source_cargo_features"}"
+    if [[ "$language" == go ]]; then
+        template="${template//__SOURCE_CARGO_FEATURES__/"$source_cargo_features"}"
+        template="${template//__SOURCE_GO_TAGS__/"$source_go_tags"}"
+    else
+        template="${template//__SOURCE_GO_TAGS__/"$source_go_tags"}"
+        template="${template//__SOURCE_CARGO_FEATURES__/"$source_cargo_features"}"
+    fi
     output_file=$(printf '%s\n' "$template" | _install_gen_output "$output_mode" \
         "$_IG_OUTPUT_DIR" "$tool_name" "$output_observation") || return $?
     if [[ "$output_mode" == preview ]]; then
@@ -4651,7 +4699,7 @@ install_gen_create() {
 _install_gen_windows_policy() (
     local config_file="$1" requested="$2" identities tool repo binary config_dir config_tool
     local document targets platform triple format archive_formats local_path key contract_model
-    local names row plan name source_policy cargo_selection policy='{}' version_marker='0.0.0-DSRINSTALLERVERSION'
+    local names row plan name source_policy cargo_selection go_tags policy='{}' version_marker='0.0.0-DSRINSTALLERVERSION'
     command -v yq >/dev/null && command -v jq >/dev/null || {
         log_error 'yq and jq are required to generate a PowerShell installer'; return 3;
     }
@@ -4668,7 +4716,8 @@ _install_gen_windows_policy() (
     export DSR_REPOS_FILE=''
     document=$(_config_read_single_mapping_json "$config_file") || return 4
     cargo_selection=$(_install_gen_cargo_selection "$config_file" "$(jq -r '.language // ""' <<< "$document")") || return $?
-    source_policy=$(jq -c --argjson cargo "$cargo_selection" '
+    go_tags=$(_install_gen_go_tags "$config_file" "$(jq -r '.language // ""' <<< "$document")") || return $?
+    source_policy=$(jq -c --argjson cargo "$cargo_selection" --argjson go_tags "$go_tags" '
         def source_path:
             type == "string" and length > 0 and length <= 1024 and
             (. == "." or (split("/") | length <= 64 and all(.[];
@@ -4680,7 +4729,8 @@ _install_gen_windows_policy() (
             {language:.language, subdir:(.source_subdir // "."), entry:(.source_entry // "")} as $source |
             if ($source.subdir | source_path) and ($source.entry | type == "string" and (. == "" or source_path)) and
                 ((.source_package // "") == "")
-            then $source else error("invalid Windows Go/Bun source selection") end
+            then $source + (if .language == "go" then {go_tags:$go_tags} else {} end)
+            else error("invalid Windows Go/Bun source selection") end
         elif .language == "rust" then
             {language:"rust", subdir:(.source_subdir // "."), package:(.source_package // "")} as $source |
             if ($source.subdir | source_path) and

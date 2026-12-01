@@ -188,6 +188,12 @@ case "${DSR_UPGRADE_FIXTURE_TRANSPORT:-normal}" in
 esac
 # Execute the exact remote command with its supplied stdin. There is no
 # installed DSR on this PATH and no replacement for any production helper.
+if [[ "${DSR_UPGRADE_FIXTURE_TRANSPORT:-normal}" == wrong-go-tags ]]; then
+    status=0
+    result=$(bash --noprofile --norc -c "$*") || status=$?
+    printf '%s\n' "$result" | jq -c '.go_tags=["changed.in.transit"]' || exit 64
+    exit "$status"
+fi
 exec bash --noprofile --norc -c "$*"
 EOF
 chmod +x "$WORK/transport/ssh" || exit 1
@@ -222,6 +228,106 @@ run_prepared_plan() {
         upgrade_verify_hosts_plan "$plan" --json
     ' _ "$ROOT" "$1" > "$CASE/stdout" 2> "$CASE/stderr" || STATUS=$?
 }
+
+# The SSH boundary adapter still executes the complete bundled worker and real
+# Go compiler. Distinct conditional source bytes prove tags cross the request,
+# frozen-plan, build and receipt boundaries rather than only a planner field.
+test_go_tags() {
+    local flavor invalid index=0
+    export DSR_GO_TAG_REAL
+    DSR_GO_TAG_REAL=$(command -v go) || return 1
+    cat > "$WORK/transport/go" <<'EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+if [[ -n "${DSR_GO_TAG_ARGV:-}" ]]; then
+    jq -nc --args '$ARGS.positional' -- "$@" >> "$DSR_GO_TAG_ARGV" || exit 1
+fi
+exec "$DSR_GO_TAG_REAL" "$@"
+EOF
+    chmod +x "$WORK/transport/go" || return 1
+    for flavor in local remote; do
+        printf '//go:build !cli.feature || !sqlite\n\npackage main\nconst buildFlavor = "%s"\n' "$flavor" \
+            > "$WORK/$flavor-source/module/cmd/upgrader/flavor.go"
+        printf '//go:build cli.feature && sqlite\n\npackage main\nconst buildFlavor = "%s-tagged"\n' "$flavor" \
+            > "$WORK/$flavor-source/module/cmd/upgrader/tagged.go"
+    done
+    new_case go-tags-default
+    run_module upgrade-demo --host remote --version 1.2.3 --build-from-source
+    check 'unconfigured remote Go build reports an empty admitted selection' report_is \
+        '.summary.passed == 1 and .checks[0].go_tags == [] and .checks[0].built_from_source == true'
+    check 'unconfigured source still executes its ordinary implementation' jq -es \
+        'length == 1 and .[0].flavor == "remote"' "$CASE/updater.jsonl"
+
+    jq '.source_go_tags=["sqlite","cli.feature"]' "$WORK/original-recipe.json" \
+        > "$ACT_REPOS_DIR/upgrade-demo.yaml" || return 1
+    new_case go-tags-selected
+    export DSR_GO_TAG_ARGV="$CASE/go-argv.jsonl"
+    GOFLAGS=-tags=ambient GOOS=plan9 GOARCH=386 \
+        run_module upgrade-demo --host remote,local --version 1.2.3 --build-from-source
+    check 'configured Go tags execute on both selected native workers' test "$STATUS" -eq 0
+    check 'both worker receipts retain declared tag order' report_is \
+        '.summary.passed == 2 and all(.checks[]; .built_from_source == true and .go_tags == ["sqlite","cli.feature"])'
+    check 'the actual freshly compiled programs contain the tag-selected bytes' jq -es \
+        'map(.flavor) == ["remote-tagged","local-tagged"]' "$CASE/updater.jsonl"
+    check 'both workers resolve and compile with identical literal tags' jq -se '
+        length == 4 and all(.[]; (.[0] == "list" or .[0] == "build") and
+            ([.[] | select(. == "-tags")] | length) == 1 and .[(index("-tags")+1)] == "sqlite,cli.feature")
+    ' "$DSR_GO_TAG_ARGV"
+
+    new_case go-tags-plan
+    run_module upgrade-demo --host remote --version 1.2.3 --build-from-source --prepare-plan
+    check 'prepared host request retains the complete Go tag selection' report_is \
+        '.checks[0].request.config.source_go_tags == ["sqlite","cli.feature"]'
+    cp "$CASE/stdout" "$WORK/go-tags-plan.json" || return 1
+    jq '.source_go_tags=["changed.after.planning"]' "$WORK/original-recipe.json" \
+        > "$ACT_REPOS_DIR/upgrade-demo.yaml" || return 1
+    new_case go-tags-frozen
+    run_prepared_plan "$WORK/go-tags-plan.json"
+    check 'retained plan executes its admitted tags after the live recipe changes' test "$STATUS" -eq 0
+    check 'frozen plan runs the configured tagged implementation' jq -es \
+        'length == 1 and .[0].flavor == "remote-tagged"' "$CASE/updater.jsonl"
+    check 'frozen receipt records the tags compiled by that plan' report_is \
+        '.checks[0].go_tags == ["sqlite","cli.feature"]'
+
+    new_case go-tags-wrong-receipt
+    DSR_UPGRADE_FIXTURE_TRANSPORT=wrong-go-tags run_prepared_plan "$WORK/go-tags-plan.json"
+    check 'a worker receipt with different Go tags cannot certify the requested build' test "$STATUS" -eq 1
+    check 'tag receipt mismatch is a transport failure without a passing check' report_is \
+        '.summary.passed == 0 and .checks[0].phase == "transport"'
+
+    for invalid in 'null' '"cli"' '["cli","cli"]' '["cli,sqlite"]' '["-race"]' '["cli\n"]'; do
+        index=$((index + 1))
+        jq --argjson tags "$invalid" '.source_go_tags=$tags' "$WORK/original-recipe.json" \
+            > "$ACT_REPOS_DIR/upgrade-demo.yaml" || return 1
+        new_case "go-tags-invalid-$index"
+        run_module upgrade-demo --host remote --build-from-source
+        check "invalid transported Go policy $index fails admission" test "$STATUS" -eq 4
+        check "invalid transported Go policy $index never starts SSH or an updater" no_execution
+    done
+    for flavor in rust absent; do
+        jq --arg language "$flavor" '.source_go_tags=[] |
+            if $language == "absent" then del(.language) else .language=$language end' \
+            "$WORK/original-recipe.json" > "$ACT_REPOS_DIR/upgrade-demo.yaml" || return 1
+        new_case "go-tags-language-$flavor"
+        run_module upgrade-demo --host remote --build-from-source
+        check "empty Go policy still requires explicit Go language ($flavor)" test "$STATUS" -eq 4
+        check "wrong Go language ($flavor) never starts a worker" no_execution
+    done
+    jq '.checks[0].request.config.source_go_tags=["-race"]' "$WORK/go-tags-plan.json" \
+        > "$WORK/go-tags-invalid-plan.json" || return 1
+    new_case go-tags-invalid-plan
+    run_prepared_plan "$WORK/go-tags-invalid-plan.json"
+    check 'malformed tags in a retained plan fail complete admission' test "$STATUS" -eq 4
+    check 'malformed retained policy starts no worker' no_execution
+    cp "$WORK/original-recipe.json" "$ACT_REPOS_DIR/upgrade-demo.yaml" || return 1
+    unset DSR_GO_TAG_ARGV
+}
+
+if [[ "${1:-}" == --go-tags-only ]]; then
+    test_go_tags || exit $?
+    printf 'Go tag host verification: %s checks, %s failures\n' "$checks" "$failures"
+    [[ $failures -eq 0 ]]; exit $?
+fi
 
 # A mixed release matrix can verify an installed Python console script alongside
 # native executables without compiling or installing anything on the worker.
@@ -301,6 +407,8 @@ check 'remote bundled runner executes a real Go compiler' test "$STATUS" -eq 0
 check 'per-host source checkout mapping is honored' jq -es 'length == 1 and .[0].flavor == "remote"' "$CASE/updater.jsonl"
 check 'remote source result retains version and host binding' report_is \
     '.checks[0].host == "remote" and .checks[0].built_from_source == true and .checks[0].latest_version == "1.2.3"'
+
+test_go_tags || exit $?
 
 new_case dry-run
 run_module upgrade-demo --host local,remote --version 1.2.3 --build-from-source --dry-run

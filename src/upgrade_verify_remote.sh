@@ -62,7 +62,7 @@ _upgrade_host_recipe() {
          upgrade_check_args:(if $source | has("upgrade_check_args") then $source.upgrade_check_args
                              else ["upgrade","--check"] end)} |
         reduce ["language","source_subdir","source_entry","source_package",
-                "source_features","source_no_default_features"][] as $field
+                "source_features","source_no_default_features","source_go_tags"][] as $field
             (.; if $source | has($field) then .[$field] = $source[$field] else . end) |
         select((.binary_name | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9_.+-]*$") and
                     (test("[[:cntrl:]]") | not)) and
@@ -81,7 +81,11 @@ _upgrade_host_recipe() {
                 type == "string" and length > 0 and length <= 128 and
                 test("^[A-Za-z0-9_][A-Za-z0-9_.+-]*(/[A-Za-z0-9_][A-Za-z0-9_.+-]*)?$") and
                 (test("[[:cntrl:]]") | not)))) |
-        select((has("source_no_default_features") | not) or (.source_no_default_features | type == "boolean"))
+        select((has("source_no_default_features") | not) or (.source_no_default_features | type == "boolean")) |
+        select((has("source_go_tags") | not) or (.language == "go" and
+            (.source_go_tags | type == "array" and length <= 64 and length == (unique | length) and
+                all(.[]; type == "string" and length > 0 and length <= 128 and
+                    test("\\A[A-Za-z0-9_][A-Za-z0-9_.]*\\z")))))
     ' <<< "$recipe"); then
         log_error "Invalid upgrade/source recipe for $tool"
         return 4
@@ -343,6 +347,8 @@ _upgrade_host_execute() (
              (.observed_hostname | type == "string" and length > 0))) |
         select(.status != "passed" or (.exit_code == 0 and
             ($request.version=="" or .latest_version == ($request.version | ltrimstr("v"))))) |
+        select((.built_from_source != true or $request.config.language != "go") or
+            .go_tags == ($request.config.source_go_tags // [])) |
         select($code != 0 or .status == "passed" or .status == "skipped") |
         select(if $code == 5 then .status == "interrupted" else .status != "interrupted" end)
     ' <<< "$result" 2>/dev/null); then
@@ -543,7 +549,11 @@ upgrade_verify_hosts_plan() (
                          length == (unique | length) and all(.[]; text and length > 0 and length <= 128 and
                             test("^[A-Za-z0-9_][A-Za-z0-9_.+-]*(/[A-Za-z0-9_][A-Za-z0-9_.+-]*)?$")))) and
                     ((has("source_no_default_features") | not) or
-                        (.source_no_default_features | type == "boolean"))))))
+                        (.source_no_default_features | type == "boolean")) and
+                    ((has("source_go_tags") | not) or (.language == "go" and
+                        (.source_go_tags | type == "array" and length <= 64 and length == (unique | length) and
+                            all(.[]; type == "string" and length > 0 and length <= 128 and
+                                test("\\A[A-Za-z0-9_][A-Za-z0-9_.]*\\z")))))))))
     ' <<< "$plan" 2>/dev/null); then
         log_error 'Invalid retained upgrade verification plan'
         if $structured; then

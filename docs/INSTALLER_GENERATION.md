@@ -1064,6 +1064,39 @@ the focused real Git/Cargo regression with:
 bash scripts/tests/test_install_source_family.sh --cargo-source-providers-only
 ```
 
+### Go source build tags
+
+Use an explicit recipe selection when a Go executable or its dependencies need
+build tags:
+
+```yaml
+language: go
+binary_name: app
+workspace_binaries: [app, helper]
+source_go_tags: [cli, release]
+```
+
+`source_go_tags` is an optional array of at most 64 unique, case-sensitive
+strings. Each tag is 1–128 ASCII characters and matches
+`[A-Za-z0-9_][A-Za-z0-9_.]*`. Duplicates, commas, whitespace, shell expressions,
+and option-shaped strings are rejected. Even an empty array requires explicit
+`language: go`. Invalid policy stops generation before replacing an installer.
+
+Generated Bash and Windows installers pass the same literal `-tags` selection
+to both `go list` and `go build`, including every executable in a family. The
+selection also applies to configured source subdirectories and committed Go
+workspaces. Ambient `GOFLAGS` cannot supply or replace these tags. DSR leaves
+Go's normal platform and automatic build constraints in effect and does not
+infer a source selection from an arbitrary native build command.
+
+Go source receipts record the requested ordered array in `go_tags`, with an
+empty array when no tags are selected. This describes the requested selection,
+not a complete list of all constraints satisfied by the compiler. Local and
+remote source-based upgrade verification use the same recipe selection and
+retain it in their source-build result. Generated installers have no end-user
+tag override. Direct Bash callers of `install_source_build` may supply repeated
+literal `--go-tag NAME` arguments under the same validation rules.
+
 ### Rust source features
 
 Use the repository recipe to select Cargo features for both generated Bash and
