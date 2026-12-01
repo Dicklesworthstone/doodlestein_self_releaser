@@ -1507,9 +1507,10 @@ test_bootstrap_rust_requirement() (
   bootstrap_rust_proxies working || return 1
   original_path="$PATH"
   case "$mode" in
-    exact-compatible|legacy-precedence) export BOOT_PROXY_VERSION=1.82.0 ;;
-    exact-newer) export BOOT_PROXY_VERSION=1.85.0 ;;
-    interrupted) export BOOT_PROXY_MODE=interrupted ;;
+    exact-compatible|legacy-precedence|no-consent-compatible) export BOOT_PROXY_VERSION=1.82.0 ;;
+    exact-newer|no-consent-newer) export BOOT_PROXY_VERSION=1.85.0 ;;
+    interrupted|no-consent-interrupted) export BOOT_PROXY_MODE=interrupted ;;
+    no-consent-missing) export BOOT_PROXY_MODE=missing ;;
   esac
   printf '[toolchain]\nchannel = "1.82.0"\n' > "$BOOT_CASE/tree/rust-toolchain.toml"
   case "$mode" in
@@ -1518,7 +1519,7 @@ test_bootstrap_rust_requirement() (
       printf '[toolchain]\nchannel = "1.85.0"\n' > "$BOOT_CASE/tree/rust-toolchain.toml" ;;
     wrong-private)
       printf '[toolchain]\nchannel = "1.85.0"\n' > "$BOOT_CASE/tree/rust-toolchain.toml" ;;
-    duplicate-profile)
+    duplicate-profile|no-consent-duplicate-profile)
       printf 'profile = "minimal"\nprofile = "default"\n' >> "$BOOT_CASE/tree/rust-toolchain.toml" ;;
     duplicate-components)
       printf 'components = []\ncomponents = []\n' >> "$BOOT_CASE/tree/rust-toolchain.toml" ;;
@@ -1526,25 +1527,30 @@ test_bootstrap_rust_requirement() (
       printf 'targets = []\ntargets = []\n' >> "$BOOT_CASE/tree/rust-toolchain.toml" ;;
     commented-legacy)
       printf '1.82.0 # pinned\n' > "$BOOT_CASE/tree/rust-toolchain" ;;
-    no-consent) _ISB_INSTALL_TOOLCHAIN=false ;;
   esac
+  [[ "$mode" != no-consent* ]] || _ISB_INSTALL_TOOLCHAIN=false
   RUSTUP_TOOLCHAIN=unrelated _isb_prepare_toolchain rust "$BOOT_CASE/tree" "$BOOT_CASE/build" 5 \
     > "$BOOT_CASE/activation.out" 2> "$BOOT_CASE/activation.log" || status=$?
   case "$mode" in
     exact-old|exact-newer)
       [[ "$status" == 0 && "$(command -v rustc)" == "$BOOT_ROOT/cargo/bin/rustc" &&
          -f "$BOOT_ROOT/receipt.json" && ! -e "$BOOT_CASE/existing-rustup" && ! -e "$BOOT_CASE/existing-cargo" ]] ;;
-    exact-compatible|legacy-precedence)
-      [[ "$status" == 0 && "$PATH" == "$original_path" && ! -e "$BOOT_CASE/requests" && ! -e "$BOOT_ROOT" ]] ;;
+    exact-compatible|legacy-precedence|no-consent-compatible)
+      [[ "$status" == 0 && "$PATH" == "$original_path" && -e "$BOOT_CASE/probe-calls" &&
+         ! -e "$BOOT_CASE/requests" && ! -e "$BOOT_ROOT" ]] ;;
     wrong-private)
       [[ "$status" == 7 && -f "$BOOT_ROOT/receipt.json" &&
          -f "$BOOT_CASE/build/toolchain-ready-probe.log" ]] ;;
-    duplicate-*|commented-legacy)
+    duplicate-*|commented-legacy|no-consent-duplicate-profile)
       [[ "$status" == 4 && ! -e "$BOOT_CASE/probe-calls" && ! -e "$BOOT_CASE/requests" ]] ;;
-    interrupted)
+    interrupted|no-consent-interrupted)
       [[ "$status" == 5 && ! -e "$BOOT_CASE/requests" && ! -e "$BOOT_ROOT" ]] ;;
-    no-consent)
-      [[ "$status" == 0 && "$PATH" == "$original_path" && ! -e "$BOOT_CASE/probe-calls" && ! -e "$BOOT_CASE/requests" ]] ;;
+    no-consent|no-consent-newer|no-consent-missing)
+      # The old bypass accepted an incompatible installed compiler here.
+      # Declining acquisition must still enforce the pinned requirements.
+      [[ "$status" == 3 && "$PATH" == "$original_path" && -e "$BOOT_CASE/probe-calls" &&
+         ! -e "$BOOT_CASE/requests" && ! -e "$BOOT_ROOT" ]] &&
+        grep -Fq -- '--install-toolchain' "$BOOT_CASE/activation.log" ;;
   esac
 )
 
@@ -1610,7 +1616,8 @@ run_rust_bootstrap_tests() {
   run_test "bootstrap_rust_probe_timeout_refused" test_bootstrap_rust_probe_timeout_refused
   local mode route real_rustup
   for mode in exact-old exact-newer exact-compatible legacy-precedence wrong-private \
-      duplicate-profile duplicate-components duplicate-targets commented-legacy interrupted no-consent; do
+      duplicate-profile duplicate-components duplicate-targets commented-legacy interrupted no-consent \
+      no-consent-compatible no-consent-newer no-consent-missing no-consent-interrupted no-consent-duplicate-profile; do
     run_test "bootstrap_rust_$mode" test_bootstrap_rust_requirement "$mode"
   done
   for mode in parent untracked modified linked; do

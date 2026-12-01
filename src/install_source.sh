@@ -1128,7 +1128,7 @@ _isb_prepare_toolchain() {
     esac
     [[ -z "$go_requirements" ]] || bootstrap_options+=(--go-requirements "$go_requirements")
     case "$language" in rust) command=cargo ;; go) command=go ;; *) command=bun ;; esac
-    if [[ "$language" == rust && "${_ISB_INSTALL_TOOLCHAIN:-false}" == true ]]; then
+    if [[ "$language" == rust ]]; then
         if ! declare -F _tc_version_ge >/dev/null 2>&1 || ! declare -F toolchain_bootstrap >/dev/null 2>&1; then
             source_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P) || return 3
             [[ -f "$source_dir/toolchain_detect.sh" && ! -L "$source_dir/toolchain_detect.sh" ]] || return 3
@@ -1161,16 +1161,20 @@ _isb_prepare_toolchain() {
     if command -v "$command" >/dev/null 2>&1 &&
        { [[ "$language" != rust ]] || command -v rustc >/dev/null 2>&1; }; then
         installed=true
-        # Compiler-install consent controls replacement, not whether Bun may
-        # ignore the selected package.json. Validate an existing Bun for both
-        # source routes before dependency installation or compilation starts.
-        [[ "${_ISB_INSTALL_TOOLCHAIN:-false}" == true || "$command" == bun ]] || return 0
+        # Compiler-install consent controls replacement. Rust and Bun must
+        # satisfy committed compiler requirements even when acquisition was
+        # not authorized, before repository code or dependency installs run.
+        [[ "${_ISB_INSTALL_TOOLCHAIN:-false}" == true || "$language" == rust || "$command" == bun ]] || return 0
         if [[ "$language" == rust ]]; then
             _isb_rust_compatible "$tree" "$output/toolchain-existing" "$limit" "$rust_requirement" \
                 "$rust_selection" false "$rust_selected" "$output/toolchain-probe.log" || status=$?
             ((status != 0)) || return 0
             ((status != 5 && status < 128)) || return 5
             ((status == 1)) || return "$status"
+            if [[ "${_ISB_INSTALL_TOOLCHAIN:-false}" != true ]]; then
+                _isb_log 'The existing Rust commands cannot satisfy the selected source requirements; install a compatible compiler or opt in with --install-toolchain'
+                return 3
+            fi
             _isb_log 'The existing Rust commands cannot satisfy the selected source requirements; preparing an isolated toolchain'
             status=0
         fi
@@ -2147,17 +2151,15 @@ _isb_compile() (
             if ! $rch_delivery; then
                 local rust_selection='' rust_windows=false selected_name
                 local -a selected_names=()
-                if [[ "${_ISB_INSTALL_TOOLCHAIN:-false}" == true ]]; then
-                    case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) rust_windows=true ;; esac
-                    for selected_name in "${binaries[@]}"; do
-                        selected_name=$(_isb_binary_name "$selected_name") || return 4
-                        $rust_windows && selected_name="${selected_name%.exe}"
-                        selected_names+=("$selected_name")
-                    done
-                    rust_selection=$(printf '%s\n' "${selected_names[@]}" | jq -Rsc \
-                        --arg package "$package" --argjson windows "$rust_windows" \
-                        '{package:$package,windows:$windows,names:(split("\n")[:-1])}') || return 1
-                fi
+                case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) rust_windows=true ;; esac
+                for selected_name in "${binaries[@]}"; do
+                    selected_name=$(_isb_binary_name "$selected_name") || return 4
+                    $rust_windows && selected_name="${selected_name%.exe}"
+                    selected_names+=("$selected_name")
+                done
+                rust_selection=$(printf '%s\n' "${selected_names[@]}" | jq -Rsc \
+                    --arg package "$package" --argjson windows "$rust_windows" \
+                    '{package:$package,windows:$windows,names:(split("\n")[:-1])}') || return 1
                 _isb_prepare_toolchain "$language" "$tree" "$output" "$limit" "$rust_selection" || return $?
             fi
             # rustup proxies may auto-install a missing repository-selected

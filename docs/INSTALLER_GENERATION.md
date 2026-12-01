@@ -1546,25 +1546,39 @@ requirements preserve the previous installation:
 bash scripts/tests/test_generated_installer_source.sh --bun-requirements-only
 ```
 
-For Rust, bootstrap consent checks compiler availability, the committed
-toolchain selector and the declared minimum version of the packages that supply
-the selected executables. Bounded, locked, offline Cargo metadata resolves
-workspace inheritance and uses the same provider selection and committed-source
-admission as compilation. An unrelated workspace member's higher minimum does
-not force an upgrade. This check covers declared selected-provider requirements;
-Cargo still validates dependencies and the complete build.
+Ordinary Rust source builds check compiler availability, the committed toolchain
+selector and the declared minimum version of the packages that supply the
+selected executables, with or without `--install-toolchain`. Bounded, locked,
+offline Cargo metadata resolves workspace inheritance and uses the same
+provider selection and committed-source admission as compilation. An unrelated
+workspace member's higher minimum does not force an upgrade. This check covers
+declared selected-provider requirements; Cargo still validates dependencies and
+the complete build.
 
 An exact released pin must match exactly, including when the host compiler is
 newer. Named or dated channels use Rustup's installed compiler selection with
 automatic installation disabled. A missing or incompatible compiler, or an old
 Cargo that cannot read the selected metadata, permits one verified private
-bootstrap. Additional component/target requests and unsupported toolchain TOML
-are delegated to private Rustup. Ambiguous duplicate keys and uncommitted or
-linked controlling files are refused. The private compiler must pass the same
-source and version checks before compilation; a successful download alone is
-insufficient. Probe timeout or interruption stops before acquisition. Without
-the explicit opt-in, existing compiler behavior and the no-download policy
-remain unchanged.
+bootstrap only with explicit `--install-toolchain` consent. Without that opt-in,
+an incompatible compiler returns dependency failure before repository build
+scripts or compilation run. Existing compatible compilers are reused. A
+committed selector outranks an ambient `RUSTUP_TOOLCHAIN` override only within
+this source attempt; the caller's environment remains unchanged. Additional
+component/target requests and unsupported toolchain TOML are delegated to
+private Rustup and also require the opt-in. Ambiguous duplicate keys and
+uncommitted or linked controlling files are refused. The private compiler must
+pass the same source and version checks before compilation; a successful
+download alone is insufficient. Probe timeout or interruption stops before
+acquisition. Explicit RCH delivery retains its separate remote compiler contract.
+
+The focused regression uses genuine Git, Cargo, Rust and executable families to
+cover compatible and incompatible pins, inherited provider minimum versions,
+malformed selectors, caller environment preservation and refusal of unauthorized
+compiler acquisition:
+
+```bash
+bash scripts/tests/test_install_source_family.sh --rust-requirements-only
+```
 
 Downloads use official HTTPS endpoints and verified SHA-256 metadata before
 execution. Go also verifies the advertised archive size and admits only regular

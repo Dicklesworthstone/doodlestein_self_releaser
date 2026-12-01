@@ -6,9 +6,212 @@
 set -uo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 case "$#:${1:-}" in
-    0:|1:--bun-contracts-only|1:--bun-workspaces-only|1:--cargo-delivery-only|1:--cargo-source-providers-only) ;;
-    *) printf 'Usage: %s [--bun-contracts-only|--bun-workspaces-only|--cargo-delivery-only|--cargo-source-providers-only]\n' "$0" >&2; exit 4 ;;
+    0:|1:--bun-contracts-only|1:--bun-workspaces-only|1:--cargo-delivery-only|1:--cargo-source-providers-only|1:--rust-requirements-only) ;;
+    *) printf 'Usage: %s [--bun-contracts-only|--bun-workspaces-only|--cargo-delivery-only|--cargo-source-providers-only|--rust-requirements-only]\n' "$0" >&2; exit 4 ;;
 esac
+
+# Compiler acquisition consent must not determine whether the pinned source's
+# compiler requirements apply. These cases use genuine Git, Cargo, rustc and
+# native executables. Only Git's transport maps to a local committed repository;
+# any compiler acquisition is explicitly refused and recorded.
+test_rust_source_requirements() (
+    local dependency fixtures upstream sysroot real_cargo real_rustc version status=0 good=0 bad=0 calls=''
+    local current_pin selector_before caller_before rustup_bin='' rustup_compiler=''
+    for dependency in git jq cargo rustc ps cmp; do
+        command -v "$dependency" >/dev/null 2>&1 || {
+            printf 'SKIP: Rust source requirements need %s\n' "$dependency"; return 77;
+        }
+    done
+    sysroot=$(rustc --print sysroot) || return 77
+    real_cargo="$sysroot/bin/cargo"; real_rustc="$sysroot/bin/rustc"
+    [[ -x "$real_cargo" && -x "$real_rustc" ]] || return 77
+    version=$("$real_rustc" --version) || return 77
+    if [[ "$version" =~ ^rustc\ ([0-9]+\.[0-9]+\.[0-9]+)\  ]]; then
+        version="${BASH_REMATCH[1]}"
+    else
+        printf 'SKIP: exact released Rust pins require an installed stable compiler\n'; return 77
+    fi
+    rustup_bin=$(type -P rustup || true)
+    # shellcheck source=../../src/install_source.sh
+    source "${DSR_INSTALL_SOURCE_ENGINE:-$ROOT/src/install_source.sh}"
+    # shellcheck source=../../src/toolchain_detect.sh
+    source "$ROOT/src/toolchain_detect.sh"
+    fixtures=$(mktemp -d "${TMPDIR:-/tmp}/dsr-rust-requirements.XXXXXXXX") || return 1
+    fixtures=$(cd "$fixtures" && pwd -P) || return 1
+    upstream="$fixtures/upstream"
+    printf 'Rust source-requirement evidence: %s\n' "$fixtures"
+    mkdir -p "$upstream/src/bin" "$fixtures/cargo-home" || return 1
+    export PATH="$sysroot/bin:$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$fixtures/gitconfig"
+    export DSR_GH_TOKEN='' GITHUB_TOKEN='' GH_TOKEN=''
+    export CARGO_HOME="$fixtures/cargo-home" CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=2
+    export RUSTUP_AUTO_INSTALL=0 RCH_DISABLED=1 RCH_CARGO_WRAPPER_BYPASS=1
+    unset RCH_CARGO_JSON_STDOUT RCH_REQUIRE_REMOTE
+    gh() { return 1; }
+    curl() { printf 'curl\n' >> "$fixtures/acquisition"; return 99; }
+    toolchain_bootstrap() { printf 'bootstrap\n' >> "$fixtures/acquisition"; return 99; }
+    cargo() {
+        printf '%s\n' "${1:-}" >> "$calls"
+        "$real_cargo" "$@"
+    }
+    requirements_check() {
+        local label="$1"; shift
+        if "$@"; then good=$((good + 1)); printf 'PASS: %s\n' "$label"
+        else bad=$((bad + 1)); printf 'FAIL: %s\n' "$label" >&2; fi
+    }
+    requirements_equal() { [[ "$1" == "$2" ]]; }
+    requirements_commit() {
+        git -C "$upstream" add . && git -C "$upstream" commit -qm "$1" || return 1
+        current_pin=$(git -C "$upstream" rev-parse HEAD)
+    }
+    requirements_build() {
+        local label="$1"; shift
+        status=0; calls="$fixtures/$label.calls"
+        : > "$calls"
+        DSR_SOURCE_REQUIREMENTS_MARKER="$fixtures/$label.build-script" \
+            install_source_build fixture/rust-requirements HEAD rust app "$fixtures/$label" \
+                --allow-build --bin helper --bin app --timeout 30 "$@" \
+                > "$fixtures/$label.json" 2> "$fixtures/$label.log" || status=$?
+    }
+    requirements_success() {
+        local label="$1" name binary
+        requirements_check "$label builds the complete pinned family" requirements_equal "$status" 0
+        requirements_check "$label binds both actual native executables and compiler identity" \
+            jq -e --arg pin "$current_pin" --arg version "$version" '
+                .source_commit == $pin and .signed_release == false and
+                (.compiler | startswith("rustc " + $version + " ")) and
+                [.binaries[].name] == ["helper", "app"] and (has("toolchain") | not)
+            ' "$fixtures/$label.json"
+        for name in app helper; do
+            binary=$(jq -r --arg name "$name" '.binaries[] | select(.name == $name) | .path' "$fixtures/$label.json")
+            requirements_check "$label executes the real $name output" requirements_equal \
+                "$("$binary" 2>/dev/null)" "pinned-$name"
+        done
+    }
+    requirements_refused() {
+        local label="$1" expected="$2"
+        requirements_check "$label returns the requirement failure status" requirements_equal "$status" "$expected"
+        requirements_check "$label cannot execute a repository build script" test ! -e "$fixtures/$label.build-script"
+        requirements_check "$label stops before cargo build" \
+            bash -c '! grep -qx build "$1"' _ "$fixtures/$label.calls"
+        requirements_check "$label emits no successful or durable receipt" \
+            bash -c '[[ ! -s "$1" && ! -e "$2" ]]' _ "$fixtures/$label.json" "$fixtures/$label/receipt.json"
+        requirements_check "$label cannot acquire an unauthorized compiler" test ! -e "$fixtures/acquisition"
+    }
+    cat > "$upstream/Cargo.toml" <<'TOML'
+[package]
+name = "requirements-family"
+version = "1.0.0"
+edition = "2021"
+[workspace]
+[workspace.package]
+rust-version = "1.60"
+TOML
+    cat > "$upstream/build.rs" <<'RUST'
+fn main() {
+    if let Ok(marker) = std::env::var("DSR_SOURCE_REQUIREMENTS_MARKER") {
+        std::fs::write(marker, "repository code executed\n").unwrap();
+    }
+}
+RUST
+    printf 'fn main() { println!("pinned-app"); }\n' > "$upstream/src/bin/app.rs"
+    printf 'fn main() { println!("pinned-helper"); }\n' > "$upstream/src/bin/helper.rs"
+    printf '[toolchain]\nchannel = "%s"\n' "$version" > "$upstream/rust-toolchain.toml"
+    git init -q -b main "$upstream" || return 1
+    git -C "$upstream" config user.name 'DSR Rust requirements fixture' || return 1
+    git -C "$upstream" config user.email 'rust-requirements@example.invalid' || return 1
+    "$real_cargo" generate-lockfile --offline --manifest-path "$upstream/Cargo.toml" || return 1
+    requirements_commit 'Exact installed Rust compiler and native executable family' || return 1
+    git config --file "$GIT_CONFIG_GLOBAL" \
+        url."file://$upstream".insteadOf https://github.com/fixture/rust-requirements.git || return 1
+
+    # Default source installs must not acquire a new cache-priming prerequisite.
+    # This manifest declares an unavailable registry dependency, but --no-deps
+    # must still supply provider requirements with an empty dependency cache.
+    mkdir -p "$fixtures/cold/src" || return 1
+    cat > "$fixtures/cold/Cargo.toml" <<'TOML'
+[package]
+name = "cold-source-metadata"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.60"
+[dependencies]
+dsr-metadata-dependency-fixture = "=1.0.0"
+TOML
+    printf 'fn main() {}\n' > "$fixtures/cold/src/main.rs"
+    calls="$fixtures/cold.calls"; status=0
+    _isb_run 30 "$fixtures/cold.log" _isb_cargo_metadata_capture \
+        "$fixtures/cold/Cargo.toml" "$fixtures/cold.json" true || status=$?
+    requirements_check 'offline provider metadata needs no primed dependency cache' requirements_equal "$status" 0
+    requirements_check 'cold metadata retains requirements without dependency resolution' jq -e \
+        '.resolve == null and .packages[0].rust_version == "1.60" and
+         [.packages[0].dependencies[].name] == ["dsr-metadata-dependency-fixture"]' "$fixtures/cold.json"
+    requirements_check 'offline metadata cannot acquire registry packages' test ! -e "$CARGO_HOME/registry"
+
+    export RUSTUP_TOOLCHAIN=dsr-nonexistent-caller-override
+    caller_before=$(declare -p PATH CARGO_HOME RUSTUP_TOOLCHAIN RUSTUP_AUTO_INSTALL)
+    selector_before=$(_isb_sha256 "$upstream/rust-toolchain.toml") || return 1
+    requirements_build compatible
+    requirements_success compatible
+    requirements_check 'source compiler selection preserves the caller environment' requirements_equal \
+        "$(declare -p PATH CARGO_HOME RUSTUP_TOOLCHAIN RUSTUP_AUTO_INSTALL)" "$caller_before"
+    requirements_check 'source compiler selection preserves the upstream selector bytes' requirements_equal \
+        "$(_isb_sha256 "$upstream/rust-toolchain.toml")" "$selector_before"
+
+    printf '[toolchain]\nchannel = "1.0.0"\n' > "$upstream/rust-toolchain.toml"
+    requirements_commit 'An installed newer compiler cannot satisfy an exact older pin' || return 1
+    requirements_build wrong-pin
+    requirements_refused wrong-pin 3
+
+    printf '[toolchain]\nchannel = "%s"\nchannel = "1.0.0"\n' "$version" > "$upstream/rust-toolchain.toml"
+    requirements_commit 'Ambiguous pinned Rust compiler declaration' || return 1
+    requirements_build duplicate-selector
+    requirements_refused duplicate-selector 4
+
+    printf '[toolchain]\nchannel = "%s"\n' "$version" > "$upstream/rust-toolchain.toml"
+    cat > "$upstream/Cargo.toml" <<'TOML'
+[package]
+name = "requirements-family"
+version = "1.0.0"
+edition = "2021"
+rust-version.workspace = true
+[workspace]
+[workspace.package]
+rust-version = "1.999"
+TOML
+    requirements_commit 'Selected providers inherit an unavailable minimum Rust version' || return 1
+    requirements_build selected-msrv
+    requirements_refused selected-msrv 3
+
+    cat > "$upstream/Cargo.toml" <<TOML
+[package]
+name = "requirements-family"
+version = "1.0.0"
+edition = "2021"
+rust-version.workspace = true
+[workspace]
+[workspace.package]
+rust-version = "$version"
+TOML
+    requirements_commit 'Selected providers inherit the compatible installed version' || return 1
+    requirements_build compatible-msrv
+    requirements_success compatible-msrv
+
+    # When a genuine Rustup proxy and this exact installed channel are present,
+    # prove the committed selector outranks an unrelated ambient override. This
+    # does not install a channel or change the user's Rustup settings.
+    if [[ -n "$rustup_bin" ]]; then
+        rustup_compiler=$(RUSTUP_TOOLCHAIN="$version" "$rustup_bin" which --toolchain "$version" rustc 2>/dev/null) || rustup_compiler=''
+    fi
+    if [[ -n "$rustup_compiler" && -x "$rustup_compiler" && -x "${rustup_bin%/*}/rustc" ]]; then
+        PATH="${rustup_bin%/*}:$PATH" requirements_build rustup-selection
+        requirements_success rustup-selection
+    else
+        printf 'SKIP: ambient Rustup override control requires the exact installed %s Rustup channel\n' "$version"
+    fi
+    requirements_check 'every default source route leaves compiler acquisition unrequested' test ! -e "$fixtures/acquisition"
+    printf 'Rust source requirement tests: %s passed, %s failed\n' "$good" "$bad"
+    [[ $bad -eq 0 ]]
+)
 
 # Real Cargo must select committed entry files, including the complete family,
 # before it can execute a repository build script. Only the explicit artifact
@@ -365,6 +568,20 @@ PY
         mkdir -p "$base/source/src" "$base/output" || return 1
         printf '[package]\nname="delivery-fixture"\nversion="1.0.0"\nedition="2021"\n' > "$base/source/Cargo.toml"
         for member in app helper; do printf 'fn main() {}\n' > "$base/source/src/$member.rs"; done
+        if [[ "$fault" == conventional || "$fault" == no-opt-in ]]; then
+            # These cases select the ordinary source compiler route, whose
+            # requirement preflight admits real committed Cargo providers.
+            # Keep the compiler-output boundary simulated, but give metadata
+            # and source custody valid inputs instead of skipping admission.
+            for member in app helper; do
+                printf '[[bin]]\nname="%s"\npath="src/%s.rs"\n' "$member" "$member" >> "$base/source/Cargo.toml"
+            done
+            command cargo generate-lockfile --offline --manifest-path "$base/source/Cargo.toml" >/dev/null || return 1
+            git init -q -b main "$base/source" || return 1
+            git -C "$base/source" add . || return 1
+            git -C "$base/source" -c user.name='DSR Cargo delivery fixture' \
+                -c user.email='delivery@example.invalid' commit -qm 'Pinned ordinary source providers' || return 1
+        fi
         export RCH_CARGO_JSON_STDOUT=1 RCH_REQUIRE_REMOTE=1
         unset RUSTC
         [[ "$fault" != unexported-mode ]] || export -n RCH_CARGO_JSON_STDOUT RCH_REQUIRE_REMOTE
@@ -739,6 +956,11 @@ test_bun_workspaces() (
     printf 'Native Bun workspaces: %s passed, %s failed\n' "$good" "$bad"
     [[ $bad -eq 0 ]]
 )
+
+if [[ "${1:-}" == --rust-requirements-only ]]; then
+    test_rust_source_requirements
+    exit $?
+fi
 
 if [[ "${1:-}" == --cargo-source-providers-only ]]; then
     test_cargo_source_providers
