@@ -1663,6 +1663,30 @@ payload. Declared tool/version identity and successful-build fields must not
 contradict the selected release. Omitting `--artifacts` retains the existing
 default directory and legacy sidecar-manifest lookup.
 
+For a recipe with `publication_mode: source-only`, `dsr release verify TOOL
+VERSION` verifies the explicit zero-asset contract without using a binary build
+manifest. Use `dsr release verify TOOL --tag EXACT_TAG` for a crate or workspace
+tag; select exactly one version or exact tag. The exact-tag grammar and source
+admission are the same as `release source-only`: the configured checkout must
+be clean, its origin must match the configured repository, and HEAD, the peeled
+local tag and the peeled GitHub tag must identify the same commit. To verify a
+historical release, first check out that tag in the configured source checkout.
+
+Source-only verification selects a unique release for the exact tag, binds its
+ID and source commit, and reads the complete paginated asset inventory between
+matching release observations. It rechecks source identity and the unchanged
+recipe and legacy-registry dependency before success. Any uploaded or unfinished
+asset makes the release incomplete (exit `1`), including assets omitted from the
+release response's embedded array. `enabled: false` still permits explicit
+verification. The JSON report identifies `publication_mode: "source-only"`,
+zero expected assets and the verified source commit. This read-only command
+does not authenticate a signing key or establish original draft-creation custody.
+
+Source-only recipes reject `--fix`, `--artifacts` and checksum-audit options
+with exit `4`; none can upload binaries into a zero-asset release. Retained native
+build manifests do not change that restriction. Ordinary binary recipes continue
+to use the manifest and repair behavior below, and do not accept exact `--tag`.
+
 Ordinary manifest verification compares declared byte counts and SHA256 hashes
 against GitHub's complete release asset inventory. A conflicting size or
 advertised digest makes the release incomplete (exit `1`), even when the name

@@ -3,6 +3,147 @@
 # repair command remains the metadata authority; it is invoked without any
 # checksum option. Never substitute a checksum audit for its release gates.
 
+# Source-only verification shares the publisher's explicit recipe, registry,
+# clean tagged checkout and peeled remote-tag authority. It never borrows a
+# binary manifest or repairs assets into a release whose inventory must be empty.
+release_verify_source_only() (
+    local tool="$1" version="$2" exact_tag="$3" fix="$4" artifacts="$5" checksums="$6"
+    local config_file="$ACT_REPOS_DIR/$tool.yaml" registry="${DSR_REPOS_FILE:-$DSR_CONFIG_DIR/repos.yaml}"
+    local config_sha='' registry_sha=absent config='' repo='' path='' tag='' sha=''
+    local scan='' release_id='' expected='' observed='' expected_draft='' release_url=''
+    local extra='[]' source_status=unverified stage=arguments error='' code=0 raw_status=0
+    local started duration details
+    started=$(date +%s)
+
+    _release_verify_source_inputs_match() {
+        [[ -f "$config_file" && ! -L "$config_file" &&
+           "$(_gh_asset_sha256 "$config_file")" == "$config_sha" ]] || return 4
+        if [[ "$registry_sha" == absent ]]; then
+            [[ ! -e "$registry" && ! -L "$registry" ]]
+        else
+            [[ -f "$registry" && ! -L "$registry" &&
+               "$(_gh_asset_sha256 "$registry")" == "$registry_sha" ]]
+        fi
+    }
+
+    _release_verify_source_check() {
+        error='Source-only verification does not accept --fix, --artifacts or checksum options'
+        [[ "$fix" == false && "$artifacts" == false && "$checksums" == false ]] || return 4
+        stage=configuration
+        error='Source-only verification requires an explicit valid recipe without legacy registry authority'
+        config_sha=$(_gh_asset_sha256 "$config_file") || return 4
+        config=$(config_source_recipe_json "$config_file" "$tool") || return $?
+        if [[ -e "$registry" || -L "$registry" ]]; then
+            registry_sha=$(_gh_asset_sha256 "$registry") || return 4
+        fi
+        config_source_registry_check "$tool" "$registry" || return $?
+        _release_verify_source_inputs_match || return 4
+        repo=$(jq -er '.repo' <<< "$config") || return 4
+        path=$(jq -er '.local_path' <<< "$config") || return 4
+        [[ "$repo" == */* ]] || repo="Dicklesworthstone/$repo"
+
+        stage=source
+        error='Source-only verification requires a clean checkout at the selected local and remote tag'
+        if [[ -n "$exact_tag" ]]; then
+            tag="$exact_tag"
+            [[ -z "$version" && "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || return 4
+        else
+            tag=$(git_ops_version_to_tag "$version") || return 4
+            [[ "$tag" =~ ^v[0-9][A-Za-z0-9._+-]*$ ]] || return 4
+        fi
+        _act_strict_git check-ref-format "refs/tags/$tag" >/dev/null || {
+            raw_status=$?
+            if _gh_operation_interrupted "$raw_status"; then return "$raw_status"; fi
+            return 4
+        }
+        sha=$(_act_strict_git -C "$path" rev-parse --verify "refs/tags/$tag^{commit}") || {
+            raw_status=$?
+            if _gh_operation_interrupted "$raw_status"; then return "$raw_status"; fi
+            return 4
+        }
+        _source_release_identity "$repo" "$path" "$tag" "$sha" || return $?
+
+        stage=release
+        error='Could not select one source-only release for the exact tag'
+        scan=$(_release_contract_scan_release_by_tag "$repo" "$tag") || {
+            raw_status=$?
+            if _gh_operation_interrupted "$raw_status"; then return "$raw_status"; fi
+            return 7
+        }
+        release_id=$(jq -er 'select(.count == 1) | .release.id' <<< "$scan") || return 7
+        expected=$(jq -ce --arg tag "$tag" --arg sha "$sha" --arg repo "$repo" '
+            .release | select(.tag_name == $tag and .target_commitish == $sha and
+                (.name | type == "string") and (.body | type == "string") and
+                (.draft | type == "boolean") and (.prerelease | type == "boolean") and
+                (.html_url | type == "string" and (test("[[:cntrl:]]") | not) and
+                    (ascii_downcase | startswith("https://github.com/" + ($repo | ascii_downcase) + "/releases/"))))
+        ' <<< "$scan") || return 7
+        expected_draft=$(jq -r '.draft' <<< "$expected") || return 7
+        release_url=$(jq -r '.html_url' <<< "$expected") || return 7
+
+        stage=inventory
+        error='Source-only release identity or complete asset inventory could not be verified'
+        observed=$(_release_contract_observe_remote_inventory "$repo" "$release_id") || {
+            raw_status=$?
+            if _gh_operation_interrupted "$raw_status"; then return "$raw_status"; fi
+            return 7
+        }
+        _source_release_metadata_matches "$observed" "$expected" "$release_id" "$expected_draft" || return 7
+        [[ "$(jq -r '.html_url' <<< "$observed")" == "$release_url" ]] || return 7
+        extra=$(jq -c '[.assets[].name] | sort' <<< "$observed") || return 7
+
+        stage=source
+        error='Source-only source identity changed during release verification'
+        _source_release_identity "$repo" "$path" "$tag" "$sha" || return $?
+        stage=configuration
+        error='Source-only recipe or legacy registry changed during release verification'
+        _release_verify_source_inputs_match || return 4
+        source_status=verified
+        stage=inventory
+        error='Source-only releases require exactly zero assets; binary repair is unavailable'
+        [[ "$extra" == '[]' ]] || return 1
+        error=''
+        stage=verified
+    }
+
+    _release_verify_source_check || code=$?
+    raw_status="$code"
+    if _gh_operation_interrupted "$code"; then
+        code=5
+        error='Source-only release verification interrupted'
+    fi
+    duration=$(($(date +%s) - started))
+    details=$(jq -nc --arg tool "$tool" --arg version "$version" --arg tag "$tag" \
+        --arg repo "$repo" --arg release_id "$release_id" --arg release_url "$release_url" \
+        --arg sha "$sha" --arg source_status "$source_status" --arg stage "$stage" --arg error "$error" \
+        --argjson code "$code" --argjson raw_status "$raw_status" --argjson fix "$fix" \
+        --argjson duration "$duration" --slurpfile extra /dev/fd/3 --slurpfile release /dev/fd/4 '
+        {tool:$tool,publication_mode:"source-only",repo:$repo,version:$version,tag:$tag,
+         release_id:(if $release_id == "" then null else ($release_id | tonumber) end),
+         release_url:$release_url,manifest_found:false,
+         draft:($release[0].draft // false),prerelease:($release[0].prerelease // false),
+         verification:{expected:0,present:0,missing:0,extra:($extra[0] | length),
+             remote_records_valid:($code == 0),stage:$stage,
+             source:{status:$source_status,expected_sha:(if $sha == "" then null else $sha end),
+                 observed_sha:(if $source_status == "verified" then $sha else null end)}},
+         assets:{present:[],missing:[],extra:$extra[0]},
+         checksums:{verified:[],errors:[],status:"not_applicable"},
+         repair:(if $fix then {requested:true,attempted:false} else null end),duration_seconds:$duration} +
+        (if $error == "" then {} else {error:$error} end) +
+        (if $code == 5 then {interruption:{stage:$stage,exit_code:$raw_status,outcome:"unconfirmed"}} else {} end)
+    ' 3<<< "$extra" 4<<< "${observed:-null}") || return 4
+    if [[ "$code" != 0 ]]; then log_error "$error"; fi
+    if ${JSON_MODE:-false}; then
+        local status=success
+        [[ "$code" == 0 ]] || status=error
+        [[ "$code" != 1 ]] || status=incomplete
+        json_envelope release-verify "$status" "$code" "$details"
+    elif [[ "$code" == 0 ]]; then
+        log_ok "Verified source-only release $repo $tag at $sha: zero assets"
+    fi
+    return "$code"
+)
+
 # Called by the release command registration in release_formulas.sh. Keep a
 # supervisor PID in the CLI shell so TERM to dsr also stops its owned workers.
 release_verify_cli() {
@@ -177,7 +318,8 @@ def metadata(phase, fix=False, selected=None):
     command = ['bash', cli, '--json']
     if dry_run:
         command.append('--dry-run')
-    command += ['release', 'verify', args.tool, args.version]
+    command += ['release', 'verify', args.tool]
+    command += ['--tag', args.tag] if args.tag is not None else [args.version]
     if args.artifacts is not None:
         command += ['--artifacts', args.artifacts]
     if fix:
@@ -321,6 +463,7 @@ try:
     parser.add_argument('selection', nargs='*', metavar='TOOL VERSION')
     parser.add_argument('--tool', '-t')
     parser.add_argument('--version', '-V')
+    parser.add_argument('--tag', help='Exact source-only tag (source-only releases have no checksum inventory)')
     parser.add_argument('--artifacts', help='Existing artifact directory containing its own build manifest')
     parser.add_argument('--verify-checksums', '--checksums', '-c', action='store_true', dest='verify_checksums')
     parser.add_argument('--fix', action='store_true')
@@ -348,8 +491,10 @@ try:
          'Checksum resume requires an unchanged release; perform --fix separately and start a fresh audit', 4)
     need(isinstance(args.tool, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+-]{0,127}', args.tool) and '..' not in args.tool,
          'A safe tool name is required', 4)
-    need(isinstance(args.version, str) and re.fullmatch(r'v?[0-9]+\.[0-9]+\.[0-9]+(?:[+-][A-Za-z0-9.+-]+)?', args.version),
-         'An explicit version tag is required', 4)
+    need((args.version is None) != (args.tag is None), 'Select exactly one version or source-only --tag', 4)
+    need((isinstance(args.version, str) and re.fullmatch(r'v?[0-9]+\.[0-9]+\.[0-9]+(?:[+-][A-Za-z0-9.+-]+)?', args.version)) or
+         (isinstance(args.tag, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+-]*', args.tag)),
+         'An explicit version or source-only tag is required', 4)
     if args.artifacts is not None:
         need(bool(args.artifacts), '--artifacts requires an artifact directory', 4)
         try:
@@ -372,6 +517,10 @@ try:
     work = Path(tempfile.mkdtemp(prefix='dsr-release-verify-')).resolve()
     base_code, details = metadata('manifest-before')
     result['details'] = details
+    if details.get('publication_mode') == 'source-only':
+        if args.fix:
+            result['details']['repair'] = dict(requested=True, attempted=False)
+        raise Failure('Source-only releases have no binary checksum inventory; omit checksum and repair options', 4)
     selected = identity(details)
     # Preserve spelling for the auditor's canonical-path check; Path() would
     # silently erase a caller-supplied dot component or trailing slash.

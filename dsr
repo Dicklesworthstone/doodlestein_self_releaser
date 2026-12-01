@@ -14007,6 +14007,7 @@ cmd_release_verify() {
     trap 'exit 5' HUP INT TERM
     local tool_name=""
     local version=""
+    local exact_tag=""
     local artifacts_dir=""
     local artifacts_explicit=false
     local verify_checksums=false
@@ -14021,6 +14022,11 @@ cmd_release_verify() {
                 ;;
             --version|-V)
                 version="$2"
+                shift 2
+                ;;
+            --tag)
+                [[ $# -ge 2 && -n "$2" && "$2" != -* && -z "$exact_tag" ]] || return 4
+                exact_tag="$2"
                 shift 2
                 ;;
             --artifacts)
@@ -14047,10 +14053,12 @@ dsr release verify - Verify release assets against build manifest
 USAGE:
     dsr release verify <tool> <version>
     dsr release verify --tool <name> --version <tag>
+    dsr release verify <source-only-tool> --tag <exact-tag>
 
 OPTIONS:
     -t, --tool <name>       Tool to verify (or first positional arg)
     -V, --version <ver>     Version to verify (or second positional arg)
+    --tag <exact-tag>        Preserve a source-only tag instead of normalizing a version
     --artifacts <dir>      Existing artifact directory containing its own build manifest
     -c, --verify-checksums  Download assets and verify SHA256 checksums
     --fix                   Re-upload missing assets (strict contracts require a draft)
@@ -14103,8 +14111,9 @@ EOF
         return 4
     fi
 
-    if [[ -z "$version" ]]; then
-        log_error "Version required"
+    if [[ ( -z "$version" && -z "$exact_tag" ) ||
+          ( -n "$version" && -n "$exact_tag" ) ]]; then
+        log_error "Select exactly one version or source-only --tag"
         log_info "Run 'dsr release verify --help' for usage"
         return 4
     fi
@@ -14130,6 +14139,18 @@ EOF
     # Load tool configuration
     if ! act_load_repo_config "$tool_name" 2>/dev/null; then
         log_error "Tool '$tool_name' not found in repos.d"
+        return 4
+    fi
+
+    # A source-only recipe has no binary inventory to repair. Route before
+    # acquiring artifact custody or reading a stale native build manifest.
+    if [[ "${ACT_REPO_PUBLICATION_MODE:-}" == source-only ]]; then
+        source "$SCRIPT_DIR/src/release_verify.sh" || return 3
+        release_verify_source_only "$tool_name" "$version" "$exact_tag" \
+            "$fix_missing" "$artifacts_explicit" "$verify_checksums"
+        return $?
+    elif [[ -n "$exact_tag" ]]; then
+        log_error "--tag requires a source-only recipe; binary verification uses a version"
         return 4
     fi
 

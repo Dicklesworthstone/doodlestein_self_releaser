@@ -30,6 +30,7 @@ root = Path(sys.argv[1])
 arguments = argparse.ArgumentParser(description='Release verification CLI regression')
 arguments.add_argument('--credential-identity-only', action='store_true')
 arguments.add_argument('--credential-baseline-project', type=Path)
+arguments.add_argument('--source-only-only', action='store_true')
 credential_options = arguments.parse_args(sys.argv[2:])
 work = Path(tempfile.mkdtemp(prefix='dsr-verify-cli-tests-'))
 print('Retained evidence: ' + str(work), flush=True)
@@ -48,6 +49,207 @@ def save(path, value):
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+def test_source_only_verification():
+    if shutil.which('yq') is None:
+        raise SystemExit('Source-only CLI verification requires the real yq parser')
+    service = work/'source-only-service'
+    (service/'bin').mkdir(parents=True)
+    source = service/'source'
+    subprocess.run(['git','init','-q',str(source)],check=True)
+    for key,value in (('user.name','Source verification fixture'),('user.email','fixture@example.invalid')):
+        subprocess.run(['git','-C',str(source),'config',key,value],check=True)
+    (source/'README').write_text('Source-only release fixture\n')
+    subprocess.run(['git','-C',str(source),'add','README'],check=True)
+    subprocess.run(['git','-C',str(source),'commit','-qm','release source'],check=True)
+    source_sha = subprocess.check_output(['git','-C',str(source),'rev-parse','HEAD'],text=True).strip()
+    for tag in ('v1.2.3','package-v1.2.3','v1.2.3+build.7'):
+        subprocess.run(['git','-C',str(source),'tag','-a',tag,'-m','annotated release'],check=True)
+    subprocess.run(['git','-C',str(source),'remote','add','origin','https://github.com/owner/app.git'],check=True)
+    program = '#!'+sys.executable+' -S\n'+r'''
+import json,os,sys
+from pathlib import Path
+case=Path(os.environ['DSR_SOURCE_VERIFY_CASE']);args=sys.argv[1:]
+with (case/'requests.jsonl').open('a') as stream:stream.write(json.dumps(args)+'\n')
+if args[:2]==['auth','status']:sys.exit(0)
+if args[:2]==['auth','token']:print('source-verification-fixture-token');sys.exit(0)
+assert args[0]=='api' and '--include' in args and args[args.index('-X')+1]=='GET',args
+assert args[args.index('--hostname')+1]=='github.com'
+endpoint=args[1];spec=json.loads((case/'fixture.json').read_text());release=spec['release']
+phase='other'
+if '/git/' in endpoint:phase='source'
+elif '/releases?' in endpoint:phase='scan'
+elif '/assets?' in endpoint:phase='inventory'
+elif endpoint=='repos/owner/app/releases/321':phase='release'
+if spec.get('stop')==phase:
+    (case/'stopped').write_text(str(len((case/'requests.jsonl').read_text().splitlines())))
+    sys.exit(130)
+if endpoint=='repos/owner/app/git/ref/tags/'+release['tag_name']:
+    value={'object':{'type':'tag','sha':'a'*40}}
+elif endpoint=='repos/owner/app/git/tags/'+'a'*40:
+    actual=spec['sha']
+    if spec.get('wrong_source') or (spec.get('source_drift') and (case/'inventory-seen').exists()):actual='f'*40
+    value={'object':{'type':'commit','sha':actual}}
+elif endpoint.startswith('repos/owner/app/releases?'):
+    value=[] if spec.get('missing') else [release]
+    if spec.get('duplicate_release'):value.append(dict(release,id=322))
+elif endpoint=='repos/owner/app/releases/tags/'+release['tag_name']:
+    value=release
+elif endpoint=='repos/owner/app/releases/321':
+    count=int((case/'release-reads').read_text())+1 if (case/'release-reads').exists() else 1
+    (case/'release-reads').write_text(str(count))
+    value=dict(release)
+    if spec.get('wrong_id'):value['id']=322
+    if spec.get('metadata_drift') and count>1:value['body']='Changed during asset observation'
+elif endpoint.startswith('repos/owner/app/releases/321/assets?per_page=100&page='):
+    page=int(endpoint.rsplit('=',1)[1]);value=spec['assets'][(page-1)*100:page*100]
+    (case/'inventory-seen').write_text('Complete asset API reached\n')
+    if spec.get('config_drift'):
+        recipe=case/'config/repos.d/app.yaml';data=json.loads(recipe.read_text());data['enabled']=False;recipe.write_text(json.dumps(data))
+    if spec.get('registry_drift'):(case/'config/repos.yaml').write_text(json.dumps({'tools':{'app':{'repo':'owner/app'}}}))
+else:raise SystemExit('Unexpected verification endpoint: '+endpoint)
+print('HTTP/2.0 200 OK\r\n\r\n'+json.dumps(value))
+'''
+    (service/'bin/gh').write_text(program)
+    (service/'bin/gh').chmod(0o755)
+    (service/'bin/git').write_text('#!'+sys.executable+' -S\n'+
+        'import json,os,sys\nfrom pathlib import Path\n'+
+        "case=Path(os.environ['DSR_SOURCE_VERIFY_CASE']);spec=json.loads((case/'fixture.json').read_text());args=sys.argv[1:]\n"+
+        "operation='format' if 'check-ref-format' in args else 'tag' if args[-3:]==['rev-parse','--verify','refs/tags/'+spec['release']['tag_name']+'^{commit}'] else ''\n"+
+        "if operation and spec.get('stop_git')==operation:\n    (case/'git-stopped').write_text(operation)\n    print(spec['sha'])\n    sys.exit(130)\n"+
+        'os.execv('+repr(shutil.which('git'))+",['git',*args])\n")
+    (service/'bin/git').chmod(0o755)
+    (service/'bin/curl').write_text('#!'+sys.executable+' -S\n'+
+        "import os,sys\nfrom pathlib import Path\nPath(os.environ['DSR_SOURCE_VERIFY_CASE'],'unexpected-download-or-upload').write_text(repr(sys.argv))\nsys.exit(91)\n")
+    (service/'bin/curl').chmod(0o755)
+    payload=b'Binary payload must never repair a source-only release\n'
+    asset=dict(id=11,name='app.bin',state='uploaded',size=len(payload),digest='sha256:'+sha(payload))
+
+    def execute(label,code,*,tag='v1.2.3',options=(),controls=None,assets=(),recipe_updates=None,
+                registry=None,ordinary=False,stale=False,json_mode=True):
+        case=service/label
+        (case/'config/repos.d').mkdir(parents=True);(case/'tmp').mkdir()
+        recipe=dict(tool_name='app',repo='owner/app',local_path=str(source),publication_mode='source-only')
+        if ordinary:
+            recipe.pop('publication_mode');recipe.update(language='go',binary_name='app',targets=['linux/amd64'])
+        recipe.update(recipe_updates or {})
+        save(case/'config/repos.d/app.yaml',recipe)
+        (case/'config/config.yaml').write_text('schema_version: "1.0.0"\nlog_level: error\nsigning:\n  enabled: false\n')
+        if registry is not None:save(case/'config/repos.yaml',registry)
+        release=dict(id=321,tag_name=tag,name=tag,body='Reviewed source release',draft=False,prerelease=False,
+            target_commitish=source_sha,html_url='https://github.com/owner/app/releases/tag/'+tag,
+            upload_url='https://uploads.github.com/repos/owner/app/releases/321/assets{?name,label}',assets=[])
+        spec=dict(release=release,sha=source_sha,assets=list(assets));spec.update(controls or {})
+        save(case/'fixture.json',spec)
+        directory=case/'artifacts'
+        directory.mkdir();(directory/'app.bin').write_bytes(payload)
+        manifest=dict(schema_version='1.0.0',tool='app',version=tag,status='success',source={'git_sha':source_sha},
+            artifacts=[dict(name='app.bin',target='linux/amd64',size_bytes=len(payload),sha256=sha(payload))])
+        save(directory/('app-'+tag+'-manifest.json'),manifest)
+        if stale:
+            retained=case/'state/artifacts'/('app-'+tag);retained.mkdir(parents=True)
+            shutil.copyfile(directory/'app.bin',retained/'app.bin')
+            save(retained/('app-'+tag+'-manifest.json'),manifest)
+        before={str(path):path.read_bytes() for path in (case/'config/repos.d/app.yaml',directory/'app.bin',directory/('app-'+tag+'-manifest.json'))}
+        env=dict(os.environ,PATH=str(service/'bin')+os.pathsep+os.environ['PATH'],
+            DSR_CONFIG_DIR=str(case/'config'),DSR_STATE_DIR=str(case/'state'),DSR_CACHE_DIR=str(case/'cache'),
+            DSR_CONFIG_FILE=str(case/'config/config.yaml'),DSR_REPOS_FILE=str(case/'config/repos.yaml'),
+            ACT_REPOS_DIR=str(case/'config/repos.d'),DSR_SOURCE_VERIFY_CASE=str(case),
+            DSR_GH_TOKEN='source-verification-fixture-token',GH_MAX_RETRIES='1',GH_RETRY_DELAY='0',
+            GH_API_TIMEOUT='5',NO_COLOR='1',TMPDIR=str(case/'tmp'))
+        selection=['1.2.3'] if tag=='v1.2.3' else ['--tag',tag]
+        actual_options=[str(directory) if argument=='ARTIFACTS' else argument for argument in options]
+        command=['bash',str(root/'dsr')]+(['--json'] if json_mode else [])+['release','verify','app',*selection,*actual_options]
+        process=subprocess.run(command,env=env,capture_output=True,timeout=45)
+        (case/'stdout').write_bytes(process.stdout);(case/'stderr').write_bytes(process.stderr)
+        if process.returncode!=code:
+            raise AssertionError((label,process.returncode,code,process.stdout.decode(),process.stderr.decode()))
+        value=json.loads(process.stdout) if json_mode else None
+        check(label+': actual public verification returns the expected status',
+            value is None or (value['command']=='release-verify' and value['exit_code']==code and
+                             (code!=0 or value['status']=='success')))
+        rows=[json.loads(line) for line in (case/'requests.jsonl').read_text().splitlines()]
+        check(label+': verification never mutates releases or transfers a binary',
+            not (case/'unexpected-download-or-upload').exists() and
+            all(row[0]!='api' or row[row.index('-X')+1]=='GET' for row in rows) and
+            not (case/'state/builds').exists() and not (case/'state/source-only').exists())
+        check(label+': selected local payload and manifest remain unchanged',
+            all(Path(path).read_bytes()==data for path,data in before.items()
+                if not (spec.get('config_drift') and path.endswith('app.yaml'))))
+        if spec.get('stop'):
+            check(label+': interrupted read authorizes no later request',
+                (case/'stopped').is_file() and len(rows)==int((case/'stopped').read_text()) and
+                value['details']['interruption']['exit_code']==130)
+        if spec.get('stop_git'):
+            check(label+': signalled Git output never authorizes remote verification',
+                (case/'git-stopped').read_text()==spec['stop_git'] and
+                not any(row[0]=='api' for row in rows) and value['details']['interruption']['exit_code']==130)
+        return case,value,rows
+
+    for label,tag in (('zero-assets','v1.2.3'),('exact-workspace-tag','package-v1.2.3'),('tag-build-metadata','v1.2.3+build.7')):
+        case,value,rows=execute(label,0,tag=tag)
+        details=value['details']
+        check(label+': zero assets are verified against the exact annotated source tag',
+            details['publication_mode']=='source-only' and details['tag']==tag and details['release_id']==321 and
+            details['verification']['expected']==details['verification']['extra']==0 and
+            details['verification']['source']==dict(status='verified',expected_sha=source_sha,observed_sha=source_sha) and
+            details['checksums']['status']=='not_applicable')
+        check(label+': complete inventory and peeled remote tag are actually rechecked',
+            any('/assets?' in row[1] for row in rows if row[0]=='api') and
+            sum(row[1]=='repos/owner/app/git/tags/'+'a'*40 for row in rows if row[0]=='api')==2)
+    execute('human-output',0,json_mode=False)
+    _,value,_=execute('automation-opt-out',0,recipe_updates={'enabled':False},stale=True)
+    check('source-only verification ignores retained binary manifests',value['details']['manifest_found'] is False and
+          value['details']['verification']['expected']==0)
+    for label,records in (('hidden-uploaded-asset',[asset]),('unfinished-asset',[dict(asset,state='starter')]),
+                          ('paginated-assets',[dict(asset,id=i+1,name='payload-'+str(i)) for i in range(101)])):
+        _,value,rows=execute(label,1,assets=records)
+        check(label+': every unexpected asset violates the zero-asset contract',
+            value['details']['assets']['extra']==sorted(row['name'] for row in records) and
+            value['details']['verification']['extra']==len(records) and
+            value['details']['verification']['remote_records_valid'] is False)
+        if len(records)>100:
+            check('source-only failure still observes the full paginated inventory',
+                any('page=2' in row[1] for row in rows if row[0]=='api'))
+    for label,options in (('forbidden-repair',['--fix']),('forbidden-artifacts',['--artifacts','ARTIFACTS']),
+                           ('forbidden-binary-repair',['--fix','--artifacts','ARTIFACTS'])):
+        _,value,rows=execute(label,4,options=options)
+        check(label+': binary options are refused before release lookup or custody',
+            not any(row[0]=='api' for row in rows) and
+            ('--fix' not in options or value['details']['repair']==dict(requested=True,attempted=False)))
+    for label,options,tag in (('forbidden-checksums',['--verify-checksums'],'v1.2.3'),
+            ('forbidden-checksum-repair',['--verify-checksums','--fix'],'v1.2.3'),
+            ('forbidden-exact-tag-checksums',['--verify-checksums'],'package-v1.2.3')):
+        _,value,_=execute(label,4,tag=tag,options=options)
+        check(label+': no checksum or repair work follows source-only admission',
+            value['details']['checksums']['verified_count']==0 and
+            ('--fix' not in options or value['details']['repair']==dict(requested=True,attempted=False)))
+    for label,controls,code in (('wrong-source',{'wrong_source':True},4),('source-drift',{'source_drift':True},4),
+            ('wrong-release-ID',{'wrong_id':True},7),('metadata-drift',{'metadata_drift':True},7),
+            ('missing-release',{'missing':True},7),('duplicate-release',{'duplicate_release':True},7),
+            ('recipe-drift',{'config_drift':True},4),('registry-drift',{'registry_drift':True},4),
+            ('cancel-inventory',{'stop':'inventory'},5),
+            ('cancel-Git-ref-format',{'stop_git':'format'},5),('cancel-Git-tag-peeling',{'stop_git':'tag'},5)):
+        execute(label,code,controls=controls)
+    execute('binary-recipe-fields',4,recipe_updates={'language':'go'})
+    execute('invalid-opt-out',4,recipe_updates={'enabled':'false'})
+    execute('legacy-registry-authority',4,registry={'tools':{'app':{'repo':'owner/app'}}})
+    _,value,_=execute('ordinary-binary-control',0,ordinary=True,assets=[asset],options=['--artifacts','ARTIFACTS'])
+    check('ordinary manifest verification retains its existing result and source binding',
+        'publication_mode' not in value['details'] and value['details']['manifest_found'] is True and
+        value['details']['assets']['present']==['app.bin'] and
+        value['details']['verification']['source']['expected_sha']==source_sha)
+    (source/'README').write_text('A later committed revision\n')
+    subprocess.run(['git','-C',str(source),'commit','-qam','next release work'],check=True)
+    execute('historical-tag-needs-checkout',4)
+    subprocess.run(['git','-C',str(source),'checkout','-q','--detach','v1.2.3'],check=True)
+    execute('historical-tag-after-checkout',0)
+
+if credential_options.source_only_only:
+    test_source_only_verification()
+    save(work/'summary.json',dict(passed=passed,failed=0,metadata_boundary='actual public CLI and real Git',http_boundary='explicit gh fixture'))
+    print('Results: %d passed, 0 failed\nEvidence: %s'%(passed,work),flush=True)
+    sys.exit(0)
 
 def test_public_credential_identity():
     if shutil.which('yq') is None:
@@ -684,6 +886,7 @@ p=subprocess.run(['bash',str(runtime/'src/release_checksums.sh'),'--repo','owner
 check('explicit DSR token takes precedence through actual acquisition boundary',p.returncode==0 and len(calls(base,'http.jsonl'))==10)
 
 test_public_credential_identity()
+test_source_only_verification()
 save(work/'summary.json',dict(passed=passed,failed=0,metadata_boundary='explicit CLI fixture plus actual public credential cases',http_boundary='explicit curl/gh fixture'))
 print('Results: %d passed, 0 failed\nEvidence: %s'%(passed,work),flush=True)
 PY
