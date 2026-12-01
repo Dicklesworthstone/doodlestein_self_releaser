@@ -448,12 +448,17 @@ test_installer_expected_name_hardcoded_ext_mismatch() {
     setup_installer_repo
     cat > "$INSTALLER_REPO/install.sh" <<'SH'
 #!/bin/sh
+# TAR="mytool-${TARGET_TRIPLE}.tar.xz"
+toolchain_archive="compiler.tar.xz"
 asset_name="mytool-${OS}-${ARCH}.tar.gz"
 SH
     local result
     result=$(artifact_naming_installer_expected_name mytool v1.2.3 darwin arm64 tar.xz "$INSTALLER_REPO" 2>/dev/null)
     assert_eq "mytool-darwin-arm64.tar.gz" "$(jq -r '.name' <<< "$result")" "installer's literal extension wins"
     assert_eq "true" "$(jq -r '.ext_mismatch' <<< "$result")" "extension mismatch is reported"
+    result=$(artifact_naming_installer_expected_name mytool v1.2.3 darwin arm64 none "$INSTALLER_REPO")
+    assert_eq "mytool-darwin-arm64.tar.gz" "$(jq -r '.name' <<< "$result")" "a raw executable cannot satisfy a literal archive URL"
+    assert_eq "true" "$(jq -r '.ext_mismatch' <<< "$result")" "raw versus archive mismatch is reported"
     rm -rf "$INSTALLER_ROOT"
 }
 
@@ -464,6 +469,7 @@ test_installer_expected_name_configured_path() {
     printf 'tool_name: mytool\ninstall_script_path: scripts/get.sh\n' > "$DSR_CONFIG_DIR/repos.d/mytool.yaml"
     cat > "$INSTALLER_REPO/scripts/get.sh" <<'SH'
 #!/bin/sh
+toolchain_archive="compiler.zip"
 TAR="mytool-${VERSION}-${TARGET}.${EXT}"
 SH
     local result

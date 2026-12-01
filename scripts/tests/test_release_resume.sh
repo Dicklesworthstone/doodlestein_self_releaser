@@ -1724,7 +1724,8 @@ installer_fixture() {
     source "$PROJECT_ROOT/src/git_ops.sh" || return 1
     source "$PROJECT_ROOT/src/guardrails.sh" || return 1
     git init -q "$CASE/checkout" &&
-        printf 'asset_name="%s"\n' "$download" > "$CASE/checkout/install.sh" &&
+        printf '# Optional tools are installed from bootstrap.tar.gz\nasset_name="%s"\n' \
+            "$download" > "$CASE/checkout/install.sh" &&
         git -C "$CASE/checkout" add install.sh &&
         git -C "$CASE/checkout" -c user.name=t -c user.email=t@example.invalid \
             commit -qm 'Track the release installer' &&
@@ -1768,7 +1769,8 @@ test_installer_mismatch_does_not_fail_verified_release() {
     installer_fixture 'tool-${TARGET}.tar.xz' || return 1
     run_release --resume
     [[ $STATUS -eq 0 ]] &&
-        jq -e '.status=="success" and .details.installer_check.status=="mismatch"' "$CASE/stdout" >/dev/null &&
+        jq -e '.status=="success" and .details.installer_check.status=="mismatch" and
+            .details.installer_check.expected[0].ext_mismatch' "$CASE/stdout" >/dev/null &&
         grep -q 'downloads tool-linux-x86_64.tar.xz' "$CASE/stderr"
 }
 

@@ -190,8 +190,9 @@ _an_resolvable_pattern() {
 }
 
 # Parse install.sh and extract expected artifact naming pattern
-# Args: install_path [tool_name]
-# Output: Normalized pattern string (stdout) or empty on failure
+# Args: install_path [tool_name [artifact_extension]]
+# Output: Normalized stem, or the full download template when checking an
+# artifact extension. Multiple formats of the same stem prefer a matching one.
 # Exit: 0 on success, 1 on not found/error
 artifact_naming_parse_install_script() {
     local install_path="$1"
@@ -206,7 +207,7 @@ artifact_naming_parse_install_script() {
     _an_log_debug "Parsing install script: $install_path"
 
     local content
-    content=$(cat "$install_path")
+    content=$(sed '/^[[:space:]]*#/d' "$install_path") || return 1
     local -a candidates=()
 
     # Pattern 1: TAR variable assignment
@@ -262,57 +263,39 @@ artifact_naming_parse_install_script() {
         return 1
     fi
 
-    # Normalize candidates
-    local -a normalized_candidates=()
-    local cand
+    local best="" best_template="" best_score=-1 candidate_template normalized cand score
     for cand in "${candidates[@]}"; do
-        local normalized
-        normalized=$(_an_normalize_pattern "$cand")
-
-        # Remove extension for pattern comparison
-        normalized="${normalized%.tar.gz}"
-        normalized="${normalized%.tar.xz}"
-        normalized="${normalized%.zip}"
-        normalized="${normalized%.tgz}"
-        # Remove variable extension placeholder if present
-        case "$normalized" in
-            *'.${ext}') normalized="${normalized%'.${ext}'}" ;;
-            *'.${EXT}') normalized="${normalized%'.${EXT}'}" ;;
+        candidate_template=$(_an_normalize_pattern "$cand")
+        normalized="$candidate_template"
+        case "$candidate_template" in
+            *.tar.gz|*.tar.xz) normalized="${candidate_template%.tar.*}" ;;
+            *.tgz|*.zip|*'.${ext}') normalized="${candidate_template%.*}" ;;
         esac
-
         if ! _an_resolvable_pattern "$normalized"; then
             _an_log_debug "Skipping unresolved install pattern: $cand"
             continue
         fi
-        normalized_candidates+=("$normalized")
+        score=0
+        if [[ -n "$tool_name" ]]; then
+            [[ "$normalized" == *'${name}'* ]] && score=$((score + 5))
+            [[ "$normalized" == *'${version}'* ]] && score=$((score + 2))
+            [[ "$normalized" == *'${os}'* ]] && score=$((score + 1))
+            [[ "$normalized" == *'${arch}'* ]] && score=$((score + 1))
+            [[ "$normalized" == *"$tool_name"* ]] && score=$((score + 4))
+        fi
+        if (( score > best_score )); then
+            best="$normalized" best_template="$candidate_template" best_score="$score"
+        elif [[ $# -ge 3 && "$normalized" == "$best" && "$candidate_template" == "$best.${3:-}" ]]; then
+            best_template="$candidate_template"
+        fi
     done
 
-    if [[ ${#normalized_candidates[@]} -eq 0 ]]; then
+    if [[ -z "$best" ]]; then
         _an_log_debug "No resolvable artifact pattern found in install script"
         return 1
     fi
 
-    local best=""
-    if [[ -n "$tool_name" ]]; then
-        local best_score=-1
-        for cand in "${normalized_candidates[@]}"; do
-            local score=0
-            [[ "$cand" == *'${name}'* ]] && score=$((score + 5))
-            [[ "$cand" == *'${version}'* ]] && score=$((score + 2))
-            [[ "$cand" == *'${os}'* ]] && score=$((score + 1))
-            [[ "$cand" == *'${arch}'* ]] && score=$((score + 1))
-            [[ "$cand" == *"${tool_name}"* ]] && score=$((score + 4))
-            if [[ "$score" -gt "$best_score" ]]; then
-                best="$cand"
-                best_score="$score"
-            fi
-        done
-    fi
-
-    if [[ -z "$best" ]]; then
-        best="${normalized_candidates[0]}"
-    fi
-
+    if [[ $# -ge 3 ]]; then best="$best_template"; fi
     _an_log_info "Extracted pattern from install.sh: $best"
     echo "$best"
     return 0
@@ -1206,9 +1189,8 @@ artifact_naming_artifact_variant() {
 # one target, computed independently of install_script_compat so a release can
 # be checked against what the installer actually requests (bd-1tv.10). The
 # installer is install_script_path from the tool config, else <repo>/install.sh.
-# When the script spells out archive extensions literally and none matches
-# the artifact's, the installer's first literal extension is used: a release
-# that ships .tar.xz cannot satisfy an installer hardcoding .tar.gz.
+# A literal suffix belongs to the selected download template. Mentions of
+# unrelated archives elsewhere in the installer cannot satisfy the check.
 # Args: tool version os arch ext repo_path [target_triple]
 # Output: {"script","pattern","name","ext","ext_mismatch"} JSON (stdout)
 # Exit: 0 on success, 1 when no installer pattern can be resolved, 4 bad input
@@ -1234,7 +1216,8 @@ artifact_naming_installer_expected_name() {
     [[ -f "$full_path" && ! -L "$full_path" ]] || return 1
 
     local pattern
-    pattern=$(artifact_naming_parse_install_script "$full_path" "$tool" 2>/dev/null) || return 1
+    [[ "$ext" != none && "$ext" != binary ]] || ext=""
+    pattern=$(artifact_naming_parse_install_script "$full_path" "$tool" "$ext" 2>/dev/null) || return 1
     [[ -n "$pattern" ]] || return 1
 
     local naming_name=""
@@ -1244,30 +1227,23 @@ artifact_naming_installer_expected_name() {
     fi
     [[ -n "$naming_name" ]] || naming_name="$tool"
 
-    # Literal archive extensions the installer mentions, in first-seen order.
-    local -a installer_exts=()
-    local literal seen=" "
-    while IFS= read -r literal; do
-        literal="${literal#.}"
-        [[ -n "$literal" && "$seen" != *" $literal "* ]] || continue
-        installer_exts+=("$literal")
-        seen+="$literal "
-    done < <(grep -oE '\.(tar\.gz|tar\.xz|tgz|zip)([^A-Za-z0-9]|$)' "$full_path" 2>/dev/null |
-             sed -E 's/[^A-Za-z0-9]$//')
-    local expected_ext="$ext" ext_mismatch=false
-    [[ "$expected_ext" == "none" ]] && expected_ext=""
-    if [[ -n "$expected_ext" && "$expected_ext" != "exe" && ${#installer_exts[@]} -gt 0 && \
-          "$seen" != *" $expected_ext "* ]]; then
-        expected_ext="${installer_exts[0]}"
-        ext_mismatch=true
-    fi
+    local expected_ext="" ext_mismatch=false
+    case "$pattern" in
+        *.tar.gz) expected_ext=tar.gz ;;
+        *.tar.xz) expected_ext=tar.xz ;;
+        *.zip|*.tgz|*.exe) expected_ext="${pattern##*.}" ;;
+        *'${ext}'*) expected_ext="$ext" ;;
+    esac
+    [[ "$expected_ext" == "$ext" ]] || ext_mismatch=true
 
     local name
     name=$(artifact_naming_substitute "$pattern" "$naming_name" "$version" "$os" "$arch" "$expected_ext" "$tool" 2>/dev/null) || return 1
-    if [[ "$pattern" != *'${ext}'* ]]; then
-        name=$(_an_append_ext_if_missing "$name" "$expected_ext") || return 1
-    fi
     _an_safe_asset_name "$name" || return 1
+    # Keep the reported naming pattern in the same stem form as discovery.
+    case "$pattern" in
+        *.tar.gz|*.tar.xz) pattern="${pattern%.tar.*}" ;;
+        *.tgz|*.zip|*'.${ext}') pattern="${pattern%.*}" ;;
+    esac
     jq -cn --arg script "$install_path" --arg pattern "$pattern" --arg name "$name" \
         --arg ext "$expected_ext" --argjson ext_mismatch "$ext_mismatch" \
         '{script: $script, pattern: $pattern, name: $name, ext: $ext, ext_mismatch: $ext_mismatch}'
