@@ -7135,60 +7135,92 @@ _dispatch_is_true() {
     esac
 }
 
-_dispatch_join_lines() {
-    # Join newline-separated values into comma-separated string
-    local input="$1"
-    echo "$input" | tr '\n' ',' | sed 's/,$//'
-}
-
 _dispatch_load_config() {
     local tool_name="$1"
+    local enabled="${2:-${DSR_DISPATCH_ENABLED:-}}"
+    local event_type="${3:-${DSR_DISPATCH_EVENT:-}}"
+    local repos_csv="${4:-${DSR_DISPATCH_REPOS:-}}"
+    local config_dir="${DSR_CONFIG_DIR:-$HOME/.config/dsr}"
+    local selected document config_file parse_status
+    [[ "$tool_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 4
+    command -v jq >/dev/null || return 3
 
-    local enabled=""
-    local event_type=""
-    local repos_csv=""
-
-    # Env overrides (highest precedence)
-    [[ -n "${DSR_DISPATCH_ENABLED:-}" ]] && enabled="$DSR_DISPATCH_ENABLED"
-    [[ -n "${DSR_DISPATCH_EVENT:-}" ]] && event_type="$DSR_DISPATCH_EVENT"
-    [[ -n "${DSR_DISPATCH_REPOS:-}" ]] && repos_csv="$DSR_DISPATCH_REPOS"
-
-    # Config file overrides (requires yq)
-    if command -v yq &>/dev/null; then
-        local config_dir="${DSR_CONFIG_DIR:-$HOME/.config/dsr}"
-        local tool_config="$config_dir/repos.d/${tool_name}.yaml"
-        local cfg_enabled cfg_event cfg_repos
-
-        if [[ -f "$tool_config" ]]; then
-            cfg_enabled=$(yq -r '.dispatch.enabled' "$tool_config" 2>/dev/null || echo "")
-            [[ "$cfg_enabled" != null ]] || cfg_enabled=""
-            cfg_event=$(yq -r '.dispatch.event_type // ""' "$tool_config" 2>/dev/null || echo "")
-            cfg_repos=$(_dispatch_join_lines "$(yq -r '.dispatch.repos[]?' "$tool_config" 2>/dev/null || true)")
-
-            [[ -z "$enabled" && -n "$cfg_enabled" ]] && enabled="$cfg_enabled"
-            [[ -z "$event_type" && -n "$cfg_event" ]] && event_type="$cfg_event"
-            [[ -z "$repos_csv" && -n "$cfg_repos" ]] && repos_csv="$cfg_repos"
+    # Resolve CLI/environment fields first. Keep absence distinct from false
+    # and an explicitly empty repository array throughout inheritance.
+    selected=$(jq -nc --arg enabled "$enabled" --arg event "$event_type" --arg repos "$repos_csv" '
+        (if $enabled == "" then {}
+         elif (["true","1","yes","y"] | index($enabled | ascii_downcase)) != null then {enabled:true}
+         elif (["false","0","no","n","off"] | index($enabled | ascii_downcase)) != null then {enabled:false}
+         else error("invalid dispatch enabled override") end) +
+        (if $event == "" then {} else {event_type:$event} end) +
+        (if $repos == "" then {} else {repos:($repos | split(","))} end)') || {
+        parse_status=$?
+        ((parse_status >= 129)) && return 5
+        log_error "Invalid downstream dispatch override"; return 4
+    }
+    for config_file in "${ACT_REPOS_DIR:-$config_dir/repos.d}/${tool_name}.yaml" \
+            "${DSR_CONFIG_FILE:-$config_dir/config.yaml}"; do
+        # A higher-priority opt-out is complete authority to send nothing.
+        # Complete overrides do not depend on an unused lower-priority file.
+        if jq -e '.enabled == false or (has("enabled") and has("event_type") and has("repos"))' \
+                <<< "$selected" >/dev/null; then
+            break
+        else
+            parse_status=$?
+            ((parse_status == 1)) || {
+                ((parse_status >= 129)) && return 5
+                return 4
+            }
         fi
-
-        if [[ -f "${DSR_CONFIG_FILE:-$config_dir/config.yaml}" ]]; then
-            cfg_enabled=$(yq -r '.dispatch.enabled' "${DSR_CONFIG_FILE:-$config_dir/config.yaml}" 2>/dev/null || echo "")
-            [[ "$cfg_enabled" != null ]] || cfg_enabled=""
-            cfg_event=$(yq -r '.dispatch.event_type // ""' "${DSR_CONFIG_FILE:-$config_dir/config.yaml}" 2>/dev/null || echo "")
-            cfg_repos=$(_dispatch_join_lines "$(yq -r '.dispatch.repos[]?' "${DSR_CONFIG_FILE:-$config_dir/config.yaml}" 2>/dev/null || true)")
-
-            [[ -z "$enabled" && -n "$cfg_enabled" ]] && enabled="$cfg_enabled"
-            [[ -z "$event_type" && -n "$cfg_event" ]] && event_type="$cfg_event"
-            [[ -z "$repos_csv" && -n "$cfg_repos" ]] && repos_csv="$cfg_repos"
+        [[ -e "$config_file" || -L "$config_file" ]] || continue
+        [[ -f "$config_file" ]] || {
+            log_error "Dispatch configuration is not a readable file: $config_file"; return 4;
+        }
+        command -v yq >/dev/null || {
+            log_error "yq is required to read downstream dispatch configuration: $config_file"; return 3;
+        }
+        if document=$(yq -o=json -I=0 \
+                '[., ([.. | select(tag == "!!map") | ((keys | length) == (keys | unique | length))] | all)]' \
+                "$config_file"); then :; else
+            parse_status=$?
+            if ((parse_status == 124 || parse_status == 125 || parse_status >= 129)); then return 5; fi
+            log_error "Could not read downstream dispatch configuration: $config_file"; return 4
         fi
-    fi
-
-    # Defaults
-    [[ -z "$event_type" ]] && event_type="dsr_release"
-    if [[ -z "$enabled" && -n "$repos_csv" ]]; then
-        enabled="true"
-    fi
-
-    echo "$enabled|$event_type|$repos_csv"
+        # Keep the duplicate-key evidence from YAML before jq can collapse
+        # object keys. One read also binds that evidence to the selected values.
+        # A failed read, multiple documents or malformed section cannot inherit.
+        selected=$(jq -ces --slurpfile higher /dev/fd/3 '
+            if length == 1 and ($higher | length) == 1 and
+                (.[0] | type == "array" and length == 2) and .[0][1] == true and
+                (.[0][0] | . == null or type == "object") and
+                (.[0][0].dispatch | . == null or type == "object")
+            then (.[0][0].dispatch // {} | {enabled,event_type,repos} |
+                  with_entries(select(.value != null))) + $higher[0]
+            else error("invalid dispatch configuration document") end
+        ' 3<<< "$selected" <<< "$document") || {
+            parse_status=$?
+            ((parse_status >= 129)) && return 5
+            log_error "Invalid downstream dispatch configuration: $config_file"; return 4
+        }
+    done
+    # Control-free fields have unambiguous tab separation; empty repos is the
+    # final field. A valid event containing '|' remains event text, not a route.
+    jq -rce '
+        . + (if has("event_type") then {} else {event_type:"dsr_release"} end) +
+        (if has("repos") then {} else {repos:[]} end) |
+        . + (if has("enabled") then {} else {enabled:(.repos | length > 0)} end) |
+        if (.enabled | type == "boolean") and
+           (.event_type | type == "string" and length > 0 and length <= 100 and
+               (test("[\\x00-\\x1f\\x7f]") | not)) and
+           (.repos | type == "array" and all(.[]; type == "string" and
+               (test("[,\\x00-\\x1f\\x7f]") | not) and (gsub("^\\s+|\\s+$"; "") | length > 0)))
+        then [(.enabled | tostring), .event_type, (.repos | map(gsub("^\\s+|\\s+$"; "")) | join(","))] | join("\t")
+        else error("invalid dispatch fields") end
+    ' <<< "$selected" || {
+        parse_status=$?
+        ((parse_status >= 129)) && return 5
+        log_error "Invalid downstream dispatch fields"; return 4
+    }
 }
 
 _dispatch_send_all() {
@@ -13428,20 +13460,27 @@ EOF
     fi
 
     # Repository dispatch (post-release hook)
-    local dispatch_enabled dispatch_event dispatch_repos
+    local dispatch_enabled=false dispatch_event="" dispatch_repos=""
     local dispatch_results_json="[]"
     local dispatch_status="skipped"
     local dispatch_exit=0 dispatch_outbox="" dispatch_result=""
     local dispatch_cfg
 
-    dispatch_cfg=$(_dispatch_load_config "$tool_name")
-    IFS='|' read -r dispatch_enabled dispatch_event dispatch_repos <<< "$dispatch_cfg"
+    # Failed/interrupted publication and retained drafts cannot start a new
+    # dispatch configuration read. A bad selection after successful publication
+    # is a distinct delivery failure, never permission to use another registry.
+    if ! $release_interrupted && [[ $exit_code -eq 0 ]] && ! $draft; then
+        dispatch_cfg=$(_dispatch_load_config "$tool_name" "$dispatch_override" \
+            "$dispatch_event_override" "$dispatch_repos_override") || dispatch_exit=$?
+        if [[ $dispatch_exit -eq 0 ]]; then
+            IFS=$'\t' read -r dispatch_enabled dispatch_event dispatch_repos <<< "$dispatch_cfg"
+        else
+            dispatch_status=failed
+            log_warn "Release publication succeeded; downstream dispatch configuration failed (exit $dispatch_exit)"
+        fi
+    fi
 
-    [[ -n "$dispatch_override" ]] && dispatch_enabled="$dispatch_override"
-    [[ -n "$dispatch_event_override" ]] && dispatch_event="$dispatch_event_override"
-    [[ -n "$dispatch_repos_override" ]] && dispatch_repos="$dispatch_repos_override"
-
-    if _dispatch_is_true "$dispatch_enabled" && [[ -n "$dispatch_repos" ]] && \
+    if [[ $dispatch_exit -eq 0 ]] && _dispatch_is_true "$dispatch_enabled" && [[ -n "$dispatch_repos" ]] && \
        [[ $exit_code -eq 0 ]] && ! $draft; then
         # Keep the commit frozen by publication; never re-read a mutable local
         # tag and attribute already uploaded artifacts to a different commit.
@@ -16754,7 +16793,9 @@ EOF
         local dispatch_exit=0 dispatch_status=skipped dispatch_outbox="" dispatch_result="" dispatch_results='[]'
         local dispatch_sha dispatch_assets
         dispatch_cfg=$(_dispatch_load_config "$tool_name") || dispatch_exit=$?
-        IFS='|' read -r dispatch_enabled dispatch_event dispatch_repos <<< "$dispatch_cfg"
+        if [[ $dispatch_exit -eq 0 ]]; then
+            IFS=$'\t' read -r dispatch_enabled dispatch_event dispatch_repos <<< "$dispatch_cfg"
+        fi
         if [[ $dispatch_exit -eq 0 ]] && _dispatch_is_true "$dispatch_enabled"; then
             if [[ -n "$dispatch_repos" ]]; then
                 dispatch_sha=$(jq -er '.git_sha' <<< "$strict_plan") || return 4

@@ -27,6 +27,24 @@ Repository and global `dispatch.enabled: false` settings suppress delivery even
 when destinations are configured; command-line and environment overrides retain
 their precedence.
 
+Dispatch fields use command-line overrides, nonempty `DSR_DISPATCH_*`
+environment overrides, the selected tool configuration, then global configuration.
+The tool file follows the build/release caller's `ACT_REPOS_DIR`; the normal CLI
+initializes this directory from `$DSR_CONFIG_DIR/repos.d`. A sourceable caller
+that selects a different registry does not fall back to a same-named tool file
+in the default directory. Missing or null fields inherit; an explicit
+`dispatch.repos: []` remains empty and never inherits global receivers.
+
+A needed configuration file must parse as one unambiguous YAML document. Duplicate
+mapping keys, invalid dispatch field types, malformed YAML, and unreadable files
+refuse delivery. Missing `yq` reports dispatch exit `3`; invalid configuration
+reports `4`; an interrupted parser reports `5`. The release result retains the
+successful publication separately from `details.dispatch.status: "failed"`.
+These failures create no downstream outbox and send no event. Explicit opt-outs
+and complete higher-priority selections need no lower-priority dispatch fields;
+ordinary release configuration admission still applies. Failed or interrupted
+publication and retained drafts never start a downstream configuration read.
+
 The saved plan binds the published release ID, tag commit, URL, prerelease mode,
 and complete paginated asset inventory. Before each POST, including a rate-limit
 retry, DSR rechecks that the release is still public and that its tag and assets

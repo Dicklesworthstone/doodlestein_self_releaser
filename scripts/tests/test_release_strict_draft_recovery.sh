@@ -349,7 +349,7 @@ _dsr_require() {
     case "$1" in release_finalize_core) source "$ROOT/src/release_finalize_core.sh" ;; esac
 }
 if [[ "${STRICT_TEST_DISPATCH:-false}" != true ]]; then
-    _dispatch_load_config() { printf 'false|||\n'; }
+    _dispatch_load_config() { printf 'false\tdsr_release\t\n'; }
 fi
 _dp_http() { python3 "$CASE/api.py" dispatch-boundary "$@"; }
 gh_check() { return 0; }

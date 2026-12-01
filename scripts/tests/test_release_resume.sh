@@ -2459,6 +2459,179 @@ test_release_dispatch_explicit_config_false_prevents_delivery() {
     done
 }
 
+dispatch_config_setup() {
+    setup "dispatch_config_$1"
+    unset DSR_DISPATCH_ENABLED DSR_DISPATCH_EVENT DSR_DISPATCH_REPOS
+    # The global receiver must never substitute for an explicit per-tool
+    # opt-out, empty list, unreadable selection, or interrupted parser.
+    printf 'dispatch:\n  enabled: true\n  event_type: global-ready\n  repos: [owner/global]\n' > "$DSR_CONFIG_FILE"
+}
+
+test_release_dispatch_config_selected_registry_opt_out() {
+    dispatch_config_setup selected_opt_out
+    printf 'dispatch:\n  enabled: true\n  repos: [owner/shadow]\n' > "$ACT_REPOS_DIR/tool.yaml"
+    export ACT_REPOS_DIR="$CASE/selected-repos"
+    mkdir "$ACT_REPOS_DIR" || return 1
+    printf 'dispatch:\n  enabled: false\n' > "$ACT_REPOS_DIR/tool.yaml"
+    run_release --resume
+    [[ $STATUS -eq 0 && ! -s "$CASE/dispatch-calls.jsonl" && ! -e "$DSR_STATE_DIR/dispatch" ]] &&
+        jq -e '.details.dispatch.status=="skipped" and .details.dispatch.exit_code==0' "$CASE/stdout" >/dev/null
+}
+
+test_release_dispatch_config_selected_registry_routes() {
+    dispatch_config_setup selected_routes
+    printf 'dispatch:\n  enabled: false\n' > "$ACT_REPOS_DIR/tool.yaml"
+    export ACT_REPOS_DIR="$CASE/selected-repos"
+    mkdir "$ACT_REPOS_DIR" || return 1
+    printf 'dispatch:\n  repos: [owner/selected]\n' > "$ACT_REPOS_DIR/tool.yaml"
+    run_release --resume
+    [[ $STATUS -eq 0 ]] &&
+        jq -es 'length==1 and .[0].destination=="owner/selected"' "$CASE/dispatch-calls.jsonl" >/dev/null &&
+        jq -e '.event_type=="global-ready"' "$CASE/dispatch/owner_selected.json" >/dev/null &&
+        jq -e '.details.dispatch.status=="completed" and .details.dispatch.repos==["owner/selected"]' "$CASE/stdout" >/dev/null
+}
+
+test_release_dispatch_config_empty_repos_stay_empty() {
+    dispatch_config_setup empty_repos
+    printf 'dispatch:\n  repos: []\n' > "$ACT_REPOS_DIR/tool.yaml"
+    run_release --resume
+    [[ $STATUS -eq 0 && ! -s "$CASE/dispatch-calls.jsonl" && ! -e "$DSR_STATE_DIR/dispatch" ]] &&
+        jq -e '.details.dispatch.status=="skipped" and .details.dispatch.repos==[]' "$CASE/stdout" >/dev/null
+}
+
+test_release_dispatch_config_event_keeps_literal_separator() {
+    dispatch_config_setup event_separator
+    printf 'dispatch:\n  enabled: true\n  event_type: "release|ready"\n  repos: [owner/selected]\n' > "$ACT_REPOS_DIR/tool.yaml"
+    run_release --resume
+    [[ $STATUS -eq 0 ]] &&
+        jq -es 'length==1 and .[0].destination=="owner/selected"' "$CASE/dispatch-calls.jsonl" >/dev/null &&
+        jq -e '.event_type=="release|ready"' "$CASE/dispatch/owner_selected.json" >/dev/null &&
+        jq -e '.details.dispatch.event=="release|ready" and .details.dispatch.status=="completed"' "$CASE/stdout" >/dev/null
+}
+
+test_release_dispatch_config_override_precedence() {
+    local mode
+    for mode in environment cli opt_out; do
+        dispatch_config_setup "precedence_$mode"
+        printf 'dispatch:\n  enabled: false\n  repos: [owner/selected]\n' > "$ACT_REPOS_DIR/tool.yaml"
+        export DSR_DISPATCH_ENABLED=true DSR_DISPATCH_EVENT=environment-ready DSR_DISPATCH_REPOS=owner/environment
+        case "$mode" in
+            environment) run_release --resume ;;
+            cli)
+                export DSR_DISPATCH_ENABLED=false
+                run_release --resume --dispatch --dispatch-event cli-ready --dispatch-repos owner/cli ;;
+            opt_out) run_release --resume --no-dispatch ;;
+        esac
+        [[ $STATUS -eq 0 ]] || return 1
+        if [[ "$mode" == opt_out ]]; then
+            [[ ! -s "$CASE/dispatch-calls.jsonl" && ! -e "$DSR_STATE_DIR/dispatch" ]] &&
+                jq -e '.details.dispatch.status=="skipped"' "$CASE/stdout" >/dev/null || return 1
+        else
+            jq -es --arg repo "owner/$mode" 'length==1 and .[0].destination==$repo' "$CASE/dispatch-calls.jsonl" >/dev/null &&
+                jq -e --arg event "$mode-ready" '.event_type==$event' "$CASE/dispatch/owner_$mode.json" >/dev/null || return 1
+        fi
+    done
+}
+
+test_release_dispatch_config_invalid_selection_never_inherits_receivers() {
+    local document index=0
+    for document in 'dispatch: [unterminated' \
+        $'dispatch:\n  repos: owner/wrong-type' \
+        $'dispatch:\n  enabled: perhaps\n  repos: [owner/selected]' \
+        $'dispatch:\n  repos: [owner/one, "owner/two,owner/three"]' \
+        $'dispatch:\n  enabled: false\n  enabled: true\n  repos: [owner/selected]' \
+        $'dispatch:\n  enabled: true\n  repos: [owner/selected]\n---\ndispatch:\n  enabled: false'; do
+        index=$((index + 1))
+        dispatch_config_setup "invalid_$index"
+        printf '%s\n' "$document" > "$ACT_REPOS_DIR/tool.yaml"
+        run_release --resume
+        [[ $STATUS -eq 0 && ! -s "$CASE/dispatch-calls.jsonl" && ! -e "$DSR_STATE_DIR/dispatch" ]] &&
+            jq -e '.status=="success" and .details.draft==false and
+                .details.dispatch.status=="failed" and .details.dispatch.exit_code==4 and
+                .details.dispatch.outbox_file==null and .details.dispatch.results==[]' "$CASE/stdout" >/dev/null || return 1
+    done
+}
+
+test_release_dispatch_config_failed_read_keeps_status() {
+    local stopped_status expected
+    for stopped_status in 1 2 5 124 125 130 143; do
+        dispatch_config_setup "read_status_$stopped_status"
+        printf 'dispatch:\n  enabled: true\n  repos: [owner/selected]\n' > "$ACT_REPOS_DIR/tool.yaml"
+        # Only the parser boundary is adapted. A complete-looking response
+        # emitted before failure must not authorize inherited receivers.
+        yq() {
+            if [[ "${!#}" == "$ACT_REPOS_DIR/tool.yaml" ]]; then
+                printf 'read\n' >> "$CASE/dispatch-config-reads"
+                printf '{"dispatch":{"enabled":true,"repos":["owner/selected"]}}\n'
+                return "$stopped_status"
+            fi
+            command yq "$@"
+        }
+        expected=4
+        ((stopped_status < 124)) || expected=5
+        run_release --resume
+        [[ $STATUS -eq 0 && ! -s "$CASE/dispatch-calls.jsonl" && ! -e "$DSR_STATE_DIR/dispatch" &&
+           "$(wc -l < "$CASE/dispatch-config-reads")" -eq 1 ]] &&
+            jq -e --argjson code "$expected" '.details.dispatch.status=="failed" and
+                .details.dispatch.exit_code==$code and .details.dispatch.results==[]' "$CASE/stdout" >/dev/null || return 1
+    done
+}
+
+test_release_dispatch_config_missing_parser_is_visible() {
+    dispatch_config_setup missing_parser
+    printf 'dispatch:\n  enabled: true\n  repos: [owner/selected]\n' > "$ACT_REPOS_DIR/tool.yaml"
+    command() {
+        # Keep the earlier global configuration admission real and healthy.
+        # The parser disappears only after the upload has been verified.
+        if [[ "${1:-}" == -v && "${2:-}" == yq ]] && late_fixture_uploads_verified; then return 1; fi
+        builtin command "$@"
+    }
+    run_release --resume
+    [[ $STATUS -eq 0 && ! -s "$CASE/dispatch-calls.jsonl" && ! -e "$DSR_STATE_DIR/dispatch" ]] &&
+        jq -e '.details.dispatch.status=="failed" and .details.dispatch.exit_code==3' "$CASE/stdout" >/dev/null
+}
+
+test_release_dispatch_config_explicit_override_needs_no_lower_file() {
+    local mode
+    for mode in disabled selected; do
+        dispatch_config_setup "unused_$mode"
+        printf 'dispatch: [unterminated\n' > "$ACT_REPOS_DIR/tool.yaml"
+        if [[ "$mode" == disabled ]]; then
+            run_release --resume --no-dispatch
+            [[ $STATUS -eq 0 && ! -s "$CASE/dispatch-calls.jsonl" ]] &&
+                jq -e '.details.dispatch.status=="skipped"' "$CASE/stdout" >/dev/null || return 1
+        else
+            run_release --resume --dispatch --dispatch-event chosen --dispatch-repos owner/chosen
+            [[ $STATUS -eq 0 ]] &&
+                jq -es 'length==1 and .[0].destination=="owner/chosen"' "$CASE/dispatch-calls.jsonl" >/dev/null &&
+                jq -e '.event_type=="chosen"' "$CASE/dispatch/owner_chosen.json" >/dev/null || return 1
+        fi
+    done
+}
+
+test_release_dispatch_config_stopped_publication_skips_reads() {
+    local mode
+    for mode in interrupted failed draft; do
+        dispatch_config_setup "publication_$mode"
+        yq() {
+            if [[ "${!#}" == "$ACT_REPOS_DIR/tool.yaml" ]]; then
+                printf 'read\n' >> "$CASE/dispatch-config-reads"
+            fi
+            command yq "$@"
+        }
+        case "$mode" in
+            interrupted) UPLOAD_STOP_STATUS=130; run_release --resume; [[ $STATUS -eq 5 ]] || return 1 ;;
+            failed) UPLOAD_FAIL=true; run_release --resume; [[ $STATUS -ne 0 ]] || return 1 ;;
+            draft)
+                jq '.draft=true' "$CASE/release.json" > "$CASE/release.next" &&
+                    mv "$CASE/release.next" "$CASE/release.json" || return 1
+                run_release --resume; [[ $STATUS -eq 0 ]] || return 1 ;;
+        esac
+        [[ ! -e "$CASE/dispatch-config-reads" && ! -s "$CASE/dispatch-calls.jsonl" ]] &&
+            jq -e '.details.dispatch.status=="skipped" and .details.dispatch.exit_code==0' "$CASE/stdout" >/dev/null || return 1
+    done
+}
+
 test_release_dispatch_rechecks_publication_between_destinations() {
     setup dispatch_between_destinations
     export DSR_DISPATCH_REPOS=owner/a,owner/b
@@ -4695,6 +4868,11 @@ for test in test_release_auth_cancellation_never_falls_back_or_publishes \
     test_release_dispatch_plan_drift_preserves_original_work \
     test_release_dispatch_refuses_unresolved_source_without_sending \
     test_release_dispatch_explicit_config_false_prevents_delivery \
+    test_release_dispatch_config_selected_registry_opt_out test_release_dispatch_config_selected_registry_routes \
+    test_release_dispatch_config_empty_repos_stay_empty test_release_dispatch_config_event_keeps_literal_separator \
+    test_release_dispatch_config_override_precedence test_release_dispatch_config_invalid_selection_never_inherits_receivers \
+    test_release_dispatch_config_failed_read_keeps_status test_release_dispatch_config_missing_parser_is_visible \
+    test_release_dispatch_config_explicit_override_needs_no_lower_file test_release_dispatch_config_stopped_publication_skips_reads \
     test_release_dispatch_rechecks_publication_between_destinations \
     test_release_dispatch_saved_outbox_recovers_without_local_artifacts \
     test_release_dispatch_saved_status_is_read_only_without_auth \
