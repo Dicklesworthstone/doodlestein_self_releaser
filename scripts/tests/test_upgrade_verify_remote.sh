@@ -223,6 +223,49 @@ run_prepared_plan() {
     ' _ "$ROOT" "$1" > "$CASE/stdout" 2> "$CASE/stderr" || STATUS=$?
 }
 
+# A mixed release matrix can verify an installed Python console script alongside
+# native executables without compiling or installing anything on the worker.
+new_case python-matrix
+mkdir "$CASE/recipes" || exit 1
+cp "$WORK/original-recipe.json" "$CASE/recipes/upgrade-demo.yaml" || exit 1
+cat > "$CASE/recipes/python-tool.yaml" <<'EOF'
+language: python
+binary_name: python-updater
+upgrade_check_args: [update, --check]
+EOF
+cat > "$WORK/bin/python-updater" <<'EOF'
+#!/usr/bin/env python3
+import json, os, sys
+if sys.argv[1:] != ["update", "--check"]:
+    sys.exit(64)
+with open(os.environ["DSR_UPGRADE_FIXTURE_LOG"], "a") as out:
+    print(json.dumps({"flavor": "python"}), file=out)
+print("Latest version: 1.2.3")
+EOF
+chmod +x "$WORK/bin/python-updater" || exit 1
+ACT_REPOS_DIR="$CASE/recipes" run_cli --all-tools --host remote --version 1.2.3
+check 'public host matrix verifies installed Python and Go updaters' test "$STATUS" -eq 0
+check 'both receipts retain the exact version without a source build' json_is \
+    'length == 1 and (.[0].details | .summary.passed == 2 and
+        [.checks[].tool] == ["python-tool","upgrade-demo"] and
+        all(.checks[]; .built_from_source == false and .latest_version == "1.2.3"))'
+check 'both actual programs ran once' jq -es 'map(.flavor) == ["python","installed"]' "$CASE/updater.jsonl"
+
+new_case python-source-plan
+ACT_REPOS_DIR="$WORK/python-matrix/recipes" run_cli --all-tools --host remote --build-from-source
+check 'unsupported explicit Python source build fails complete matrix admission' test "$STATUS" -eq 4
+check 'unsupported build starts neither transport nor updater' no_execution
+
+new_case python-missing
+mkdir "$CASE/recipes" || exit 1
+printf 'language: python\nbinary_name: absent-python-updater\nupgrade_check_args: [update, --check]\n' \
+    > "$CASE/recipes/python-missing.yaml"
+ACT_REPOS_DIR="$CASE/recipes" run_cli python-missing --host remote --version 1.2.3
+check 'missing Python updater reports an unavailable worker capability' json_is \
+    'length == 1 and (.[0] | .exit_code == 1 and .details.checks[0].verification_exit_code == 3 and
+        .details.checks[0].phase == "dependency" and .details.checks[0].exit_code == null)'
+check 'no substitute program ran for the missing Python updater' test ! -e "$CASE/updater.jsonl"
+
 new_case installed-local
 run_module upgrade-demo --host local --version v1.2.3
 check 'local host executes exactly one installed updater' test "$STATUS" -eq 0

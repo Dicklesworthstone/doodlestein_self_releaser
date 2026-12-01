@@ -48,7 +48,7 @@ _upgrade_host_recipe() {
         return 4
     }
     recipe=$(_config_read_single_mapping_json "$config") || return $?
-    if ! selected=$(jq -ce --arg host "$host" --arg tool "$tool" '
+    if ! selected=$(jq -ce --arg host "$host" --arg tool "$tool" --argjson build "$build_requested" '
         select(type == "object") |
         select((has("upgrade_source_paths") | not) or
             (.upgrade_source_paths | type == "object" and
@@ -70,7 +70,8 @@ _upgrade_host_recipe() {
                (.upgrade_check_args | type == "array" and length > 0 and length <= 64 and
                    all(.[]; type == "string" and length > 0 and length <= 4096 and
                        (test("[[:cntrl:]]") | not)))) |
-        select((has("language") | not) or (.language | IN("go","rust","bun","typescript"))) |
+        select((has("language") | not) or (.language | IN("go","rust","bun","typescript")) or
+            (.language == "python" and ($build | not))) |
         select(all(["source_subdir","source_entry","source_package"][];
             . as $field | $source | (has($field) | not) or
             (.[$field] | type == "string" and (test("[[:cntrl:]]") | not)))) |
@@ -193,6 +194,11 @@ _upgrade_host_unix_run() (
     primary=$(jq -r .binary_name <<< "$recipe") || return 4
     if [[ "$build" == true ]] || { ! command -v "$primary" >/dev/null && ! command -v "$tool" >/dev/null; }; then
         language=$(jq -r '.language // ""' <<< "$recipe") || return 4
+        if [[ "$language" == python ]]; then
+            _upgrade_host_error "$request" 3 "Python upgrade verification requires the installed updater: $primary" dependency |
+                jq -c --arg platform "$actual" --arg hostname "$hostname" '.platform=$platform | .observed_hostname=$hostname'
+            return 3
+        fi
         source_root=$(jq -r .local_path <<< "$recipe") || return 4
         if ! _upgrade_host_source_path_valid "$source_root" "$actual"; then
             _upgrade_host_error "$request" 4 "Source verification needs an absolute $actual checkout path" source |
@@ -518,7 +524,7 @@ upgrade_verify_hosts_plan() (
                 (.ssh_host | text and length > 0 and length <= 4096 and
                     test("^[^[:space:][:cntrl:]-][^[:space:][:cntrl:]]*$"))) and
             (.request.expected_platform == .host_config.platform) and
-            (.request | type == "object" and
+            (.request | .build_from_source as $build | type == "object" and
                 (.tool | text and test("^[A-Za-z0-9][A-Za-z0-9_.+-]*$")) and
                 (.version | text and length <= 256 and (startswith("-") | not)) and
                 ([.build_from_source,.discover,.explicit_check_args] | all(.[]; type == "boolean")) and
@@ -528,7 +534,8 @@ upgrade_verify_hosts_plan() (
                     (.local_path | text) and
                     (.upgrade_check_args | type == "array" and length > 0 and length <= 64 and
                         all(.[]; text and length > 0 and length <= 4096)) and
-                    ((has("language") | not) or (.language | IN("go","rust","bun","typescript"))) and
+                    ((has("language") | not) or (.language | IN("go","rust","bun","typescript")) or
+                        (.language == "python" and ($build | not))) and
                     all(["source_subdir","source_entry","source_package"][];
                         . as $field | $config | (has($field) | not) or (.[$field] | text)) and
                     ((has("source_features") | not) or

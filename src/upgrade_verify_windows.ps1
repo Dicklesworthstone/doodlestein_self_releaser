@@ -678,6 +678,9 @@ function Invoke-DsrUpgradeRequest {
             }
         }
         if ($Request.build_from_source -or -not $application) {
+            if ($config['language'] -ceq 'python') {
+                Stop-DsrUpgradeVerification ('Python upgrade verification requires the installed updater: ' + $binary) 3
+            }
             $application = Build-DsrUpgradeExecutable $config $binary $work $Request.build_timeout
             $result.built_from_source = $true
         }
