@@ -12614,8 +12614,8 @@ try:
                         else:
                             # env applies its final -C once; it does not walk
                             # repeated -C operands as separate cd commands.
-                            if compiler == 'bun' and env_directory_seen:
-                                fail('multiple env cwd selectors are ambiguous; use separate env commands')
+                            if env_directory_seen:
+                                fail('multiple env cwd selectors are ambiguous; specify the final directory with one -C')
                             env_directory_seen = True
                             selected_cwd = directory(value, selected_cwd, selected_directories)
                     elif option == '--':
@@ -12632,7 +12632,7 @@ try:
             program = literal(raw[position], effective, inline_names); position += 1
         context_program = program.lower() if windows else program
         directory_command = context_program == 'cd' or (windows and context_program == 'chdir')
-        if compiler == 'bun' and directory_command and (environment_wrapper or terminal_exec):
+        if directory_command and (environment_wrapper or terminal_exec):
             # An external cd launched by env cannot move this shell. An exec
             # replacement cannot establish cwd for a later compiler either.
             fail('cd after env or exec does not establish the parent shell cwd')
@@ -12737,6 +12737,13 @@ try:
             continue
         kind, argv = argv[0], argv[1:]
         unsupported = unsupported or unproved_list(statement_group)
+        # CDPATH only applies to a shell cd whose first component is a plain
+        # relative name. Inspect the environment at that cd, even if unset
+        # later; the search could already have selected another checkout.
+        if any(step['logical'] and step['path'].split('/', 1)[0] not in ('', '.', '..') and
+               any(entry not in ('', '.') for entry in (step['cdpath'] or '').split(':'))
+               for step in selected_directories):
+            fail('Go cd must use the current directory only in CDPATH or an explicit ./ path')
         output, list_flags, packages, mode = flags(argv, effective.get('GOFLAGS', ''))
         if kind == 'install' and output is not None:
             fail('go install does not accept -o')
@@ -16460,8 +16467,12 @@ act_run_native_build() {
             # before the managed empty CDPATH is exported below.
             cargo_env_to_unset+=(cdpath)
         else
-            # Ordinary builds still bind only the requested target pair.
             cargo_env_to_unset=(GOOS GOARCH)
+            if [[ "$command_output_plan" != null ]]; then
+                # A direct compiler plan resolves relative shell cd literally.
+                # Prevent host login settings from changing that directory.
+                cargo_env_to_unset+=(CDPATH cdpath)
+            fi
             if [[ "${platform##*/}" == armv7 ]]; then
                 cargo_env_to_unset+=(GOARM)
             fi

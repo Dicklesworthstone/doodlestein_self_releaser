@@ -1175,6 +1175,35 @@ if sys.argv[2] == 'chdir':
     def nested(case):
         write(case / 'source/nested/main.go', 'package main\nfunc main() { println("fresh-73") }\n')
 
+    # Put a real, older executable exactly where collection will look if the
+    # compiler's shell follows its directory search path to another module.
+    write(work / 'ambient/nested/go.mod', 'module fixture.invalid/other\n\ngo 1.21\n')
+    write(work / 'ambient/nested/main.go', 'package main\nfunc main() { println("other-module") }\n')
+    def nested_with_decoy(case):
+        nested(case)
+        shutil.copy2(stale, case / 'source/nested/tool')
+
+    run_case('inherited-directory-search', 'cd nested && go build -buildvcs=false -o tool .',
+             inherited={'CDPATH': str(work / 'ambient')}, preparation=nested_with_decoy)
+    check('ambient module was never built', not (work / 'ambient/nested/tool').exists())
+    run_case('configured-directory-search', 'export CDPATH=@CASE@/../ambient; cd nested; unset CDPATH; go build -buildvcs=false -o tool .',
+             preparation=nested_with_decoy, expected=False, predispatch=True)
+    run_case('explicit-current-directory', 'cd ./nested && go build -buildvcs=false -o tool .',
+             overrides={'CDPATH': str(work / 'ambient')}, preparation=nested_with_decoy)
+    run_case('local-only-directory-search', 'cd nested && go build -buildvcs=false -o tool .',
+             overrides={'CDPATH': ':.::.'}, preparation=nested_with_decoy)
+
+    # Each env process changes its own cwd once. A child command called cd
+    # cannot establish the working directory of its parent shell.
+    write(work / 'bin/cd', '#!/bin/sh\nexit 0\n')
+    (work / 'bin/cd').chmod(0o755)
+    for recipe, label in [('env cd nested; go build -buildvcs=false -o tool .', 'child-cd'),
+                          ('exec cd nested; go build -buildvcs=false -o tool .', 'replacement-cd'),
+                          ('env -C nested -C . go build -buildvcs=false -o tool .', 'repeated-env-chdir')]:
+        run_case(label, recipe, preparation=nested_with_decoy,
+                 overrides={'PATH': str(work / 'bin') + ':' + environment['PATH']},
+                 expected=False, predispatch=True)
+
     for name, command in [
         ('global-long-chdir', 'go --C=nested build -p=1 -buildvcs=false -o tool .'),
         ('build-inline-chdir', 'go build -C=nested -p=1 -buildvcs=false -o tool .'),
