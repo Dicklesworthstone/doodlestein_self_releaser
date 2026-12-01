@@ -207,6 +207,22 @@ try {
     $row = Invoke-UpgradeFixture $request 0
     Assert-Upgrade 'all-tool discovery skips an absent updater without building it' ($row.status -ceq 'skipped' -and -not $row.built_from_source -and $null -eq $row.exit_code)
 
+    $request.discover = $false
+    $request.config.language = 'python'
+    $row = Invoke-UpgradeFixture $request 3
+    Assert-Upgrade 'missing Python updater reports an unmet installed dependency' ($row.status -ceq 'error' -and
+        $null -eq $row.exit_code -and -not $row.built_from_source -and $row.error -match 'installed updater')
+    foreach ($python in @('python', 'python3')) {
+        if (-not (Find-DsrUpgradeApplication $python)) { continue }
+        $request = New-UpgradeRequest
+        $request.config = @{ binary_name = $python; language = 'python'
+            upgrade_check_args = @('-c', 'import sys; print("Latest version: " + sys.argv[1])', $expected) }
+        $row = Invoke-UpgradeFixture $request 0
+        Assert-Upgrade 'installed Python check resolves the exact version on this worker' ($row.status -ceq 'passed' -and
+            $row.latest_version -ceq $expected -and -not $row.built_from_source)
+        break
+    }
+
     # The parser must not truncate prerelease metadata, accept a partial token,
     # or silently prefer one of two conflicting observations at equal rank.
     foreach ($case in @(

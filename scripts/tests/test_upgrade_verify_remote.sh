@@ -226,9 +226,9 @@ run_prepared_plan() {
 # A mixed release matrix can verify an installed Python console script alongside
 # native executables without compiling or installing anything on the worker.
 new_case python-matrix
-mkdir "$CASE/recipes" || exit 1
-cp "$WORK/original-recipe.json" "$CASE/recipes/upgrade-demo.yaml" || exit 1
-cat > "$CASE/recipes/python-tool.yaml" <<'EOF'
+mkdir -p "$CASE/config/repos.d" || exit 1
+cp "$WORK/original-recipe.json" "$CASE/config/repos.d/upgrade-demo.yaml" || exit 1
+cat > "$CASE/config/repos.d/python-tool.yaml" <<'EOF'
 language: python
 binary_name: python-updater
 upgrade_check_args: [update, --check]
@@ -243,7 +243,8 @@ with open(os.environ["DSR_UPGRADE_FIXTURE_LOG"], "a") as out:
 print("Latest version: 1.2.3")
 EOF
 chmod +x "$WORK/bin/python-updater" || exit 1
-ACT_REPOS_DIR="$CASE/recipes" run_cli --all-tools --host remote --version 1.2.3
+DSR_CONFIG_DIR="$CASE/config" ACT_CONFIG_DIR="$CASE/config" ACT_REPOS_DIR="$CASE/config/repos.d" \
+    run_cli --all-tools --host remote --version 1.2.3
 check 'public host matrix verifies installed Python and Go updaters' test "$STATUS" -eq 0
 check 'both receipts retain the exact version without a source build' json_is \
     'length == 1 and (.[0].details | .summary.passed == 2 and
@@ -252,15 +253,17 @@ check 'both receipts retain the exact version without a source build' json_is \
 check 'both actual programs ran once' jq -es 'map(.flavor) == ["python","installed"]' "$CASE/updater.jsonl"
 
 new_case python-source-plan
-ACT_REPOS_DIR="$WORK/python-matrix/recipes" run_cli --all-tools --host remote --build-from-source
+DSR_CONFIG_DIR="$WORK/python-matrix/config" ACT_CONFIG_DIR="$WORK/python-matrix/config" \
+    ACT_REPOS_DIR="$WORK/python-matrix/config/repos.d" run_cli --all-tools --host remote --build-from-source
 check 'unsupported explicit Python source build fails complete matrix admission' test "$STATUS" -eq 4
 check 'unsupported build starts neither transport nor updater' no_execution
 
 new_case python-missing
-mkdir "$CASE/recipes" || exit 1
+mkdir -p "$CASE/config/repos.d" || exit 1
 printf 'language: python\nbinary_name: absent-python-updater\nupgrade_check_args: [update, --check]\n' \
-    > "$CASE/recipes/python-missing.yaml"
-ACT_REPOS_DIR="$CASE/recipes" run_cli python-missing --host remote --version 1.2.3
+    > "$CASE/config/repos.d/python-missing.yaml"
+DSR_CONFIG_DIR="$CASE/config" ACT_CONFIG_DIR="$CASE/config" ACT_REPOS_DIR="$CASE/config/repos.d" \
+    run_cli python-missing --host remote --version 1.2.3
 check 'missing Python updater reports an unavailable worker capability' json_is \
     'length == 1 and (.[0] | .exit_code == 1 and .details.checks[0].verification_exit_code == 3 and
         .details.checks[0].phase == "dependency" and .details.checks[0].exit_code == null)'
