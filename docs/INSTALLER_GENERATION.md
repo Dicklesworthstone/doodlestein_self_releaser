@@ -763,7 +763,7 @@ or a pinned compiler/dependency authentication contract.
 
 #### Private Rust compiler on Windows
 
-`-InstallToolchain` resolves the nearest committed `rust-toolchain` or
+Every Rust source route resolves the nearest committed `rust-toolchain` or
 `rust-toolchain.toml` between the selected source directory and checkout root.
 The legacy filename takes precedence, including when it contains TOML.
 Supported files contain a released Rust version or an official named/dated
@@ -776,17 +776,22 @@ string/array syntax are refused. The default private selection is
 An installed compiler is reused only when its identity satisfies the selector
 and its requested target standard library is present. Exact released pins
 require exact versions; named/dated channels use an explicitly selected installed
-Rustup toolchain with auto-install disabled. Explicit component or target lists
-conservatively select a private installation so the requested components can be
-prepared without changing the existing toolchain.
+Rustup toolchain with auto-install disabled. These checks also apply without
+`-InstallToolchain`: an incompatible or unqualified installed compiler returns
+dependency failure (3) before project compilation; malformed selectors return
+invalid arguments (4). Explicit component or target lists conservatively require
+a private installation with `-InstallToolchain` consent so the requested
+components can be prepared without changing the existing toolchain.
 
 The same Cargo metadata that admits executable providers supplies their declared
 `rust-version`, including workspace inheritance. Only packages providing the
 selected executable family contribute to this minimum. An installed Cargo that
 cannot read the pinned workspace, or a compiler below that selected minimum, can
-trigger one private bootstrap. The new compiler is checked again before building;
-an incompatible pin or unresolved requirement fails rather than relaxing the
-source policy. Cancellation and deadline failures never authorize a retry.
+trigger one private bootstrap only when `-InstallToolchain` authorizes it.
+Without that opt-in, the source attempt stops with dependency failure. The new
+compiler is checked again before building; an incompatible pin or unresolved
+requirement fails rather than relaxing the source policy. Cancellation and
+deadline failures never authorize a retry.
 
 Provisioning downloads the official Windows `rustup-init.exe` and its SHA-256
 sidecar from the selected `static.rust-lang.org/rustup/dist/` host directory.

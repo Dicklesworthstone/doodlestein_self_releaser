@@ -157,6 +157,7 @@ fixture['workspace_commit'] = run(['git', '-C', workspace, 'rev-parse', 'HEAD'],
 fixture['workspace_cases'] = []
 compiler = run(['rustc', '-vV'], 'oracle-compiler').stdout.decode()
 host = re.search(r'^host: (\S+)$', compiler, re.M).group(1)
+fixture['host_target'] = host
 for name, subdir, package, features, binaries in (
         ('default-member', '.', '', [], ['app']),
         ('member-feature', '.', 'member-provider', ['cli'], ['app-feature']),
@@ -251,6 +252,14 @@ function Invoke-DsrSourceCommand {
     param([string]$Executable, [string[]]$Arguments, [string]$Directory, [string]$Log,
         [int]$Timeout, $Environment=@{}, [int]$FailureCode=6, [switch]$Capture)
     $script:FeatureCalls.Add(@{executable=$Executable;arguments=@($Arguments)})
+    if ('target-libdir' -cin $Arguments) {
+        # This portable provider/feature fixture does not install a Windows
+        # Rust SDK. Its explicit target adapter observes the real host stdlib;
+        # the bootstrap suite separately exercises missing-target refusal.
+        $nativeArguments = [string[]]$Arguments.Clone()
+        $nativeArguments[[Array]::IndexOf($nativeArguments, '--target') + 1] = $fixture.host_target
+        $PSBoundParameters.Arguments = $nativeArguments
+    }
     if ($Arguments[0] -ceq 'build') {
         # This is the only compiler protocol fixture. Metadata, private output
         # admission, PE validation, hashing and returned receipts remain real.
@@ -1216,7 +1225,7 @@ required-features = ["cli"]
             '#[cfg(not(feature = "cli"))]\ncompile_error!("selected cli feature is required");\n'
             'fn main() { println!("real-rust-' + name + '"); }\n')
     (repository / 'unrelated/Cargo.toml').write_text(
-        '[package]\nname = "unrelated-new-rust"\nversion = "0.1.0"\nedition = "2021"\nrust-version = "99.0.0"\n')
+        '[package]\nname = "unrelated-new-rust"\nversion = "0.1.0"\nedition = "2021"\nrust-version = "1.999.0"\n')
     (repository / 'unrelated/src/lib.rs').write_text('pub fn unrelated() {}\n')
     required([cargo, 'generate-lockfile', '--offline', '--manifest-path', repository / 'Cargo.toml'],
              'rust-bootstrap-lock', extra={'RUSTC': str(rustc), 'RUSTUP_AUTO_INSTALL': '0'})
@@ -1235,12 +1244,16 @@ required-features = ["cli"]
     selector = '[toolchain]\nchannel = "' + version + '"\nprofile = "minimal"\n'
     (repository / 'rust-toolchain.toml').write_text(selector)
     source_commit = revision('rust-bootstrap-exact-pin', 'v1.2.4')
-    (repository / 'Cargo.toml').write_text(workspace.replace('rust-version = "' + version + '"', 'rust-version = "99.0.0"'))
+    (repository / 'Cargo.toml').write_text(workspace.replace('rust-version = "' + version + '"', 'rust-version = "1.999.0"'))
     revision('rust-bootstrap-impossible-msrv', 'v1.2.5')
     (repository / 'Cargo.toml').write_text(workspace)
     (repository / 'rust-toolchain.toml').write_text(
         selector + 'components = ["rustfmt"]\ntargets = ["aarch64-pc-windows-msvc"]\n')
     revision('rust-bootstrap-components', 'v1.2.6')
+    (repository / 'rust-toolchain.toml').write_text('[toolchain]\nchannel = "1.0.0"\n')
+    revision('rust-installed-pin-mismatch', 'v1.2.8')
+    (repository / 'rust-toolchain.toml').write_text('[toolchain]\npath = "../outside-compiler"\n')
+    revision('rust-installed-invalid-selector', 'v1.2.9')
     (repository / 'rust-toolchain.toml').write_text(selector)
     with (repository / 'cli/Cargo.toml').open('a') as manifest:
         manifest.write('\n[package]\nname = "duplicate-package-table"\n')
@@ -1380,6 +1393,65 @@ required-features = ["cli"]
     check('compatible installed Rust ignores the unrelated workspace MSRV and performs no distribution download',
           installed.returncode == 0 and no_http(fixture) and 'toolchain' not in value.get('source', {}) and
           not manager_calls(fixture))
+    installed, value, fixture = rust_install('rust-installed-without-consent',
+        params={'InstallToolchain': False},
+        extra={'RUSTUP_TOOLCHAIN': 'ambient-untrusted', 'RUSTUP_FORCE_ARG0': 'rustup-init'})
+    check_family('compatible installed Rust without provisioning consent', installed, value, fixture)
+    selected_commands = [row for row in calls(fixture)
+                         if Path(row['executable']).stem in ('cargo', 'rustc')]
+    check('default source installation enforces the pinned compiler without downloading or invoking Rustup setup',
+          installed.returncode == 0 and no_http(fixture) and not manager_calls(fixture) and
+          'toolchain' not in value.get('source', {}) and bool(selected_commands) and all(
+              row['rust_environment']['RUSTUP_TOOLCHAIN'] == version + '-x86_64-pc-windows-msvc' and
+              row['rust_environment']['RUSTUP_FORCE_ARG0'] is None and
+              row['rust_environment']['RUSTUP_AUTO_INSTALL'] == '0' for row in selected_commands))
+
+    selected_channel = version + '-' + host
+    installed, value, fixture = rust_install('rust-installed-unpinned-selected-channel',
+        params={'InstallToolchain': False, 'SourceRef': 'refs/tags/v1.2.3'},
+        extra={'RUSTUP_TOOLCHAIN': selected_channel})
+    check_family('unpinned source with an explicitly selected installed channel', installed, value, fixture)
+    selected_commands = [row for row in calls(fixture)
+                         if Path(row['executable']).stem in ('cargo', 'rustc')]
+    check('unpinned source preserves the installed channel without acquiring or changing a compiler',
+          installed.returncode == 0 and no_http(fixture) and not manager_calls(fixture) and
+          'toolchain' not in value.get('source', {}) and bool(selected_commands) and all(
+              row['rust_environment']['RUSTUP_TOOLCHAIN'] == selected_channel and
+              row['rust_environment']['RUSTUP_AUTO_INSTALL'] == '0' for row in selected_commands))
+
+    # These are real pinned source selections. The mismatch uses an actual
+    # different committed channel, not a synthetic installed-version answer.
+    # MSRV comes from genuine Cargo metadata for the selected workspace member.
+    installed_refusals = [
+        ('pin-mismatch', 3, 'v1.2.8', {}),
+        ('selected-msrv', 3, 'v1.2.5', {}),
+        ('missing-target', 3, 'v1.2.4', {'rust_missing_target': True}),
+        ('invalid-selector', 4, 'v1.2.9', {}),
+        ('unqualified-components', 3, 'v1.2.6', {}),
+        ('metadata-unavailable', 3, 'v1.2.7', {}),
+        ('prerelease-pin', 3, 'v1.2.4', {'rust_installed_identity':
+            re.sub(r'^rustc [0-9]+\.[0-9]+\.[0-9]+', 'rustc ' + version + '-nightly', identity)}),
+    ]
+    if os.name != 'nt':
+        installed_refusals.append(('interrupted-probe', 5, 'v1.2.4', {'rust_interrupt_probe': True}))
+    for suffix, expected_code, tag, changes in installed_refusals:
+        label = 'rust-installed-no-consent-' + suffix
+        prefix = root / (label + '-prefix')
+        prefix.mkdir()
+        previous = {'app.exe': b'previous-primary', 'helper.exe': b'previous-helper', 'unrelated.txt': b'keep'}
+        for name, payload in previous.items():
+            (prefix / name).write_bytes(payload)
+        result, answer, fixture = rust_install(label,
+            params={'InstallToolchain': False, 'SourceRef': 'refs/tags/' + tag, 'Prefix': str(prefix)}, **changes)
+        check(label + ' preserves the installed family and intended exit status',
+              result.returncode == expected_code and all((prefix / name).read_bytes() == payload
+                  for name, payload in previous.items()) and
+              not (prefix / '.dsr-windows-install.pending.json').exists(),
+              result.stderr.decode(errors='replace'))
+        check(label + ' performs no compiler replacement or project compilation',
+              no_http(fixture) and not manager_calls(fixture) and not any(
+                  row['arguments'] and row['arguments'][0] == 'build' for row in calls(fixture)))
+
     built, value, fixture = rust_install('rust-bootstrap-missing-compiler', rust_bootstrap_missing=True,
         extra={'RUSTUP_FORCE_ARG0': 'rustup-init', 'RUSTUP_TOOLCHAIN': 'ambient-untrusted',
                'RUSTUP_DIST_SERVER': 'https://example.invalid', 'DSR_GH_TOKEN': 'rust-bootstrap-private-token'})

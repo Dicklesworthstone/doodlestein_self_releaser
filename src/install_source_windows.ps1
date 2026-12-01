@@ -939,7 +939,7 @@ function Get-DsrRustupCompilerPaths {
 
 function Select-DsrRustSourceCompiler {
     param([string]$Cargo, [string]$Rustc, $Requirement, [string]$Platform, [string]$Target,
-        [string]$Work, [string]$Logs, [int]$Timeout, [switch]$ForceBootstrap)
+        [string]$Work, [string]$Logs, [int]$Timeout, [switch]$InstallToolchain, [switch]$ForceBootstrap)
     $hostTriple = switch ($Platform) {
         'windows/amd64' { 'x86_64-pc-windows-msvc' }
         'windows/arm64' { 'aarch64-pc-windows-msvc' }
@@ -947,7 +947,10 @@ function Select-DsrRustSourceCompiler {
         default { Stop-DsrInstall 'Unsupported private Rust compiler platform' 4 }
     }
     $selectedToolchain = $Requirement.channel + '-' + $hostTriple
-    $environment = @{ RUSTUP_AUTO_INSTALL = '0'; RUSTUP_TOOLCHAIN = $null; RUSTUP_FORCE_ARG0 = $null;
+    # An unpinned source keeps the caller's installed channel selection.
+    # Committed requirements override it below; private acquisition applies
+    # its own isolated Rustup policy before any manager command.
+    $environment = @{ RUSTUP_AUTO_INSTALL = '0'; RUSTUP_TOOLCHAIN = [Environment]::GetEnvironmentVariable('RUSTUP_TOOLCHAIN'); RUSTUP_FORCE_ARG0 = $null;
         RUSTC_WRAPPER = ''; RUSTC_WORKSPACE_WRAPPER = ''; RUSTC = $null }
     if ($Requirement.kind -cne 'none') { $environment.RUSTUP_TOOLCHAIN = $selectedToolchain }
     $compiler = ''
@@ -999,6 +1002,9 @@ function Select-DsrRustSourceCompiler {
                 if (-not $_.Exception.Data.Contains('DsrExitCode') -or $_.Exception.Data['DsrExitCode'] -ne 3) { throw }
             }
         }
+    }
+    if (-not $InstallToolchain) {
+        Stop-DsrInstall 'Installed Rust cannot satisfy the committed toolchain and configured target requirements; use -InstallToolchain to permit a private compiler' 3
     }
     $private = New-DsrPrivateDirectory ([IO.Path]::Combine($Work, 'toolchain'))
     $url = 'https://static.rust-lang.org/rustup/dist/' + $hostTriple + '/rustup-init.exe'
@@ -1086,17 +1092,18 @@ function Build-DsrRustSourceOutputs {
     }
     if ($target -cnotmatch $targetPattern) { Stop-DsrInstall 'Configured Cargo target does not match the Windows installation platform' 4 }
     $manifest = Get-DsrPlainPath ([IO.Path]::Combine($BuildRoot, 'Cargo.toml')) -File
+    # Requirements govern every source build. Provisioning consent only
+    # authorizes a private replacement when installed tools do not satisfy
+    # those requirements; it never turns compiler admission on or off.
+    $requirement = Get-DsrRustBootstrapRequirement $Source $BuildRoot $Files
+    $toolchain = Select-DsrRustSourceCompiler $Cargo $Rustc $requirement $Platform $target $Work $Logs $Timeout `
+        -InstallToolchain:$InstallToolchain -ForceBootstrap:$ForceBootstrap
+    $Cargo = $toolchain.cargo
+    $Rustc = $toolchain.rustc
     $targetName = if ($ForceBootstrap) { 'cargo-target-bootstrap' } else { 'cargo-target' }
     $targetDirectory = New-DsrPrivateDirectory ([IO.Path]::Combine($Work, $targetName))
     $environment = Get-DsrSourceGitEnvironment $Policy.repo
-    $toolchain = $null
-    if ($InstallToolchain) {
-        $requirement = Get-DsrRustBootstrapRequirement $Source $BuildRoot $Files
-        $toolchain = Select-DsrRustSourceCompiler $Cargo $Rustc $requirement $Platform $target $Work $Logs $Timeout -ForceBootstrap:$ForceBootstrap
-        $Cargo = $toolchain.cargo
-        $Rustc = $toolchain.rustc
-        foreach ($name in $toolchain.environment.Keys) { $environment[$name] = $toolchain.environment[$name] }
-    }
+    foreach ($name in $toolchain.environment.Keys) { $environment[$name] = $toolchain.environment[$name] }
     # Respect the installed toolchain and dependency caches, but never install
     # a missing rustup-selected compiler or reuse the caller's build outputs.
     $environment.RUSTUP_AUTO_INSTALL = '0'
@@ -1112,13 +1119,8 @@ function Build-DsrRustSourceOutputs {
     $environment.CARGO_TARGET_DIR = $targetDirectory
     $environment.CARGO_INCREMENTAL = '0'
     $cargoBase = @{ Executable = $Cargo; Directory = $BuildRoot; Timeout = $Timeout; Environment = $environment }
-    if ($null -ne $toolchain) {
-        $compiler = $toolchain.compiler
-        $cargoVersion = $toolchain.cargo_version
-    } else {
-        $compiler = (Invoke-DsrSourceCommand $Rustc @('-vV') $BuildRoot ([IO.Path]::Combine($Logs, 'compiler')) $Timeout $environment -Capture).Trim()
-        $cargoVersion = (Invoke-DsrSourceCommand @cargoBase -Arguments @('--version') -Log ([IO.Path]::Combine($Logs, 'cargo-version')) -Capture).Trim()
-    }
+    $compiler = $toolchain.compiler
+    $cargoVersion = $toolchain.cargo_version
     if ($compiler -cnotmatch '^rustc [0-9]' -or $compiler.Length -gt 4096 -or
         $cargoVersion -cnotmatch '^cargo [0-9]' -or $cargoVersion.Length -gt 4096) {
         Stop-DsrInstall 'Invalid installed Rust compiler identity' 6
@@ -1128,7 +1130,7 @@ function Build-DsrRustSourceOutputs {
     # applying it here would reject a valid build before package selection.
     $metadataArguments = @('metadata', '--format-version=1', '--no-deps', '--locked', '--manifest-path', $manifest)
     $metadataLog = if ($ForceBootstrap) { 'cargo-metadata-bootstrap' } else { 'cargo-metadata' }
-    $metadataFailure = if ($InstallToolchain -and $null -eq $toolchain.receipt) { 3 } else { 6 }
+    $metadataFailure = if ($null -eq $toolchain.receipt) { 3 } else { 6 }
     try {
         $metadataText = Invoke-DsrSourceCommand @cargoBase -Arguments $metadataArguments -Log ([IO.Path]::Combine($Logs, $metadataLog)) -Capture -FailureCode $metadataFailure
     } catch {
@@ -1202,35 +1204,36 @@ function Build-DsrRustSourceOutputs {
         if ($providerMatches.Count -ne 1) { Stop-DsrInstall ('Cargo must identify exactly one source provider for ' + $name) 6 }
         $providers += $providerMatches[0]
     }
-    if ($InstallToolchain) {
-        $minimum = [Version]::new(0, 0, 0)
-        $unknownRequirement = $false
-        foreach ($provider in $providers) {
-            $providerPackage = @($packages | Where-Object { $_.id -ceq $provider.package_id })[0]
-            if ($providerPackage.Contains('rust_version')) {
-                if ($null -ne $providerPackage.rust_version) {
-                    $requiredVersion = ConvertTo-DsrRustNumericVersion $providerPackage.rust_version
-                    if ($requiredVersion -gt $minimum) { $minimum = $requiredVersion }
-                }
-            } elseif ((Read-DsrTextFile ([IO.Path]::Combine($Source, $provider.manifest))) -cmatch 'rust-version') {
-                # Cargo predating rust-version may omit the field entirely.
-                $unknownRequirement = $true
+    $minimum = [Version]::new(0, 0, 0)
+    $unknownRequirement = $false
+    foreach ($provider in $providers) {
+        $providerPackage = @($packages | Where-Object { $_.id -ceq $provider.package_id })[0]
+        if ($providerPackage.Contains('rust_version')) {
+            if ($null -ne $providerPackage.rust_version) {
+                $requiredVersion = ConvertTo-DsrRustNumericVersion $providerPackage.rust_version
+                if ($requiredVersion -gt $minimum) { $minimum = $requiredVersion }
             }
+        } elseif ((Read-DsrTextFile ([IO.Path]::Combine($Source, $provider.manifest))) -cmatch 'rust-version') {
+            # Cargo predating rust-version may omit the field entirely.
+            $unknownRequirement = $true
         }
-        $versionMatches = [regex]::Match($compiler, '^rustc ([0-9]+\.[0-9]+\.[0-9]+)')
-        $compatible = $versionMatches.Success -and -not $unknownRequirement
-        if ($compatible) { $compatible = (ConvertTo-DsrRustNumericVersion $versionMatches.Groups[1].Value) -ge $minimum }
-        if (-not $compatible) {
-            if ($null -eq $toolchain.receipt) {
-                Write-DsrInstallLog 'Installed Rust cannot satisfy the selected Cargo providers; preparing a private compiler'
-                $PSBoundParameters.ForceBootstrap = $true
-                return Build-DsrRustSourceOutputs @PSBoundParameters
+    }
+    $versionMatches = [regex]::Match($compiler, '^rustc ([0-9]+\.[0-9]+\.[0-9]+)')
+    $compatible = $versionMatches.Success -and -not $unknownRequirement
+    if ($compatible) { $compatible = (ConvertTo-DsrRustNumericVersion $versionMatches.Groups[1].Value) -ge $minimum }
+    if (-not $compatible) {
+        if ($null -eq $toolchain.receipt) {
+            if (-not $InstallToolchain) {
+                Stop-DsrInstall 'Installed Rust cannot satisfy the selected packages rust-version; use -InstallToolchain to permit a private compiler' 3
             }
-            Stop-DsrInstall 'The selected private Rust compiler cannot satisfy the selected packages rust-version' 6
+            Write-DsrInstallLog 'Installed Rust cannot satisfy the selected Cargo providers; preparing a private compiler'
+            $PSBoundParameters.ForceBootstrap = $true
+            return Build-DsrRustSourceOutputs @PSBoundParameters
         }
-        if ($null -ne $toolchain.receipt) {
-            $toolchain.receipt.minimum_rust_version = if ($minimum -gt [Version]::new(0, 0, 0)) { $minimum.ToString() } else { $null }
-        }
+        Stop-DsrInstall 'The selected private Rust compiler cannot satisfy the selected packages rust-version' 6
+    }
+    if ($null -ne $toolchain.receipt) {
+        $toolchain.receipt.minimum_rust_version = if ($minimum -gt [Version]::new(0, 0, 0)) { $minimum.ToString() } else { $null }
     }
     $buildArguments = @('build', '--locked', '--release', '--message-format=json-render-diagnostics',
         '--manifest-path', $manifest, '--target', $target, '--target-dir', $targetDirectory)
