@@ -53,6 +53,19 @@ and content checks as a directory import. A completed job is retained and
 reverified on subsequent runs, even if the ZIP has been removed. Existing
 `manifest` plus `artifacts_dir` jobs continue to work.
 
+If collection fails or is interrupted after the manifest has been selected,
+the coordinator keeps that attempt's private transport and extracted files.
+Repeating the same plan and output directory retries admission from those
+retained bytes without reading the original ZIP or creating another attempt.
+It rechecks the frozen job, manifest pin, source, targets, complete payload
+inventory, sizes and hashes. Changed bytes or a damaged transfer binding refuse
+recovery and preserve the selected candidate. A successful import retires its
+temporary transport only after the independent completed shard is durable;
+recovery also handles interruption between shard publication and acknowledgement.
+Transfers that fail before candidate selection still need the original input
+on retry. This checkpoint applies to newly retained archive imports; a historic
+candidate without its transfer binding cannot authorize offline recovery.
+
 ### Import an artifact from a GitHub Actions run
 
 A hosted job can upload the same manifest and `artifacts/` directory as a
@@ -78,6 +91,12 @@ bytes are needed, so a usable artifact from a partially failed CI matrix can
 still contribute to the release. Transport and payload admission also run on
 the downloaded bytes. Dry-run and verified checkpoint reuse require no GitHub
 request. A missing or expired artifact leaves the job incomplete.
+
+The same retained-candidate recovery works for Actions artifacts. Once the
+transfer and manifest selection have completed, retrying failed or interrupted
+collection needs neither another metadata request nor another ZIP download.
+The artifact service can be unavailable on that retry; the complete local
+manifest and payload checks still apply.
 
 ## Plan and execution
 

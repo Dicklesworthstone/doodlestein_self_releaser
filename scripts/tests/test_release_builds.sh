@@ -500,6 +500,129 @@ print(json.dumps(response))
         # Replace only the gh boundary. The coordinator downloads actual ZIP
         # bytes, verifies the retained manifest/payload, and assembles a bundle.
         pack()
+        # A failed atomic shard publication must not discard the pinned
+        # transport. Exercise the real collector and inject only a failed mv
+        # at its final publication boundary, after all byte checks have run.
+        move_tools = work / "import-move-tools"
+        move_tools.mkdir()
+        move = move_tools / "mv"
+        move.write_text("#!/usr/bin/env python3\n" +
+                        "import os, subprocess, sys, time\nfrom pathlib import Path\n" +
+                        "if sys.argv[-1] == os.environ.get('DSR_TEST_IMPORT_BLOCK'):\n" +
+                        "    Path(os.environ['DSR_TEST_IMPORT_REACHED']).write_text('verified')\n" +
+                        "    while os.environ.get('DSR_TEST_IMPORT_STALL') == '1': time.sleep(.05)\n" +
+                        "    if os.environ.get('DSR_TEST_IMPORT_PUBLISH') == '1':\n" +
+                        "        subprocess.run([" + repr(shutil.which("mv")) + ", *sys.argv[1:]], check=True)\n" +
+                        "    sys.exit(1)\n" +
+                        "os.execv(" + repr(shutil.which("mv")) + ", ['mv', *sys.argv[1:]])\n")
+        move.chmod(0o755)
+        recovery_dest = work / "portable-admission-recovery"
+        marker = work / "portable-admission-reached"
+        public_env.update(PATH=str(move_tools) + os.pathsep + public_env["PATH"],
+                          DSR_TEST_IMPORT_BLOCK=str(recovery_dest / "completed" / producer["id"]),
+                          DSR_TEST_IMPORT_REACHED=str(marker))
+        encode(portable_plan, dict(single, builds=[portable]))
+        recovery_args = [*route, "--plan", str(portable_plan), "--output-dir", str(recovery_dest), "--json"]
+        cli(recovery_args, 1, "partial")
+        record = read(recovery_dest / "state.json")["jobs"][producer["id"]]
+        candidate = record["candidate"]
+        check("failed archive admission retains the exact selected input and original attempt",
+              marker.read_text() == "verified" and candidate is not None and record["complete"] is None and
+              len(record["attempts"]) == 1 and Path(candidate["manifest"]).is_file() and
+              sha(Path(candidate["manifest"])) == portable["manifest_sha256"])
+        public_env.pop("DSR_TEST_IMPORT_BLOCK")
+        archive.rename(work / "offline-portable.zip")
+        inputs = Path(candidate["manifest"]).parent.parent / "inputs.json"
+        original_inputs = inputs.read_bytes()
+        changed_inputs = read(inputs)
+        changed_inputs["job"]["archive_sha256"] = "0" * 64
+        encode(inputs, changed_inputs)
+        cli(recovery_args, 1, "partial")
+        check("offline recovery refuses changed transfer selection without creating a new attempt",
+              len(read(recovery_dest / "state.json")["jobs"][producer["id"]]["attempts"]) == 1)
+        inputs.write_bytes(original_inputs)
+        state_file = recovery_dest / "state.json"
+        original_state = state_file.read_bytes()
+        changed_state = read(state_file)
+        del changed_state["jobs"][producer["id"]]["attempts"][0]["archive_import"]
+        encode(state_file, changed_state)
+        cli(recovery_args, 1, "partial")
+        refused = read(state_file)["jobs"][producer["id"]]
+        check("a lost transfer binding cannot discard the held candidate or authorize reacquisition",
+              refused["candidate"] == candidate and len(refused["attempts"]) == 1 and refused["complete"] is None)
+        state_file.write_bytes(original_state)
+        retained_payload = Path(candidate["artifacts_dir"]) / inventory[0]["name"]
+        original_payload = retained_payload.read_bytes()
+        retained_payload.write_bytes(b"X" * len(original_payload))
+        cli(recovery_args, 1, "partial")
+        damaged = read(recovery_dest / "state.json")["jobs"][producer["id"]]
+        check("offline recovery refuses changed retained bytes without reacquiring or changing the pin",
+              damaged["candidate"] == candidate and damaged["complete"] is None and
+              len(damaged["attempts"]) == 1 and not (recovery_dest / "completed" / producer["id"]).exists())
+        retained_payload.write_bytes(original_payload)
+        restored = cli(recovery_args, 0, "success")
+        resumed = read(recovery_dest / "state.json")["jobs"][producer["id"]]
+        check("verified archive admission resumes offline without another transfer or attempt",
+              restored["publishable"] and resumed["complete"] == candidate and resumed["candidate"] is None and
+              len(resumed["attempts"]) == 1 and resumed["attempts"][0]["status"] == "completed" and
+              sha(recovery_dest / "completed" / producer["id"] / "build-manifest.json") == portable["manifest_sha256"])
+        (work / "offline-portable.zip").rename(archive)
+
+        # Interrupt the live coordinator after candidate selection, with the
+        # real collector suspended at its final atomic rename. This must keep
+        # the exact same source for an explicitly requested offline retry.
+        cancelled_dest = work / "portable-cancelled-admission"
+        cancel_marker = work / "portable-cancel-reached"
+        public_env.update(DSR_TEST_IMPORT_BLOCK=str(cancelled_dest / "completed" / producer["id"]),
+                          DSR_TEST_IMPORT_REACHED=str(cancel_marker), DSR_TEST_IMPORT_STALL="1")
+        cancel_args = [*route, "--plan", str(portable_plan), "--output-dir", str(cancelled_dest), "--json"]
+        proc = subprocess.Popen([str(root / "dsr"), *cancel_args], env=public_env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            deadline = time.monotonic() + 30
+            while not cancel_marker.exists() and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(.03)
+            check("archive cancellation reaches verified candidate publication", cancel_marker.exists())
+            proc.terminate()
+            stdout, stderr = proc.communicate(timeout=12)
+            check("archive admission cancellation retains the public interruption result",
+                  proc.returncode == 5 and json.loads(stdout)["exit_code"] == 5)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate(timeout=5)
+        public_env.pop("DSR_TEST_IMPORT_BLOCK")
+        public_env.pop("DSR_TEST_IMPORT_STALL")
+        stopped = read(cancelled_dest / "state.json")["jobs"][producer["id"]]
+        check("cancelled archive admission retains a resumable pinned source",
+              stopped["candidate"] is not None and stopped["complete"] is None and
+              Path(stopped["candidate"]["manifest"]).is_file() and len(stopped["attempts"]) == 1)
+        archive.rename(work / "cancelled-offline.zip")
+        cli(cancel_args, 0, "success")
+        check("explicit retry completes a cancelled import without another acquisition attempt",
+              len(read(cancelled_dest / "state.json")["jobs"][producer["id"]]["attempts"]) == 1)
+        (work / "cancelled-offline.zip").rename(archive)
+
+        lost_ack_dest = work / "portable-lost-acknowledgement"
+        public_env.update(DSR_TEST_IMPORT_BLOCK=str(lost_ack_dest / "completed" / producer["id"]),
+                          DSR_TEST_IMPORT_REACHED=str(work / "lost-ack-reached"), DSR_TEST_IMPORT_PUBLISH="1")
+        lost_ack_args = [*route, "--plan", str(portable_plan), "--output-dir", str(lost_ack_dest), "--json"]
+        cli(lost_ack_args, 1, "partial")
+        lost_ack = read(lost_ack_dest / "state.json")["jobs"][producer["id"]]
+        transport_stage = Path(lost_ack["candidate"]["manifest"]).parent
+        check("lost archive acknowledgement retains both atomic shard and selected source",
+              lost_ack["complete"] is None and transport_stage.is_dir() and
+              (lost_ack_dest / "completed" / producer["id"]).is_dir())
+        public_env.pop("DSR_TEST_IMPORT_BLOCK")
+        public_env.pop("DSR_TEST_IMPORT_PUBLISH")
+        archive.rename(work / "lost-ack-offline.zip")
+        cli(lost_ack_args, 0, "success")
+        settled = read(lost_ack_dest / "state.json")["jobs"][producer["id"]]
+        check("lost acknowledgement revalidates the shard and retires its transport after durable completion",
+              settled["complete"] == lost_ack["candidate"] and settled["candidate"] is None and
+              settled["attempts"][0]["status"] == "completed" and len(settled["attempts"]) == 1 and
+              not transport_stage.exists())
+        (work / "lost-ack-offline.zip").rename(archive)
         transport_pin = sha(archive)
         service = work / "actions-service"
         service.mkdir()
@@ -513,6 +636,8 @@ if sys.argv[1:6] != ["api", "--hostname", "github.com", "--method", "GET"] or le
 endpoint = sys.argv[6]
 with (root / "calls").open("a") as log:
     print(endpoint, file=log)
+if os.environ.get("DSR_ACTIONS_OFFLINE") == "1":
+    sys.exit(8)
 prefix = "repos/owner/demo/actions/artifacts/57"
 files = {prefix: "metadata.json", prefix + "/zip": "delivery.zip"}
 if endpoint not in files:
@@ -557,6 +682,22 @@ sys.stdout.buffer.write((root / files[endpoint]).read_bytes())
         (service / "delivery.zip").write_bytes(archive.read_bytes()[:-1])
         check("truncated GitHub transfer withholds release",
               not remote(work / "truncated-ci", exit_code=1, status="partial")["publishable"])
+        (service / "delivery.zip").write_bytes(archive.read_bytes())
+        hosted_recovery = work / "actions-admission-recovery"
+        public_env.update(DSR_TEST_IMPORT_BLOCK=str(hosted_recovery / "completed" / producer["id"]),
+                          DSR_TEST_IMPORT_REACHED=str(work / "hosted-admission-reached"))
+        remote(hosted_recovery, exit_code=1, status="partial")
+        pending_hosted = read(hosted_recovery / "state.json")["jobs"][producer["id"]]
+        check("failed hosted artifact admission retains its downloaded pinned candidate",
+              pending_hosted["candidate"] is not None and
+              Path(pending_hosted["candidate"]["manifest"]).is_file() and pending_hosted["complete"] is None)
+        public_env.pop("DSR_TEST_IMPORT_BLOCK")
+        public_env["DSR_ACTIONS_OFFLINE"] = "1"
+        calls_before = (service / "calls").read_bytes()
+        hosted_recovered = remote(hosted_recovery)
+        check("hosted artifact admission resumes without metadata or archive requests",
+              hosted_recovered["publishable"] and (service / "calls").read_bytes() == calls_before and
+              len(read(hosted_recovery / "state.json")["jobs"][producer["id"]]["attempts"]) == 1)
         gh.unlink()
         calls_before = (service / "calls").read_bytes()
         check("completed GitHub artifact works offline",

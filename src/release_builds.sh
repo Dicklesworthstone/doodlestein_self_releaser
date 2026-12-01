@@ -895,14 +895,54 @@ def import_job(job, attempt):
         transport = ["github", plan["repo"], plan["source_sha"], str(source["run_id"]), str(source["artifact_id"])]
     else:
         transport = ["local", str(plain(path(job["archive"]), "file"))]
-    with tempfile.TemporaryDirectory(prefix="transport-", dir=attempt) as temporary:
-        stage = Path(temporary)
+    stage = attempt / "transport"
+    plain(stage)
+    stage.mkdir(mode=0o700)
+    write(attempt / "inputs.json", {"plan_sha256": plan_hash, "job": job})
+    try:
         command = ["bash", str(module / "release_build_archive.sh"), str(stage), job["manifest_sha256"],
                    job["archive_sha256"], *transport]
         with open(attempt / "admission.log", "ab") as log:
             code = run_admission(command, log, log)
         require(code == 0, "archive acquisition failed; see " + str(attempt / "admission.log"))
+        # Once accept pins a candidate, its original verified transfer must
+        # survive failed admission or coordinator interruption. The marker
+        # identifies this attempt's private layout; it is never byte authority.
+        state["jobs"][job["id"]]["attempts"][-1]["archive_import"] = True
         accept(job, attempt, selected(job, stage / "build-manifest.json", stage / "artifacts", job["manifest_sha256"]))
+    finally:
+        cleanup_import_transport(job, stage)
+
+def cleanup_import_transport(job, stage):
+    # Failed or interrupted admission keeps the candidate's exact source.
+    # A completed shard already owns independent, reverified payload copies.
+    if state["jobs"][job["id"]]["candidate"] is None and stage.exists():
+        try:
+            plain(stage, "dir")
+            shutil.rmtree(stage)
+        except (Failure, OSError) as exc:
+            print("[release-builds] Could not clean private transport " + str(stage) + ": " + str(exc), file=sys.stderr)
+
+def recover_archive_import(job, record):
+    previous = record["attempts"][-1]
+    require(previous.get("archive_import") is True and "archive_sha256" in job,
+            "archive candidate has no retained transfer binding", 2)
+    attempt = plain(root / "attempts" / job["id"] / ("%06d" % previous["number"]), "dir")
+    stage = plain(attempt / "transport", "dir")
+    require(load(attempt / "inputs.json") == {"plan_sha256": plan_hash, "job": job},
+            "retained archive input selection changed", 2)
+    entry = selected(job, stage / "build-manifest.json", stage / "artifacts", job["manifest_sha256"])
+    require(record["candidate"] == entry, "archive candidate paths or manifest pin changed", 2)
+    recovery = Path(tempfile.mkdtemp(prefix="admission-recovery-", dir=attempt))
+    write(recovery / "selection.json", entry)
+    # Reuse the complete manifest, source, target, namespace, size and payload
+    # hash gates. Neither the marker nor the old archive receipt can admit a
+    # changed extracted file. No GitHub request or external archive is needed.
+    try:
+        accept(job, attempt, entry, recovery)
+    finally:
+        cleanup_import_transport(job, stage)
+    print("[release-builds] Recovered pinned archive import: " + job["id"], file=sys.stderr)
 
 def start_job(job):
     record = state["jobs"][job["id"]]
@@ -1286,12 +1326,14 @@ try:
                 isinstance(record["attempts"], list), "invalid job checkpoint", 2)
         for number, attempt in enumerate(record["attempts"], 1):
             require(isinstance(attempt, dict) and {"number", "status", "exit_code"} <= set(attempt) <=
-                    {"number", "status", "exit_code", "native", "supervised", "completion_pending", "driver_exit_sha256"} and attempt["number"] == number and
+                    {"number", "status", "exit_code", "native", "supervised", "completion_pending", "driver_exit_sha256", "archive_import"} and attempt["number"] == number and
                     attempt["status"] in ("starting", "running", "failed", "interrupted", "completed") and
                     (attempt["exit_code"] is None or integer(attempt["exit_code"], 0, 255)), "invalid attempt checkpoint", 2)
             require(("supervised" not in attempt or (attempt["supervised"] is True and job["driver"] in ("dsr", "xwin"))) and
                     ("completion_pending" not in attempt or (attempt["completion_pending"] is True and attempt.get("supervised") is True)) and
-                    ("driver_exit_sha256" not in attempt or (sha(attempt["driver_exit_sha256"]) and attempt.get("supervised") is True)),
+                    ("driver_exit_sha256" not in attempt or (sha(attempt["driver_exit_sha256"]) and attempt.get("supervised") is True)) and
+                    ("archive_import" not in attempt or (attempt["archive_import"] is True and
+                     job["driver"] == "import" and "archive_sha256" in job)),
                     "invalid driver completion binding", 2)
             if "native" in attempt:
                 native = attempt["native"]
@@ -1308,6 +1350,7 @@ try:
         destination = root / "completed" / job["id"]
         entry = record["complete"] or record["candidate"]
         if destination.exists() or destination.is_symlink():
+            recovering_candidate = record["complete"] is None
             require(isinstance(entry, dict) and record["attempts"] and entry.get("id") == job["id"] and entry.get("targets") == job["targets"] and
                     sha(entry.get("manifest_sha256")), "unbound completed build", 2)
             if job["driver"] == "import":
@@ -1333,12 +1376,23 @@ try:
             record["complete"], record["candidate"] = entry, None
             record["attempts"][-1].update(status="completed", exit_code=0)
             record["attempts"][-1].pop("completion_pending", None)
+            if recovering_candidate and record["attempts"][-1].get("archive_import") is True:
+                # An interrupted acknowledgement can leave the atomic shard
+                # in place while the source transport still occupies disk.
+                # Save its verified completion before retiring that source.
+                save_state()
+                cleanup_import_transport(job, root / "attempts" / job["id"] /
+                                         ("%06d" % record["attempts"][-1]["number"]) / "transport")
         else:
             require(record["complete"] is None, "completed build disappeared")
-            if record["candidate"] is not None and job["driver"] in ("dsr", "xwin"):
+            if record["candidate"] is not None and (job["driver"] in ("dsr", "xwin") or
+                    (job["driver"] == "import" and "archive_sha256" in job)):
                 try:
-                    require(record["attempts"], "compiler candidate has no attempt", 2)
-                    recover_compiled_import(job, record)
+                    require(record["attempts"], "import candidate has no attempt", 2)
+                    if job["driver"] == "import":
+                        recover_archive_import(job, record)
+                    else:
+                        recover_compiled_import(job, record)
                 except (Failure, OSError, ValueError, TypeError, KeyError) as exc:
                     if record["attempts"]:
                         record["attempts"][-1].update(status="failed", exit_code=getattr(exc, "code", 7))
