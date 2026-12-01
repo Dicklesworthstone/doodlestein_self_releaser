@@ -1029,6 +1029,9 @@ def refuse_signed(label, arguments, expected):
 refuse_signed('offline-key-without-archive', ['--offline-pubkey', str(trusted_key)], 4)
 refuse_signed('missing-offline-key-argument', ['--offline', str(valid_archive), '--offline-pubkey'], 4)
 release_args = ['--version', '1.2.3', '--release-pubkey', str(trusted_key)]
+for selector in ('version', 'offline'):
+    for label, args in (('missing', []), ('empty', ['']), ('next-option', ['--quiet'])):
+        refuse_signed(label + '-' + selector, ['--' + selector, *args], 4)
 refuse_signed('signed-release-without-version', ['--release-pubkey', str(trusted_key)], 4)
 refuse_signed('signed-release-from-main', ['--version', 'main', '--release-pubkey', str(trusted_key)], 4)
 refuse_signed('signed-release-with-offline', [*release_args, '--offline', str(valid_archive)], 4)
@@ -1061,12 +1064,18 @@ if minisign:
 
     # Only replace HTTPS delivery. The public installer must select the
     # exact URLs and verify the returned bytes with genuine Minisign.
-    release_url = ('https://github.com/Dicklesworthstone/doodlestein_self_releaser/'
-                   'releases/download/v1.2.3/doodlestein_self_releaser-v1.2.3.tar.gz')
+    combined_version = '1.2.3-rc.1+build.7'
+    combined_source = root / 'combined-source'
+    source_tree(combined_source, version=combined_version)
+    combined_archive = archive(root / 'combined.tar.gz', combined_source)
+    combined_signature = Path(str(combined_archive) + '.minisig')
+    run([minisign, '-S', '-s', str(secret), '-m', str(combined_archive),
+         '-x', str(combined_signature)]).check_returncode()
     oversized = root / 'oversized-proof'
     oversized.write_bytes(b'x' * (1024 * 1024 + 8192))
     for label, payload, proof, key, expected in (
         ('valid', valid_archive, signature, trusted_key, 0),
+        ('combined-tag', combined_archive, combined_signature, trusted_key, 0),
         ('changed', alternate, signature, trusted_key, 7),
         ('wrong-key', valid_archive, signature, wrong_key, 7),
         ('missing-proof', valid_archive, None, trusted_key, 8),
@@ -1083,6 +1092,9 @@ if minisign:
                          ['-C', str(selected), 'tag', 'v1.2.3']):
                 run([real_git, *args], env=git_environment).check_returncode()
         before, old_id = tree_snapshot(selected), identity(selected)
+        version = combined_version if label == 'combined-tag' else '1.2.3'
+        release_url = ('https://github.com/Dicklesworthstone/doodlestein_self_releaser/'
+                       f'releases/download/v{version}/doodlestein_self_releaser-v{version}.tar.gz')
         environment.update(DSR_TEST_RELEASE_URL=release_url, DSR_TEST_RELEASE=str(payload or ''),
                            DSR_TEST_SIGNATURE=str(proof or ''))
         (case / 'wrappers/curl').write_text('''#!/usr/bin/env bash
@@ -1097,7 +1109,7 @@ esac
 [[ -f "$input" ]] || exit 22
 cat -- "$input"
 ''')
-        result = invoke(context, ['--version', '1.2.3', '--release-pubkey=' + str(key)])
+        result = invoke(context, ['--version', version, '--release-pubkey=' + str(key)])
         calls = (case / 'http.calls').read_text().splitlines()
         check(label + ' requests exact tagged release assets', calls == (
               [release_url + '.minisig', release_url] if proof and proof != oversized else [release_url + '.minisig']))
@@ -1112,6 +1124,8 @@ cat -- "$input"
             check(label + ' does not inspect unauthenticated source', not list(case.glob('.repo.install.*/archive.members')))
         else:
             check('downloaded authenticated executable starts', run([str(target / 'dsr')]).stdout.strip() == 'new')
+            check('installed executable reports the exact selected version',
+                  run([str(target / 'dsr'), '--version']).stdout.strip() == 'dsr version ' + version)
 else:
     print('SKIP: authentic offline signature cases require minisign', flush=True)
     refuse_signed('offline-verifier-unavailable', [*signed_args, str(trusted_key)], 3)

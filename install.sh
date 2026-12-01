@@ -50,6 +50,7 @@ GITHUB_RAW="https://raw.githubusercontent.com/${OWNER}/${REPO}"
 DEST="${DSR_DEST:-$HOME/.local/bin}"
 VERSION=""
 VERSION_EXPLICIT=0
+RELEASE_VERSION_PATTERN='[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?'
 QUIET=0
 NO_GUM=0
 NO_CONFIGURE=0
@@ -158,10 +159,16 @@ EOF
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --version)       VERSION="$2"; VERSION_EXPLICIT=1; shift 2 ;;
-    --dest=*|--repo-dir=*)
+    --version=*|--offline=*|--dest=*|--repo-dir=*)
       set -- "${1%%=*}" "${1#*=}" "${@:2}"
       continue ;;
+    --version|--offline)
+      if [[ -z "${2:-}" || "$2" == --* ]]; then
+        printf '%s requires a value\n' "$1" >&2
+        exit 4
+      fi
+      if [[ "$1" == --version ]]; then VERSION="$2"; VERSION_EXPLICIT=1; else OFFLINE_TARBALL="$2"; fi
+      shift 2 ;;
     --dest|--repo-dir)
       if [[ -z "${2:-}" || "$2" == --* ]]; then
         printf '%s requires a directory\n' "$1" >&2
@@ -176,7 +183,6 @@ while [ $# -gt 0 ]; do
     --no-gum)        NO_GUM=1; shift ;;
     --no-configure)  NO_CONFIGURE=1; shift ;;
     --no-verify)     shift ;;  # reserved for future checksum verification
-    --offline)       OFFLINE_TARBALL="$2"; shift 2 ;;
     --offline-pubkey=*|--release-pubkey=*)
       set -- "${1%%=*}" "${1#*=}" "${@:2}"
       continue ;;
@@ -597,7 +603,7 @@ check_existing_install() {
   request_terminal_status "$status" && return "$status"
   ((status == 0)) || return 0
   current=$(cat "$INSTALL_REQUEST_DIR/body") || return 1
-  [[ "$current" =~ ^dsr[[:blank:]]version[[:blank:]]v?([0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?)$ &&
+  [[ "$current" =~ ^dsr[[:blank:]]version[[:blank:]]v?($RELEASE_VERSION_PATTERN)$ &&
      "${BASH_REMATCH[1]}" == "${VERSION#v}" ]] || return 0
   VERSION="${VERSION#v}"
   if ((VERIFY)); then run_doctor || return $?; fi
@@ -1081,7 +1087,7 @@ validate_repo() {
 
   # Read the literal marker as data; never source a candidate to validate it.
   version=$(sed -n 's/^DSR_VERSION="\([^"]*\)"[[:space:]]*$/\1/p' "$candidate/dsr") || return 1
-  if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+  if [[ ! "$version" =~ ^$RELEASE_VERSION_PATTERN$ ]]; then
     err "dsr entry script is missing a valid DSR_VERSION marker"
     return 1
   fi
@@ -1631,7 +1637,7 @@ main() {
   validate_request_timeout || return $?
   if [[ -n "$RELEASE_PUBKEY" ]] &&
      { [[ -n "$OFFLINE_TARBALL" || "$UNINSTALL" == 1 ]] ||
-       [[ ! "$VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; }; then
+       [[ ! "${VERSION#v}" =~ ^$RELEASE_VERSION_PATTERN$ ]]; }; then
     err "--release-pubkey requires an explicit release --version and an online installation"
     return 4
   fi
