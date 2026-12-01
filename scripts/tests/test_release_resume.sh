@@ -1720,16 +1720,20 @@ test_dry_run_plans_every_upload_name() {
 # the plan and, after upload, against the verified release. A mismatch warns
 # with guidance but never turns a verified release into a failure.
 installer_fixture() {
+    local download="$1"
+    source "$PROJECT_ROOT/src/git_ops.sh" || return 1
+    source "$PROJECT_ROOT/src/guardrails.sh" || return 1
     git init -q "$CASE/checkout" &&
+        printf 'asset_name="%s"\n' "$download" > "$CASE/checkout/install.sh" &&
+        git -C "$CASE/checkout" add install.sh &&
         git -C "$CASE/checkout" -c user.name=t -c user.email=t@example.invalid \
-            commit -q --allow-empty -m fixture &&
+            commit -qm 'Track the release installer' &&
         git -C "$CASE/checkout" tag v1.2.3 || return 1
+    git clone -q --bare "$CASE/checkout" "$CASE/origin.git" &&
+        git -C "$CASE/checkout" remote add origin "$CASE/origin.git" || return 1
+    STAGED_SOURCE_SHA=$(git_ops_tag_sha "$CASE/checkout" v1.2.3) || return 1
+    printf 'arch_aliases: {amd64: x86_64}\n' >> "$ACT_REPOS_DIR/tool.yaml"
     act_get_local_path() { printf '%s\n' "$CASE/checkout"; }
-    git_ops_tag_exists() { git -C "$1" rev-parse -q --verify "refs/tags/$2" >/dev/null; }
-    artifact_naming_installer_expected_name() {
-        jq -nc --arg name "$INSTALLER_EXPECTS" \
-            '{script:"install.sh",pattern:"x",name:$name,ext:"tar.gz",ext_mismatch:false}'
-    }
     mv "$CASE/artifacts/payload.bin" "$CASE/artifacts/tool-linux-amd64.tar.gz"
     manifest tool-linux-amd64.tar.gz linux/amd64 tar.gz
     manifest_alias tool-linux-amd64.tar.gz tool-1.2.3-linux-amd64.tar.gz || return 1
@@ -1738,8 +1742,7 @@ installer_fixture() {
 
 test_dry_run_reports_installer_mismatch() {
     setup installer_dry
-    installer_fixture
-    INSTALLER_EXPECTS=tool-x86_64-unknown-linux-gnu.tar.gz
+    installer_fixture 'tool-${TARGET_TRIPLE}.tar.gz' || return 1
     DRY_RUN=true
     run_release --resume
     [[ $STATUS -eq 0 && ! -s "$CALLS" ]] &&
@@ -1752,8 +1755,7 @@ test_dry_run_reports_installer_mismatch() {
 
 test_release_records_installer_check_after_upload() {
     setup installer_upload
-    installer_fixture
-    INSTALLER_EXPECTS=tool-linux-x86_64.tar.gz
+    installer_fixture 'tool-${TARGET}.tar.gz' || return 1
     run_release --resume
     [[ $STATUS -eq 0 ]] && grep -Fxq 'POST tool-linux-x86_64.tar.gz' "$CALLS" &&
         jq -e '.details.installer_check.status=="ok" and
@@ -1763,8 +1765,7 @@ test_release_records_installer_check_after_upload() {
 
 test_installer_mismatch_does_not_fail_verified_release() {
     setup installer_mismatch
-    installer_fixture
-    INSTALLER_EXPECTS=tool-linux-x86_64.tar.xz
+    installer_fixture 'tool-${TARGET}.tar.xz' || return 1
     run_release --resume
     [[ $STATUS -eq 0 ]] &&
         jq -e '.status=="success" and .details.installer_check.status=="mismatch"' "$CASE/stdout" >/dev/null &&
