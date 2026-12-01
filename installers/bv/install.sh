@@ -971,11 +971,29 @@ _tc_bun_requirements() {
     [[ -f "$manifest" && ! -L "$manifest" ]] || return 4
     jq -ces '
         def text: type == "string" and (test("[[:cntrl:]]") | not);
-        def release: test("^[0-9]+\\.[0-9]+\\.[0-9]+$");
+        def number: "(?:0|[1-9][0-9]{0,8})";
+        def release: test("^" + number + "\\." + number + "\\." + number + "$");
+        # Bun can treat malformed ranges as an unconstrained wildcard. Admit
+        # the same bounded stable numeric grammar as the Windows installer
+        # before asking the selected compiler whether its version satisfies it.
+        def engine_range:
+            if (text | not) or length > 1024 then false
+            elif . == "" then true
+            else
+                (number + "(?:\\." + number + "){0,2}") as $numeric |
+                ("(?:[xX*]|" + number + "\\.[xX*]|" + number + "\\." + number + "\\.[xX*])") as $wildcard |
+                ("(?:[<>]=?|[=~^])?(?:" + $numeric + "|" + $wildcard + ")") as $term |
+                split("||") | all(.[]; gsub("^\\s+|\\s+$"; "") |
+                    test("^" + $numeric + " - " + $numeric + "$") or
+                    test("^" + $term + "(?: +" + $term + ")*$"))
+            end;
         if length != 1 or (.[0]|type) != "object" then error("invalid package.json") else .[0] end |
+        if .engines != null and (.engines | type) != "object"
+        then error("package.json engines must be an object") else . end |
         (.packageManager | if . == null then "" else . end) as $manager |
         (.engines.bun | if . == null then "" else . end) as $engine |
-        if ($manager|text|not) or ($engine|text|not) then error("invalid Bun compiler requirements")
+        if ($manager | text | not) or ($manager | length) > 256 or ($engine | engine_range | not)
+        then error("unsupported Bun compiler requirements: use a numeric packageManager pin and stable numeric engines.bun range")
         elif ($manager|startswith("bun@")) then
             ($manager|ltrimstr("bun@")) as $version |
             if ($version|release) then {version:$version, engine:$engine}
@@ -2268,7 +2286,7 @@ _isb_prepare_toolchain() {
     esac
     [[ -z "$go_requirements" ]] || bootstrap_options+=(--go-requirements "$go_requirements")
     case "$language" in rust) command=cargo ;; go) command=go ;; *) command=bun ;; esac
-    if [[ "$language" == rust && "${_ISB_INSTALL_TOOLCHAIN:-false}" == true ]]; then
+    if [[ "$language" == rust ]]; then
         if ! declare -F _tc_version_ge >/dev/null 2>&1 || ! declare -F toolchain_bootstrap >/dev/null 2>&1; then
             source_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P) || return 3
             [[ -f "$source_dir/toolchain_detect.sh" && ! -L "$source_dir/toolchain_detect.sh" ]] || return 3
@@ -2301,18 +2319,26 @@ _isb_prepare_toolchain() {
     if command -v "$command" >/dev/null 2>&1 &&
        { [[ "$language" != rust ]] || command -v rustc >/dev/null 2>&1; }; then
         installed=true
-        [[ "${_ISB_INSTALL_TOOLCHAIN:-false}" == true ]] || return 0
+        # Compiler-install consent controls replacement. Rust and Bun must
+        # satisfy committed compiler requirements even when acquisition was
+        # not authorized, before repository code or dependency installs run.
+        [[ "${_ISB_INSTALL_TOOLCHAIN:-false}" == true || "$language" == rust || "$command" == bun ]] || return 0
         if [[ "$language" == rust ]]; then
             _isb_rust_compatible "$tree" "$output/toolchain-existing" "$limit" "$rust_requirement" \
                 "$rust_selection" false "$rust_selected" "$output/toolchain-probe.log" || status=$?
             ((status != 0)) || return 0
             ((status != 5 && status < 128)) || return 5
             ((status == 1)) || return "$status"
+            if [[ "${_ISB_INSTALL_TOOLCHAIN:-false}" != true ]]; then
+                _isb_log 'The existing Rust commands cannot satisfy the selected source requirements; install a compatible compiler or opt in with --install-toolchain'
+                return 3
+            fi
             _isb_log 'The existing Rust commands cannot satisfy the selected source requirements; preparing an isolated toolchain'
             status=0
         fi
     fi
-    if [[ "${_ISB_INSTALL_TOOLCHAIN:-false}" != true ]]; then
+    if [[ "${_ISB_INSTALL_TOOLCHAIN:-false}" != true &&
+          ( "$command" != bun || "$installed" != true ) ]]; then
         _isb_log "Missing $command; --install-toolchain permits an isolated compiler for this build"
         return 3
     fi
@@ -2358,6 +2384,10 @@ _isb_prepare_toolchain() {
         _isb_run "$limit" "$output/toolchain-probe.log" _isb_probe_bun "$output" "$required" "$engine" || status=$?
         ((status != 0)) || return 0
         ((status != 5 && status < 128)) || return 5
+        if [[ "${_ISB_INSTALL_TOOLCHAIN:-false}" != true ]]; then
+            _isb_log 'The existing Bun compiler cannot satisfy the selected package.json; install a compatible compiler or opt in with --install-toolchain'
+            return 3
+        fi
         _isb_log 'The existing Bun compiler cannot satisfy the selected package.json; preparing an isolated toolchain'
     fi
     root="$output/toolchain"
@@ -3279,17 +3309,15 @@ _isb_compile() (
             if ! $rch_delivery; then
                 local rust_selection='' rust_windows=false selected_name
                 local -a selected_names=()
-                if [[ "${_ISB_INSTALL_TOOLCHAIN:-false}" == true ]]; then
-                    case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) rust_windows=true ;; esac
-                    for selected_name in "${binaries[@]}"; do
-                        selected_name=$(_isb_binary_name "$selected_name") || return 4
-                        $rust_windows && selected_name="${selected_name%.exe}"
-                        selected_names+=("$selected_name")
-                    done
-                    rust_selection=$(printf '%s\n' "${selected_names[@]}" | jq -Rsc \
-                        --arg package "$package" --argjson windows "$rust_windows" \
-                        '{package:$package,windows:$windows,names:(split("\n")[:-1])}') || return 1
-                fi
+                case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) rust_windows=true ;; esac
+                for selected_name in "${binaries[@]}"; do
+                    selected_name=$(_isb_binary_name "$selected_name") || return 4
+                    $rust_windows && selected_name="${selected_name%.exe}"
+                    selected_names+=("$selected_name")
+                done
+                rust_selection=$(printf '%s\n' "${selected_names[@]}" | jq -Rsc \
+                    --arg package "$package" --argjson windows "$rust_windows" \
+                    '{package:$package,windows:$windows,names:(split("\n")[:-1])}') || return 1
                 _isb_prepare_toolchain "$language" "$tree" "$output" "$limit" "$rust_selection" || return $?
             fi
             # rustup proxies may auto-install a missing repository-selected
