@@ -824,8 +824,9 @@ portable PowerShell regression coverage.
 
 #### Private Go compiler on Windows
 
-`-InstallToolchain` reuses installed Go when its released version satisfies the
-nearest committed `go.work` or `go.mod`. The probe runs outside source and
+Every Go source build checks the installed compiler against the controlling
+committed `go.work` or nearest `go.mod`, including builds without
+`-InstallToolchain`. The probe runs outside source and
 ambient workspaces with user Go configuration and automatic compiler downloads
 disabled. A numeric `toolchain` preference raises, but never lowers, the
 mandatory `go` requirement. Missing `go` directives retain Go's defaults of
@@ -833,8 +834,10 @@ mandatory `go` requirement. Missing `go` directives retain Go's defaults of
 requirements are refused before downloading anything; a cancelled or timed-out
 installed-compiler probe remains terminal.
 
-If Go is absent, unsuitable or unavailable, the installer reads the official
-HTTPS release inventory. An exact patch stays exact; a minor-only version
+Without `-InstallToolchain`, an absent, unsuitable or unavailable compiler
+returns dependency status 3 before project compilation, preserving the installed
+application family. With that explicit consent, the installer reads the official
+HTTPS release inventory to prepare a private replacement. An exact patch stays exact; a minor-only version
 selects the newest stable patch in that minor. The selected release must contain
 exactly one matching Windows amd64, arm64 or 386 ZIP with a valid size and
 SHA-256. Missing distributions fail explicitly. These upstream HTTPS checks
@@ -866,15 +869,19 @@ download.
 
 #### Private Bun compiler on Windows
 
-For Bun and TypeScript source policies, `-InstallToolchain` reads the committed
-dependency root's `package.json` before compiler selection. For a workspace
+Every Bun and TypeScript source build reads the committed dependency root's
+`package.json` before compiler selection, including builds without
+`-InstallToolchain`. For a workspace
 member, this is the bounded root selected by the existing manifest/lockfile
 rules; the selected member's source entries remain unchanged. An exact
 `packageManager: "bun@X.Y.Z"` wins, followed by an exact `engines.bun` version.
 Otherwise, provisioning selects the latest published stable official release.
 An installed Bun is reused only when it matches any exact pin and satisfies
 the declared engine range. An exact older pin can select a private older
-compiler without changing the installed one.
+compiler without changing the installed one when `-InstallToolchain` is
+explicitly allowed. Without that consent, an incompatible or unavailable
+installed compiler returns dependency status 3 before dependency installation
+or compilation and preserves the installed application family.
 
 The supported `engines.bun` grammar covers stable numeric versions, partial
 versions, `x`/`X`/`*` wildcards, adjoining comparison operators, caret and tilde,

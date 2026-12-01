@@ -1067,14 +1067,14 @@ if ($fixture.Contains('bootstrap_controls')) {
                 'distribution' { $value = Select-DsrGoBootstrapDistribution (ConvertFrom-DsrJson (Read-DsrTextFile $probe.metadata)) $probe.requested $probe.platform }
                 'archive' { $value = Expand-DsrToolchainArchive $probe.archive $probe.destination 10 $probe.sha256 $probe.size 'go' 'bin/go.exe' }
                 'download' { Invoke-DsrToolchainDownload 'go' $probe.url $probe.destination $probe.limit 1 }
-                'compiler' { $value = Select-DsrGoSourceCompiler $probe.installed $probe.requirement $probe.platform $probe.work $probe.logs 10 }
+                'compiler' { $value = Select-DsrGoSourceCompiler $probe.installed $probe.requirement $probe.platform $probe.work $probe.logs 10 -InstallToolchain }
                 'bun-requirement' { $value = Get-DsrBunBootstrapRequirement $probe.source $probe.dependency_root $probe.files }
                 'bun-range' { $value = Test-DsrBunEngineRange $probe.range }
                 'bun-engine' { $value = Test-DsrBunCompilerEngine $probe.executable $probe.range $probe.directory $probe.log 10 @{ NODE_OPTIONS = $null; BUN_OPTIONS = $null } }
                 'bun-distribution' { $value = Select-DsrBunBootstrapDistribution (Read-DsrTextFile $probe.checksums) $probe.version $probe.platform }
                 'bun-archive' { $value = Expand-DsrToolchainArchive $probe.archive $probe.destination 10 $probe.sha256 $probe.size $probe.archive_root 'bun.exe' }
                 'bun-download' { Invoke-DsrToolchainDownload 'bun' $probe.url $probe.destination $probe.limit 1 }
-                'bun-compiler' { $value = Select-DsrBunSourceCompiler $probe.installed $probe.requirement $probe.platform $probe.work $probe.logs 10 }
+                'bun-compiler' { $value = Select-DsrBunSourceCompiler $probe.installed $probe.requirement $probe.platform $probe.work $probe.logs 10 -InstallToolchain }
                 'rust-requirement' { $value = Get-DsrRustBootstrapRequirement $probe.source $probe.build_root $probe.files }
                 'rust-version' { $value = (ConvertTo-DsrRustNumericVersion $probe.version).ToString() }
                 'rust-download' { Invoke-DsrToolchainDownload 'rust' $probe.url $probe.destination $probe.limit 1 }
@@ -1699,6 +1699,30 @@ def test_go_bootstrap():
     adapter = dict(http_client_fixture=True, bootstrap_host_go=go,
                    bootstrap_host_root=host_root, bootstrap_host_cache=host_cache,
                    bootstrap_version=version, downloads=downloads, redirects={official: mirror})
+    # Real committed requirements must constrain the ordinary installed
+    # compiler route as well as explicitly consented private provisioning.
+    # GOTOOLCHAIN=local intentionally prevents Go from downloading a manager-
+    # selected compiler, so the installer must admit these directives itself.
+    module_manifest = files['project/go.mod']
+    def requirement_revision(label, tag, manifest, workspace=None):
+        (upstream / 'project/go.mod').write_text(manifest)
+        if workspace is not None:
+            (upstream / 'go.work').write_text(workspace)
+        required(['git', '-C', upstream, 'add', '.'], label + '-add')
+        required(['git', '-C', upstream, 'commit', '--quiet', '-m', label], label + '-commit')
+        required(['git', '-C', upstream, 'tag', tag], label + '-tag')
+    requirement_revision('go-installed-toolchain-preference', 'v1.2.4',
+        module_manifest + 'toolchain go1.999.0\n')
+    requirement_revision('go-installed-minimum', 'v1.2.5',
+        module_manifest.replace('go 1.22', 'go 1.999.0'))
+    requirement_revision('go-installed-custom-toolchain', 'v1.2.6',
+        module_manifest + 'toolchain go1.22.12-custom\n')
+    requirement_revision('go-installed-duplicate-directive', 'v1.2.7',
+        module_manifest + 'go 1.23\n')
+    requirement_revision('go-installed-workspace-preference', 'v1.2.8', module_manifest,
+        'go 1.22\ntoolchain go1.999.0\nuse ./project\n')
+    requirement_revision('go-installed-workspace-selection', 'v1.2.9',
+        module_manifest + 'toolchain go1.999.0\n', 'go 1.22\nuse ./project\n')
     matrix = []
     expected = {}
 
@@ -1836,6 +1860,40 @@ def test_go_bootstrap():
           installed.returncode == 0 and no_http(installed_fixture) and 'toolchain' not in installed_result.get('source', {}),
           installed.stderr.decode(errors='replace'))
 
+    for label, tag in [('go-installed-without-consent', 'v1.2.3'),
+                       ('go-installed-workspace-selected-without-consent', 'v1.2.9')]:
+        installed, value, fixture = invoke(label,
+            parameters={'InstallToolchain': False, 'SourceRef': 'refs/tags/' + tag},
+            http_client_fixture=True, assert_parent_environment=True)
+        prefix = Path(fixture['parameters']['Prefix'])
+        check(label + ' installs the complete genuine PE family without acquiring a compiler',
+              installed.returncode == 0 and no_http(fixture) and 'toolchain' not in value.get('source', {}) and
+              {row['name'] for row in value.get('binaries', [])} == {'app.exe', 'helper.exe'} and all(
+                  machine(prefix / row['name']) == 0x8664 and digest(prefix / row['name']) == row['sha256']
+                  for row in value.get('binaries', [])), installed.stderr.decode(errors='replace'))
+
+    for suffix, expected_code, tag in [
+            ('toolchain-preference', 3, 'v1.2.4'), ('minimum', 3, 'v1.2.5'),
+            ('custom-toolchain', 4, 'v1.2.6'), ('duplicate-directive', 4, 'v1.2.7'),
+            ('workspace-preference', 3, 'v1.2.8')]:
+        label = 'go-installed-no-consent-' + suffix
+        prefix = root / (label + '-prefix')
+        prefix.mkdir()
+        previous = {'app.exe': b'previous-primary', 'helper.exe': b'previous-helper', 'unrelated.txt': b'keep'}
+        for name, payload in previous.items():
+            (prefix / name).write_bytes(payload)
+        result, _, fixture = invoke(label,
+            parameters={'InstallToolchain': False, 'SourceRef': 'refs/tags/' + tag, 'Prefix': str(prefix)},
+            http_client_fixture=True)
+        check(label + ' preserves the installed family and intended exit status',
+              result.returncode == expected_code and all((prefix / name).read_bytes() == payload
+                  for name, payload in previous.items()) and
+              not (prefix / '.dsr-windows-install.pending.json').exists(), result.stderr.decode(errors='replace'))
+        check(label + ' performs no compiler acquisition or project build',
+              no_http(fixture) and not any(row['arguments'] and row['arguments'][0] == 'build'
+                  for row in calls(fixture)) and not any(
+                  '/toolchain/' in row['executable'].replace('\\', '/') for row in calls(fixture)))
+
     built, value, fixture = invoke('bootstrap-missing-go', parameters={'InstallToolchain': True}, bootstrap_missing=True,
                                   extra={'DSR_GH_TOKEN': 'private-bootstrap-fixture-token'}, **adapter)
     check('explicit private Go bootstrap reaches real complete-family source activation', built.returncode == 0,
@@ -1964,6 +2022,16 @@ def test_bun_bootstrap():
     required(['git', '-C', repository, 'commit', '--quiet', '-m', 'Pinned Bun workspace family'], 'bun-bootstrap-git-commit')
     source_commit = required(['git', '-C', repository, 'rev-parse', 'HEAD'], 'bun-bootstrap-git-pin')
     required(['git', '-C', repository, 'tag', '-a', 'v1.2.3', '-m', 'Private Bun source fixture'], 'bun-bootstrap-git-tag')
+    for label, tag, requirement_change in [
+            ('bun-installed-pin-mismatch', 'v1.2.4', {'packageManager': 'bun@1.0.0'}),
+            ('bun-installed-engine-mismatch', 'v1.2.5', {'engines': {'bun': '>=99.0.0'}}),
+            ('bun-installed-invalid-engine', 'v1.2.6', {'engines': {'bun': 'garbage'}})]:
+        changed_manifest = copy.deepcopy(manifest_value)
+        changed_manifest.update(requirement_change)
+        (repository / 'project/package.json').write_text(json.dumps(changed_manifest) + '\n')
+        required(['git', '-C', repository, 'add', '.'], label + '-add')
+        required(['git', '-C', repository, 'commit', '--quiet', '-m', label], label + '-commit')
+        required(['git', '-C', repository, 'tag', tag], label + '-tag')
     config('bun-bootstrap', language='typescript', local_path=str(repository), source_subdir='project/apps/cli',
            source_entry='', targets=['windows/amd64'], workspace_binaries_by_target={})
     generated, bun_runtime, _ = generate('bun-bootstrap', 'bun-bootstrap-generation')
@@ -2100,6 +2168,41 @@ def test_bun_bootstrap():
         for row in engine_calls))
     check('incompatible latest stable fails with an actionable exact-pin request',
           'packageManager bun@X.Y.Z' in str(observed.get('latest-does-not-match', {}).get('value', '')))
+
+    installed, value, fixture = invoke('bun-installed-without-consent', selected_runtime=bun_runtime,
+        parameters={'InstallToolchain': False}, repository_url=repository.as_uri(), **adapter,
+        extra={'BUN_INSTALL_CACHE_DIR': str(host_cache), 'NODE_OPTIONS': '--require=must-not-run',
+               'BUN_OPTIONS': '--preload=must-not-run'})
+    prefix = Path(fixture['parameters']['Prefix'])
+    check('compatible installed Bun without provisioning consent installs the complete genuine Windows family',
+          installed.returncode == 0 and no_http(fixture) and 'toolchain' not in value.get('source', {}) and
+          {row['name'] for row in value.get('binaries', [])} == {'app.exe', 'helper.exe'} and
+          len({row['sha256'] for row in value.get('binaries', [])}) == 2 and all(
+              machine(prefix / row['name']) == 0x8664 and digest(prefix / row['name']) == row['sha256']
+              for row in value.get('binaries', [])), installed.stderr.decode(errors='replace'))
+
+    # These requirements live in the real committed workspace dependency
+    # root. The host Bun actually installs dependencies and compiles Windows
+    # executables if admission is bypassed; no version response is substituted.
+    for suffix, expected_code, tag in [('pin-mismatch', 3, 'v1.2.4'),
+            ('engine-mismatch', 3, 'v1.2.5'), ('invalid-engine', 4, 'v1.2.6')]:
+        label = 'bun-installed-no-consent-' + suffix
+        prefix = root / (label + '-prefix')
+        prefix.mkdir()
+        previous = {'app.exe': b'previous-primary', 'helper.exe': b'previous-helper', 'unrelated.txt': b'keep'}
+        for name, payload in previous.items():
+            (prefix / name).write_bytes(payload)
+        result, _, fixture = invoke(label, selected_runtime=bun_runtime,
+            parameters={'InstallToolchain': False, 'SourceRef': 'refs/tags/' + tag, 'Prefix': str(prefix)},
+            repository_url=repository.as_uri(), **adapter, extra={'BUN_INSTALL_CACHE_DIR': str(host_cache)})
+        check(label + ' preserves the installed family and intended exit status',
+              result.returncode == expected_code and all((prefix / name).read_bytes() == payload
+                  for name, payload in previous.items()) and
+              not (prefix / '.dsr-windows-install.pending.json').exists(), result.stderr.decode(errors='replace'))
+        check(label + ' performs no private acquisition, dependency installation or project build',
+              no_http(fixture) and not any(row['arguments'] and row['arguments'][0] in ('install', 'build')
+                  for row in calls(fixture)) and not any(
+                  '/toolchain/' in row['executable'].replace('\\', '/') for row in calls(fixture)))
 
     built, value, fixture = invoke('bun-bootstrap-family', selected_runtime=bun_runtime,
         parameters={'InstallToolchain': True}, repository_url=repository.as_uri(), bun_bootstrap_missing=True, **adapter,

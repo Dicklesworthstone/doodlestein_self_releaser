@@ -682,7 +682,7 @@ def exercise_shipped_ntm():
                              ("386", "i686-pc-windows-msvc"))}
     check("shipped NTM identity, underscore release names, empty signing key and Go source policy remain exact",
           chosen == {"schema_version": 1, "tool": "ntm", "repo": "Dicklesworthstone/ntm", "binary_name": "ntm.exe",
-              "public_key": "", "source": {"language": "go", "subdir": ".", "entry": ""}, "platforms": expected_platforms},
+              "public_key": "", "source": {"language": "go", "subdir": ".", "entry": "", "go_tags": []}, "platforms": expected_platforms},
           json.dumps(chosen))
     if sys.platform != "win32":
         unsupported = command(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", shipped,

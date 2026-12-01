@@ -1383,13 +1383,13 @@ function Build-DsrBunSourceOutputs {
     # explicitly requested source build, not a hermetic dependency sandbox.
     $environment.NODE_OPTIONS = $null
     $environment.BUN_OPTIONS = $null
-    $toolchain = $null
-    if ($InstallToolchain) {
-        $requirement = Get-DsrBunBootstrapRequirement $Source $context.root $Files
-        $toolchain = Select-DsrBunSourceCompiler $Bun $requirement $Platform $Work $Logs $Timeout
-        $Bun = $toolchain.executable
-        foreach ($name in $toolchain.environment.Keys) { $environment[$name] = $toolchain.environment[$name] }
-    }
+    # The committed dependency root owns compiler requirements even when
+    # private compiler acquisition was not authorized.
+    $requirement = Get-DsrBunBootstrapRequirement $Source $context.root $Files
+    $toolchain = Select-DsrBunSourceCompiler $Bun $requirement $Platform $Work $Logs $Timeout `
+        -InstallToolchain:$InstallToolchain
+    $Bun = $toolchain.executable
+    foreach ($name in $toolchain.environment.Keys) { $environment[$name] = $toolchain.environment[$name] }
     $bunBase = @{ Executable = $Bun; Directory = $BuildRoot; Timeout = $Timeout; Environment = $environment }
     $compiler = (Invoke-DsrSourceCommand @bunBase -Arguments @('--version') -Log ([IO.Path]::Combine($Logs, 'compiler')) -Capture).Trim()
     if ($compiler.Length -gt 256 -or $compiler -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?$') {
@@ -1719,7 +1719,8 @@ function Expand-DsrToolchainArchive {
 }
 
 function Select-DsrGoSourceCompiler {
-    param([string]$Installed, $Requirement, [string]$Platform, [string]$Work, [string]$Logs, [int]$Timeout)
+    param([string]$Installed, $Requirement, [string]$Platform, [string]$Work, [string]$Logs, [int]$Timeout,
+        [switch]$InstallToolchain)
     $environment = @{ GOENV = 'off'; GOWORK = 'off'; GOTOOLCHAIN = 'local'; GOFLAGS = ''; GOROOT = $null }
     $required = ConvertTo-DsrGoNumericVersion ($Requirement.requested_version.Substring(2))
     if ($Installed) {
@@ -1738,6 +1739,9 @@ function Select-DsrGoSourceCompiler {
                 return @{ executable = $Installed; environment = $environment; receipt = $null }
             }
         }
+    }
+    if (-not $InstallToolchain) {
+        Stop-DsrInstall 'Installed Go cannot satisfy the committed go.mod or go.work requirements; use -InstallToolchain to permit a private compiler' 3
     }
     $private = New-DsrPrivateDirectory ([IO.Path]::Combine($Work, 'toolchain'))
     $metadata = [IO.Path]::Combine($private, 'go-releases.json')
@@ -1856,7 +1860,8 @@ function Select-DsrBunBootstrapDistribution {
 }
 
 function Select-DsrBunSourceCompiler {
-    param([string]$Installed, $Requirement, [string]$Platform, [string]$Work, [string]$Logs, [int]$Timeout)
+    param([string]$Installed, $Requirement, [string]$Platform, [string]$Work, [string]$Logs, [int]$Timeout,
+        [switch]$InstallToolchain)
     if ($Platform -cnotin @('windows/amd64', 'windows/arm64')) { Stop-DsrInstall 'Private Bun supports Windows x64 and ARM64' 4 }
     $environment = @{ NODE_OPTIONS = $null; BUN_OPTIONS = $null }
     if ($Installed) {
@@ -1871,6 +1876,9 @@ function Select-DsrBunSourceCompiler {
         } catch {
             if (-not $_.Exception.Data.Contains('DsrExitCode') -or $_.Exception.Data['DsrExitCode'] -ne 3) { throw }
         }
+    }
+    if (-not $InstallToolchain) {
+        Stop-DsrInstall 'Installed Bun cannot satisfy the committed packageManager or engines.bun requirements; use -InstallToolchain to permit a private compiler' 3
     }
     $private = New-DsrPrivateDirectory ([IO.Path]::Combine($Work, 'toolchain'))
     $version = $Requirement.requested_version
@@ -1983,13 +1991,14 @@ function Build-DsrSourceFamily {
         $environment.GOOS = 'windows'
         $environment.GOARCH = $Platform.Substring('windows/'.Length)
         $compilerPath = if ($null -ne $compilerTool) { $compilerTool.Source } else { '' }
-        $toolchain = $null
-        if ($InstallToolchain) {
-            $requirement = Get-DsrGoBootstrapRequirement $source $buildRoot $files
-            $toolchain = Select-DsrGoSourceCompiler $compilerPath $requirement $Platform $Work $logs $Timeout
-            $compilerPath = $toolchain.executable
-            foreach ($name in $toolchain.environment.Keys) { $environment[$name] = $toolchain.environment[$name] }
-        }
+        # GOTOOLCHAIN=local blocks implicit compiler downloads. Admit the
+        # controlling committed module/workspace requirements explicitly on
+        # every build; consent only permits a private replacement.
+        $requirement = Get-DsrGoBootstrapRequirement $source $buildRoot $files
+        $toolchain = Select-DsrGoSourceCompiler $compilerPath $requirement $Platform $Work $logs $Timeout `
+            -InstallToolchain:$InstallToolchain
+        $compilerPath = $toolchain.executable
+        foreach ($name in $toolchain.environment.Keys) { $environment[$name] = $toolchain.environment[$name] }
         $goBase = @{ Executable = $compilerPath; Directory = $buildRoot; Timeout = $Timeout; Environment = $environment }
         $compiler = (Invoke-DsrSourceCommand $compilerPath @('version') $buildRoot ([IO.Path]::Combine($logs, 'compiler')) $Timeout $environment -Capture).Trim()
         if (-not $compiler -or $compiler.Length -gt 4096) { Stop-DsrInstall 'Invalid installed Go compiler identity' 6 }
