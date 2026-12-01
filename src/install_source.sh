@@ -1176,10 +1176,9 @@ _isb_prepare_toolchain() {
     if command -v "$command" >/dev/null 2>&1 &&
        { [[ "$language" != rust ]] || command -v rustc >/dev/null 2>&1; }; then
         installed=true
-        # Compiler-install consent controls replacement. Rust and Bun must
-        # satisfy committed compiler requirements even when acquisition was
-        # not authorized, before repository code or dependency installs run.
-        [[ "${_ISB_INSTALL_TOOLCHAIN:-false}" == true || "$language" == rust || "$command" == bun ]] || return 0
+        # Compiler-install consent controls replacement. Every installed
+        # compiler must satisfy the committed requirements before repository
+        # code or dependency installation can run.
         if [[ "$language" == rust ]]; then
             _isb_rust_compatible "$tree" "$output/toolchain-existing" "$limit" "$rust_requirement" \
                 "$rust_selection" false "$rust_selected" "$output/toolchain-probe.log" || status=$?
@@ -1194,8 +1193,7 @@ _isb_prepare_toolchain() {
             status=0
         fi
     fi
-    if [[ "${_ISB_INSTALL_TOOLCHAIN:-false}" != true &&
-          ( "$command" != bun || "$installed" != true ) ]]; then
+    if [[ "${_ISB_INSTALL_TOOLCHAIN:-false}" != true && "$installed" != true ]]; then
         _isb_log "Missing $command; --install-toolchain permits an isolated compiler for this build"
         return 3
     fi
@@ -1226,12 +1224,16 @@ _isb_prepare_toolchain() {
                 if _tc_version_ge "$version" "$required"; then
                     return 0
                 fi
-                _isb_log "Installed Go $version is older than the pinned requirement $required; preparing an isolated toolchain"
+                _isb_log "Installed Go $version is older than the pinned requirement $required"
             else
-                _isb_log 'The existing Go command did not identify a released compiler; preparing an isolated toolchain'
+                _isb_log 'The existing Go command did not identify a released compiler'
             fi
         else
-            _isb_log 'The existing Go command is unavailable; preparing an isolated toolchain'
+            _isb_log 'The existing Go command is unavailable'
+        fi
+        if [[ "${_ISB_INSTALL_TOOLCHAIN:-false}" != true ]]; then
+            _isb_log 'The existing Go compiler cannot satisfy the selected source requirements; install a compatible compiler or opt in with --install-toolchain'
+            return 3
         fi
     elif $installed && [[ "$command" == bun ]]; then
         local requirements engine

@@ -11,8 +11,9 @@ TEST_MODE="${1:-}"
 [[ $# -eq 0 || ( $# -eq 1 && ( "$TEST_MODE" == --go-workspace-bootstrap-only ||
     "$TEST_MODE" == --libc-source-fallback-only || "$TEST_MODE" == --acquisition-fallback-only ||
     "$TEST_MODE" == --github-timeout-only || "$TEST_MODE" == --source-verification-timeout-only ||
-    "$TEST_MODE" == --go-module-subdir-only || "$TEST_MODE" == --bun-requirements-only ) ) ]] || {
-    printf 'Usage: %s [--go-workspace-bootstrap-only|--go-module-subdir-only|--bun-requirements-only|--libc-source-fallback-only|--acquisition-fallback-only|--github-timeout-only|--source-verification-timeout-only]\n' "$0" >&2
+    "$TEST_MODE" == --go-module-subdir-only || "$TEST_MODE" == --go-requirements-only ||
+    "$TEST_MODE" == --bun-requirements-only ) ) ]] || {
+    printf 'Usage: %s [--go-workspace-bootstrap-only|--go-module-subdir-only|--go-requirements-only|--bun-requirements-only|--libc-source-fallback-only|--acquisition-fallback-only|--github-timeout-only|--source-verification-timeout-only]\n' "$0" >&2
     exit 4
 }
 for dependency in git jq go tar; do
@@ -342,6 +343,8 @@ case "${INSTALLED_GO_MODE:-}" in
         if [[ "$*" == version ]]; then printf 'go version go1.19.1 %s\n' "$BOOT_GO_PLATFORM"; exit 0; fi
         printf 'old compiler cannot compile this pinned source\n' >&2; exit 23 ;;
     broken) printf 'existing Go installation is unavailable\n' >&2; exit 69 ;;
+    interrupted)
+        if [[ "$*" == version ]]; then exit 130; fi ;;
 esac
 if [[ "${GO_FAILURE:-}" == build && "$1" == build ]]; then
     echo 'intentional compilation failure' >&2
@@ -441,6 +444,126 @@ workspace_binary_receipt() {
         [.source.binaries[] | select(.name == $name and .sha256 == $digest and (has("path") | not))] | length == 1
     ' "$CASE/out.json" >/dev/null
 }
+
+# Requirement admission uses real Git, Go, module/workspace parsing, compiled
+# executable families and public installation. Only network delivery and the
+# explicit interrupted-probe control use the existing boundary fixtures.
+test_go_compiler_requirements() (
+    local passed=0 failed=0 source="$TEMP/go-requirements" version mode layout requirements
+    local minimum preference extra name pin tag index=0 original_app original_helper compiler_hash expected
+    local -A requirement_installers=()
+    command -v yq >/dev/null || { printf 'Go requirement integration needs yq\n' >&2; return 1; }
+    version=$(GOENV=off GOWORK=off GOTOOLCHAIN=local "$GO_REAL" env GOVERSION) || return 1
+    [[ "$version" =~ ^go[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    compiler_hash=$(source_compiler_hash) || return 1
+    export GIT_CONFIG_GLOBAL="$TEMP/go-requirements-gitconfig" DSR_CONFIG_DIR="$TEMP/go-requirements-config"
+    export GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local GOENV=off GOTELEMETRY=off
+    local _IG_OUTPUT_DIR="$TEMP/go-requirements-installers"
+    mkdir -p "$source/module" "$source/workspace" "$DSR_CONFIG_DIR/repos.d" || return 1
+    "$GIT_REAL" init -q -b main "$source" || return 1
+    "$GIT_REAL" -C "$source" config user.name 'DSR test' || return 1
+    "$GIT_REAL" -C "$source" config user.email 'go-requirements@example.invalid' || return 1
+    "$GIT_REAL" config --file "$GIT_CONFIG_GLOBAL" \
+        url."file://$source".insteadOf https://github.com/example/go-requirements.git || return 1
+    for layout in module workspace; do
+        for name in app helper; do
+            mkdir -p "$source/$layout/cmd/$name" || return 1
+            printf 'package main\nimport "syscall"\nfunc main() { syscall.Write(1, []byte("%s:pinned-go-requirements\\n")) }\n' "$name" \
+                > "$source/$layout/cmd/$name/main.go"
+            if [[ "$layout" == workspace ]]; then
+                # The active workfile, not a member's otherwise incompatible
+                # compiler preference, governs workspace compiler selection.
+                printf 'module example.invalid/%s\ngo 1.20\ntoolchain go1.999.0\n' "$name" \
+                    > "$source/workspace/cmd/$name/go.mod"
+            fi
+        done
+    done
+    printf 'module example.invalid/family\ngo 1.20\n' > "$source/module/go.mod"
+    for mode in module-compatible module-newer module-future-toolchain module-future-minimum \
+        module-malformed module-duplicate workspace-compatible workspace-future-toolchain \
+        workspace-future-minimum module-interrupted; do
+        layout="${mode%%-*}" minimum=1.20 preference="$version" extra=''
+        [[ "$layout" != workspace ]] || minimum=1.21
+        case "$mode" in
+            module-newer) preference=go1.21.0 ;;
+            *-future-toolchain) preference=go1.999.0 ;;
+            *-future-minimum) minimum=1.999.0; preference=default ;;
+            module-malformed) preference=not-a-released-toolchain ;;
+            module-duplicate) extra='go 1.20' ;;
+        esac
+        if [[ "$layout" == module ]]; then
+            requirements="$source/module/go.mod"
+            printf 'module example.invalid/family\ngo %s\ntoolchain %s\n%s\n' "$minimum" "$preference" "$extra" > "$requirements"
+        else
+            requirements="$source/workspace/go.work"
+            printf 'go %s\ntoolchain %s\nuse (\n ./cmd/app\n ./cmd/helper\n)\n' "$minimum" "$preference" > "$requirements"
+        fi
+        "$GIT_REAL" -C "$source" add . || return 1
+        "$GIT_REAL" -C "$source" commit -qm "Go requirement $mode" --allow-empty || return 1
+        pin=$("$GIT_REAL" -C "$source" rev-parse HEAD) || return 1
+        index=$((index + 1)); tag="v2.0.$index"
+        "$GIT_REAL" -C "$source" tag "$tag" || return 1
+        if [[ -z "${requirement_installers[$layout]:-}" ]]; then
+            cat > "$DSR_CONFIG_DIR/repos.d/go-requirements.yaml" <<YAML
+tool_name: go-requirements
+repo: example/go-requirements
+binary_name: app
+language: go
+source_subdir: $layout
+source_entry: cmd/app
+workspace_binaries: [app, helper]
+artifact_naming: '\${name}-\${version}-\${os}-\${arch}'
+YAML
+            _IG_OUTPUT_DIR="$TEMP/go-requirements-installers/$layout"
+            requirement_installers[$layout]=$(install_gen_create go-requirements --config-dir "$DSR_CONFIG_DIR") || return 1
+        fi
+        INSTALLER="${requirement_installers[$layout]}"
+        CASE="$TEMP/results/go-$mode"
+        mkdir -p "$CASE/install" || return 1
+        for name in app helper; do
+            printf '#!/usr/bin/env bash\nprintf "previous-%s\\n"\n' "$name" > "$CASE/install/$name"
+            chmod 755 "$CASE/install/$name" || return 1
+        done
+        printf 'unrelated installation\n' > "$CASE/install/unrelated"
+        original_app=$(_isb_sha256 "$CASE/install/app") || return 1
+        original_helper=$(_isb_sha256 "$CASE/install/helper") || return 1
+        if [[ "$mode" == module-interrupted ]]; then
+            INSTALLED_GO_MODE=interrupted run_case "go-$mode" discovery-fail --from-source --version "$tag" --yes --source-timeout 60
+        else
+            run_case "go-$mode" discovery-fail --from-source --version "$tag" --yes --source-timeout 60
+        fi
+        check "$mode never downloads an unconsented compiler" no_http
+        check "$mode preserves unrelated installed files" grep -Fxq 'unrelated installation' "$CASE/install/unrelated"
+        if [[ "$mode" == *-compatible || "$mode" == module-newer ]]; then
+            check "$mode installs the complete source family" equal "$status" 0
+            for name in app helper; do
+                check "$mode executes genuine $name bytes" workspace_binary_runs "$CASE/install/$name" "$name:pinned-go-requirements"
+                check "$mode binds $name bytes to the public receipt" workspace_binary_receipt "$name"
+            done
+            check "$mode retains exact source selection without a bootstrap claim" jq -e --arg pin "$pin" '
+                [.binaries[].name] == ["app","helper"] and .source.source_commit == $pin and
+                .source.repository == "example/go-requirements" and (.source | has("toolchain") | not)
+            ' "$CASE/out.json"
+        else
+            expected=3
+            case "$mode" in module-malformed|module-duplicate) expected=4 ;; module-interrupted) expected=5 ;; esac
+            check "$mode refuses with the correct public status" equal "$status" "$expected"
+            check "$mode stops before package resolution or compilation" bash -c \
+                '! grep -Eq "^go (list|build) " "$1"' _ "$CALLS"
+            check "$mode preserves the previous primary" equal "$original_app" "$(_isb_sha256 "$CASE/install/app")"
+            check "$mode preserves the previous companion" equal "$original_helper" "$(_isb_sha256 "$CASE/install/helper")"
+            check "$mode reports a failed installation" error_json
+            if [[ "$expected" == 3 ]]; then
+                check "$mode explains explicit compiler-install consent" grep -Fq -- '--install-toolchain' "$CASE/err"
+            elif [[ "$expected" == 4 ]]; then
+                check "$mode rejects malformed selectors before probing Go" bash -c '! grep -q "^go " "$1"' _ "$CALLS"
+            fi
+        fi
+    done
+    check 'Go requirement admission preserves the actual installed compiler' equal "$compiler_hash" "$(source_compiler_hash)"
+    printf 'Generated Go requirements: %s passed, %s failed\n' "$passed" "$failed"
+    [[ "$failed" == 0 ]]
+)
 
 # Exercise the public generator, pinned Git acquisition, real frozen workspace
 # installation and actual executable replacement. Only the existing transport
@@ -1285,6 +1408,11 @@ fi
 
 if [[ "$TEST_MODE" == --go-module-subdir-only ]]; then
     test_go_module_subdir
+    exit $?
+fi
+
+if [[ "$TEST_MODE" == --go-requirements-only ]]; then
+    test_go_compiler_requirements
     exit $?
 fi
 

@@ -1539,21 +1539,25 @@ Compiler selection comes from the selected source tree:
 | Rust | The nearest committed toolchain file inside the pinned checkout selects the compiler; legacy `rust-toolchain` takes precedence over `rust-toolchain.toml` in the same directory. Without one, private installation selects stable. The selected executable providers' declared `rust-version`, including workspace inheritance, sets the minimum supported version. Ambient parent files are not adopted as project requirements. |
 | Bun / TypeScript | An exact numeric `packageManager: bun@X.Y.Z` is honored; otherwise an exact numeric `engines.bun` can pin the version. Unpinned recipes use the latest stable Bun release and must satisfy any declared engine range. Unsupported pins or incompatible ranges fail. |
 
-With explicit bootstrap consent, the installer probes an existing Go compiler
+Every Go source build probes an existing compiler
 with automatic Go toolchain downloads disabled, outside any ambient workspace
 or user Go environment file. Its released version must meet the selected
 committed `go` requirement and any numeric `toolchain` preference. A compatible
 compiler remains in use, including one newer than the preference; the installer
 does not download a downgrade. An older, unavailable or unidentifiable Go
-compiler selects the same verified private bootstrap used when Go is absent.
+compiler selects the same verified private bootstrap used when Go is absent
+only when `--install-toolchain` authorizes it.
 A numeric `toolchain` preference older than the file's `go` requirement cannot
 lower that mandatory requirement. This is a compiler-selection safeguard; Go
 still validates the complete module or workspace and can reject it. Malformed
 or duplicate version directives are refused before downloading anything. A probe
 timeout or interruption is terminal.
 
-Without `--install-toolchain`, no compiler download or replacement is authorized:
-an existing incompatible compiler can still fail the source build. Global Go
+Without `--install-toolchain`, an incompatible installed compiler returns
+dependency failure (3) before package resolution or compilation. Malformed
+directives return invalid configuration (4) before the compiler probe. The
+selected committed workfile governs workspace compiler admission, even when a
+member module declares a different toolchain preference. Global Go
 executables, homes and profiles remain untouched even when a private compiler
 is selected.
 

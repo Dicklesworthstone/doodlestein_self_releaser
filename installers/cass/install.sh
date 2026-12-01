@@ -76,6 +76,7 @@ SOURCE_ENTRY=''
 SOURCE_PACKAGE=''
 SOURCE_CARGO_FEATURES=()
 SOURCE_CARGO_NO_DEFAULT_FEATURES=false
+SOURCE_GO_TAGS=()
 
 #!/usr/bin/env bash
 # toolchain_detect.sh - Toolchain detection and installation for dsr installers
@@ -1170,6 +1171,7 @@ export -f toolchain_bootstrap
 #   [--subdir relative/path] [--entry relative/path] [--package cargo_package]
 #   [--bin name ...] [--timeout seconds] [--install-toolchain]
 #   [--feature cargo_feature ...] [--no-default-features] (Rust only)
+#   [--go-tag build_tag ...] (Go only)
 # Timeout applies to acquisition, each complete source-verification pass and
 # each compiler command, including their children.
 # stdout: one receipt JSON after a successful build; stderr: progress/errors.
@@ -1194,6 +1196,20 @@ _isb_cargo_features_valid() {
     for feature in "$@"; do
         [[ ${#feature} -le 128 && "$feature" =~ $pattern && -z "${cargo_features_seen[$feature]:-}" ]] || return 1
         cargo_features_seen[$feature]=1
+    done
+}
+
+# Go's comma-separated -tags value is assembled only from individually admitted
+# names. Keep the declared order and reject duplicates instead of normalizing a
+# recipe whose recorded feature selection would differ from its input.
+_isb_go_tags_valid() {
+    local tag LC_ALL=C
+    local pattern='^[A-Za-z0-9_][A-Za-z0-9_.]*$'
+    local -A go_tags_seen=()
+    (($# <= 64)) || return 1
+    for tag in "$@"; do
+        [[ ${#tag} -le 128 && "$tag" =~ $pattern && -z "${go_tags_seen[$tag]:-}" ]] || return 1
+        go_tags_seen[$tag]=1
     done
 }
 
@@ -2319,10 +2335,9 @@ _isb_prepare_toolchain() {
     if command -v "$command" >/dev/null 2>&1 &&
        { [[ "$language" != rust ]] || command -v rustc >/dev/null 2>&1; }; then
         installed=true
-        # Compiler-install consent controls replacement. Rust and Bun must
-        # satisfy committed compiler requirements even when acquisition was
-        # not authorized, before repository code or dependency installs run.
-        [[ "${_ISB_INSTALL_TOOLCHAIN:-false}" == true || "$language" == rust || "$command" == bun ]] || return 0
+        # Compiler-install consent controls replacement. Every installed
+        # compiler must satisfy the committed requirements before repository
+        # code or dependency installation can run.
         if [[ "$language" == rust ]]; then
             _isb_rust_compatible "$tree" "$output/toolchain-existing" "$limit" "$rust_requirement" \
                 "$rust_selection" false "$rust_selected" "$output/toolchain-probe.log" || status=$?
@@ -2337,8 +2352,7 @@ _isb_prepare_toolchain() {
             status=0
         fi
     fi
-    if [[ "${_ISB_INSTALL_TOOLCHAIN:-false}" != true &&
-          ( "$command" != bun || "$installed" != true ) ]]; then
+    if [[ "${_ISB_INSTALL_TOOLCHAIN:-false}" != true && "$installed" != true ]]; then
         _isb_log "Missing $command; --install-toolchain permits an isolated compiler for this build"
         return 3
     fi
@@ -2369,12 +2383,16 @@ _isb_prepare_toolchain() {
                 if _tc_version_ge "$version" "$required"; then
                     return 0
                 fi
-                _isb_log "Installed Go $version is older than the pinned requirement $required; preparing an isolated toolchain"
+                _isb_log "Installed Go $version is older than the pinned requirement $required"
             else
-                _isb_log 'The existing Go command did not identify a released compiler; preparing an isolated toolchain'
+                _isb_log 'The existing Go command did not identify a released compiler'
             fi
         else
-            _isb_log 'The existing Go command is unavailable; preparing an isolated toolchain'
+            _isb_log 'The existing Go command is unavailable'
+        fi
+        if [[ "${_ISB_INSTALL_TOOLCHAIN:-false}" != true ]]; then
+            _isb_log 'The existing Go compiler cannot satisfy the selected source requirements; install a compatible compiler or opt in with --install-toolchain'
+            return 3
         fi
     elif $installed && [[ "$command" == bun ]]; then
         local requirements engine
@@ -3258,8 +3276,8 @@ _isb_cargo_source_context() (
 _isb_compile() (
     local language="$1" tree="$2" output="$3" binary="$4" entry="$5" package="$6" limit="$7"
     shift 7
-    local -a binaries=() targets=() entries=() features=()
-    local no_default_features=false cargo_selection=false feature
+    local -a binaries=() targets=() entries=() features=() go_tags=() go_options=()
+    local no_default_features=false cargo_selection=false go_selection=false feature go_tag_list
     while (($#)); do
         case "$1" in
             --feature)
@@ -3267,12 +3285,21 @@ _isb_compile() (
                 features+=("$2"); cargo_selection=true; shift 2 ;;
             --no-default-features)
                 no_default_features=true; cargo_selection=true; shift ;;
+            --go-tag)
+                [[ $# -ge 2 ]] || return 4
+                go_tags+=("$2"); go_selection=true; shift 2 ;;
             -*) return 4 ;;
             *) binaries+=("$1"); shift ;;
         esac
     done
     _isb_cargo_features_valid ${features[@]+"${features[@]}"} || return 4
     [[ "$language" == rust || "$cargo_selection" == false ]] || return 4
+    _isb_go_tags_valid ${go_tags[@]+"${go_tags[@]}"} || return 4
+    [[ "$language" == go || "$go_selection" == false ]] || return 4
+    if ((${#go_tags[@]})); then
+        go_tag_list=$(IFS=,; printf '%s' "${go_tags[*]}") || return 4
+        go_options=(-tags "$go_tag_list")
+    fi
     ((${#binaries[@]})) || binaries=("$binary")
     local status=0 host target name mod=readonly resolved_entries selected_entry index log package_output package_name
     cd "$tree" || return 4
@@ -3458,7 +3485,7 @@ _isb_compile() (
                 ((${#entries[@]} == 1)) || log="$output/package-$index.log"
                 package_output="${log%.log}.stdout"
                 _isb_run "$limit" "$log" _isb_capture_stdout "$package_output" \
-                    go list "-mod=$mod" -f '{{.Name}}' "./${entries[$index]}" || {
+                    go list "-mod=$mod" ${go_options[@]+"${go_options[@]}"} -f '{{.Name}}' "./${entries[$index]}" || {
                     status=$?; [[ $status == 5 ]] && return 5; return 6;
                 }
                 package_name=$(cat -- "$package_output") || return 6
@@ -3475,7 +3502,8 @@ _isb_compile() (
                 target="$output/bin/$name"
                 log="$output/build.log"
                 ((${#entries[@]} == 1)) || log="$output/build-$index.log"
-                _isb_run "$limit" "$log" go build "-mod=$mod" -trimpath -o "$target" "./${entries[$index]}" || {
+                _isb_run "$limit" "$log" go build "-mod=$mod" ${go_options[@]+"${go_options[@]}"} \
+                    -trimpath -o "$target" "./${entries[$index]}" || {
                     status=$?; [[ $status == 5 ]] && return 5; return 6;
                 }
                 targets+=("$target")
@@ -3537,13 +3565,14 @@ install_source_build() (
     unset GIT_NAMESPACE GIT_REPLACE_REF_BASE GIT_TEMPLATE_DIR
     local allow=false subdir=. entry='' package='' limit=3600 _ISB_INSTALL_TOOLCHAIN=false
     local no_default_features=false cargo_selection=false cargo_features_json='[]' feature
-    local -a binaries=() features=() cargo_options=()
+    local go_selection=false go_tags_json='[]' tag
+    local -a binaries=() features=() cargo_options=() go_tags=() go_options=()
     while (($#)); do
         case "$1" in
             --allow-build) allow=true; shift ;;
             --install-toolchain) _ISB_INSTALL_TOOLCHAIN=true; shift ;;
             --no-default-features) no_default_features=true; cargo_selection=true; shift ;;
-            --subdir|--entry|--package|--timeout|--bin|--feature)
+            --subdir|--entry|--package|--timeout|--bin|--feature|--go-tag)
                 [[ $# -ge 2 && -n "$2" ]] || return 4
                 case "$1" in
                     --subdir) subdir="$2" ;;
@@ -3552,6 +3581,7 @@ install_source_build() (
                     --timeout) limit="$2" ;;
                     --bin) binaries+=("$2") ;;
                     --feature) features+=("$2"); cargo_selection=true ;;
+                    --go-tag) go_tags+=("$2"); go_selection=true ;;
                 esac
                 shift 2 ;;
             *) return 4 ;;
@@ -3575,8 +3605,15 @@ install_source_build() (
     _isb_cargo_features_valid ${features[@]+"${features[@]}"} || {
         _isb_log 'Cargo features must be at most 64 unique feature or package/feature names, each at most 128 characters'; return 4;
     }
+    [[ "$language" == go || "$go_selection" == false ]] || {
+        _isb_log 'Go build tags are only supported for Go'; return 4;
+    }
+    _isb_go_tags_valid ${go_tags[@]+"${go_tags[@]}"} || {
+        _isb_log 'Go tags must be at most 64 unique ASCII letters/digits/underscore/dot names, each 1 to 128 characters and not beginning with a dot'; return 4;
+    }
     for feature in ${features[@]+"${features[@]}"}; do cargo_options+=(--feature "$feature"); done
     $no_default_features && cargo_options+=(--no-default-features)
+    for tag in ${go_tags[@]+"${go_tags[@]}"}; do go_options+=(--go-tag "$tag"); done
     ((${#binaries[@]})) || binaries=("$binary")
     local -A binary_keys=()
     local -a binary_names=()
@@ -3613,6 +3650,9 @@ install_source_build() (
     done
     if ((${#features[@]})); then
         cargo_features_json=$(printf '%s\n' "${features[@]}" | jq -Rsc 'split("\n")[:-1]') || return 1
+    fi
+    if ((${#go_tags[@]})); then
+        go_tags_json=$(printf '%s\n' "${go_tags[@]}" | jq -Rsc 'split("\n")[:-1]') || return 1
     fi
     case "$language" in rust) tool=cargo ;; go) tool=go ;; *) tool=bun ;; esac
     if ! $_ISB_INSTALL_TOOLCHAIN; then
@@ -3652,7 +3692,7 @@ install_source_build() (
     build_root=$(cd "$tree/$subdir" && pwd -P) || return 4
     _isb_log "Building ${binary_names[*]} from pinned commit $commit ($language)"
     payloads=$(_isb_compile "$language" "$build_root" "$output" "$binary" "$entry" "$package" "$limit" \
-        ${cargo_options[@]+"${cargo_options[@]}"} "${binaries[@]}") || return $?
+        ${cargo_options[@]+"${cargo_options[@]}"} ${go_options[@]+"${go_options[@]}"} "${binaries[@]}") || return $?
     # Preserve the source pin through compilation. Build scripts may not move
     # HEAD or modify tracked inputs and then claim they built the pinned tree.
     final_source_state=$(_isb_run "$limit" "$destination/verify-final.log" \
@@ -3702,6 +3742,7 @@ install_source_build() (
         --arg language "$language" --arg path "$payload" --arg sha "$sha" --argjson size "$size" \
         --argjson binaries "$binaries_json" \
         --argjson cargo_features "$cargo_features_json" --argjson cargo_no_default_features "$no_default_features" \
+        --argjson go_tags "$go_tags_json" \
         --argjson toolchain "$toolchain_receipt" \
         --slurpfile go_context "$go_context_file" \
         --slurpfile bun_context "$bun_context_file" \
@@ -3714,6 +3755,7 @@ install_source_build() (
           binaries:$binaries,signed_release:false} +
           (if $language == "rust" then {cargo_features:$cargo_features,
             cargo_no_default_features:$cargo_no_default_features} else {} end) +
+          (if $language == "go" then {go_tags:$go_tags} else {} end) +
           (if $toolchain == null then {} else {toolchain:$toolchain} end) +
           (if $go_context[0].go_workspace == null then {} else {go_workspace:$go_context[0].go_workspace} end) +
           (if $go_context[0].go_module == null then {} else {go_module:$go_context[0].go_module} end) +
@@ -6563,9 +6605,13 @@ _install_from_source() {
     $_INSTALL_TOOLCHAIN && args+=(--install-toolchain)
     [[ -z "$SOURCE_ENTRY" ]] || args+=(--entry "$SOURCE_ENTRY")
     [[ -z "$SOURCE_PACKAGE" ]] || args+=(--package "$SOURCE_PACKAGE")
-    local feature
+    local feature tag expected_go_tags='[]'
     for feature in ${SOURCE_CARGO_FEATURES[@]+"${SOURCE_CARGO_FEATURES[@]}"}; do args+=(--feature "$feature"); done
     $SOURCE_CARGO_NO_DEFAULT_FEATURES && args+=(--no-default-features)
+    for tag in ${SOURCE_GO_TAGS[@]+"${SOURCE_GO_TAGS[@]}"}; do args+=(--go-tag "$tag"); done
+    if ((${#SOURCE_GO_TAGS[@]})); then
+        expected_go_tags=$(printf '%s\n' "${SOURCE_GO_TAGS[@]}" | jq -Rsc 'split("\n")[:-1]') || return 6
+    fi
     for name in "${_INSTALL_NAMES[@]}"; do args+=(--bin "$name"); done
     _KEEP_SOURCE_LOGS=true
     receipt=$(install_source_build "$REPO" "$ref" "$SOURCE_LANGUAGE" "$BINARY_NAME" \
@@ -6574,10 +6620,11 @@ _install_from_source() {
     # to its member. Compiler output cannot select a different installation set.
     expected_names=$(printf '%s\n' "${_INSTALL_NAMES[@]}" | jq -Rsc 'split("\n")[:-1]') || return 6
     if ! jq -es --arg repo "$REPO" --arg ref "$ref" --arg language "$SOURCE_LANGUAGE" \
-        --arg primary "$_PRIMARY_INSTALL_NAME" --argjson expected "$expected_names" '
+        --arg primary "$_PRIMARY_INSTALL_NAME" --argjson expected "$expected_names" --argjson go_tags "$expected_go_tags" '
         length == 1 and (.[0] | type == "object" and .schema_version == 1 and
         .method == "source" and .signed_release == false and
         .repository == $repo and .requested_ref == $ref and .language == $language and
+        (if $language == "go" then .go_tags == $go_tags else true end) and
         (.source_commit | type == "string" and test("^([0-9a-f]{40}|[0-9a-f]{64})$")) and
         (.sha256 | type == "string" and test("^[0-9a-f]{64}$")) and
         (.size_bytes | type == "number" and floor == . and . > 0) and
