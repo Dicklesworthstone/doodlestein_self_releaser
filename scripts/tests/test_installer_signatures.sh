@@ -851,6 +851,20 @@ while (($#)); do
     *) break ;;
   esac
 done
+probe=''
+case "${1:-}:${2:-}" in
+  rev-parse:--show-toplevel) probe=top ;;
+  rev-parse:--verify)
+    if [[ "${3:-}" == HEAD ]]; then probe=head; else probe=tag; fi ;;
+  diff-index:*) probe=index ;;
+  diff-files:*) probe=files ;;
+esac
+if [[ "${DSR_FIXTURE_FAULT:-}" == stalled-readback && -n "$probe" ]]; then
+  exec "$DSR_FIXTURE_CASE/wrappers/stall-request"
+fi
+if [[ "${DSR_FIXTURE_FAULT:-}" == readback-status && "$probe" == "${DSR_FIXTURE_GIT_PROBE:-}" ]]; then
+  exit "$DSR_FIXTURE_GIT_STATUS"
+fi
 if [[ "${1:-}" == clone && "${DSR_FIXTURE_FAULT:-}" == stalled-clone ]]; then
   exec "$DSR_FIXTURE_CASE/wrappers/stall-request"
 fi
@@ -925,7 +939,7 @@ def process_live(pid):
 def request_case(label, fault, arguments, cancel=None, skills=False):
     context = setup(label)
     case, selected, target, environment = context
-    if fault == 'stalled-version':
+    if fault in ('stalled-version', 'stalled-readback'):
         for args in (['init'], ['add', '.'], ['commit', '-m', 'Installed release'], ['tag', 'v1.2.30']):
             run([real_git, '-C', str(selected), *args], env=git_environment, check=True)
     before, old_id = tree_snapshot(selected), identity(selected)
@@ -994,7 +1008,7 @@ def request_case(label, fault, arguments, cancel=None, skills=False):
     git = (case / 'git.calls').read_text().splitlines() if (case / 'git.calls').exists() else []
     expected_http = {'stalled-metadata': 1, 'stalled-redirect': 2, 'stalled-header': 3,
                      'stalled-network': 1, 'stalled-clone': 1, 'stalled-credential': 1,
-                     'stalled-skill': 2, 'stalled-version': 0}[fault]
+                     'stalled-skill': 2, 'stalled-version': 0, 'stalled-readback': 0}[fault]
     check(label + ' does not start a later HTTP acquisition', len(http) == expected_http)
     acquisitions = [line for line in git if line.startswith('clone ') or ' clone ' in line or ' fetch ' in line]
     check(label + ' does not retry source acquisition', len(acquisitions) == (1 if fault in ('stalled-clone', 'stalled-credential', 'stalled-skill') else 0))
@@ -1008,6 +1022,65 @@ def request_case(label, fault, arguments, cancel=None, skills=False):
         check(label + ' preserves the original checkout inode', selected.is_dir() and identity(selected) == old_id)
         check(label + ' leaves the previous launcher runnable', run([str(target / 'dsr')]).stdout.strip() == 'old')
     check(label + ' stays within the overall request budget', time.monotonic() - started < 6)
+
+# Same-tag readback is itself a Git acquisition boundary. Cancellation there
+# must not become permission to fetch and activate a replacement checkout.
+# Execute the real public installer and real Git up to each selected probe.
+if os.environ.get('DSR_ROOT_INSTALLER_SIGNED_ONLY') != '1':
+    for dirty in (False, True):
+        label = 'ordinary-dirty-readback' if dirty else 'ordinary-clean-readback'
+        context = setup(label, old_version='1.2.3')
+        case, selected, target, environment = context
+        for args in (['init'], ['add', '.'], ['commit', '-m', 'Installed release'], ['tag', 'v1.2.3']):
+            run([real_git, '-C', str(selected), *args], env=git_environment, check=True)
+        if dirty:
+            (selected / 'src/current.sh').write_text("fixture_current() { printf '%s\\n' 'uncommitted'; }\n")
+        before, old_id, old_link = tree_snapshot(selected), identity(selected), identity(target / 'dsr')
+        result = invoke(context, ['--version', '1.2.3'])
+        check(label + ' succeeds through the public installer', result.returncode == 0)
+        check(label + ' retains the existing launcher entry', identity(target / 'dsr') == old_link)
+        if dirty:
+            backups = list(case.glob('.repo.install.*/previous-repo'))
+            check('an ordinary dirty readback installs the requested tagged source',
+                  run([str(target / 'dsr')]).stdout.strip() == 'new')
+            check('ordinary repair retains the dirty source and its original Git metadata',
+                  len(backups) == 1 and tree_snapshot(backups[0]) == before and identity(backups[0]) == old_id)
+        else:
+            check('supervised clean readback preserves every source byte and Git record',
+                  tree_snapshot(selected) == before and identity(selected) == old_id)
+            calls = (case / 'git.calls').read_text().splitlines()
+            check('supervised clean readback remains a network-free no-op',
+                  not (case / 'http.calls').exists() and not list(case.glob('.repo.install.*')) and
+                  not any(' clone ' in ' ' + line or ' fetch ' in ' ' + line for line in calls))
+    for probe in ('top', 'head', 'tag', 'index', 'files'):
+        for status in (124, 129, 130, 131, 137, 143):
+            label = 'readback-' + probe + '-' + str(status)
+            context = setup(label, old_version='1.2.3')
+            case, selected, target, environment = context
+            for args in (['init'], ['add', '.'], ['commit', '-m', 'Installed release'], ['tag', 'v1.2.3']):
+                run([real_git, '-C', str(selected), *args], env=git_environment, check=True)
+            before, old_id, old_link = tree_snapshot(selected), identity(selected), identity(target / 'dsr')
+            environment.update(DSR_FIXTURE_GIT_PROBE=probe, DSR_FIXTURE_GIT_STATUS=str(status))
+            result = invoke(context, ['--version', '1.2.3'], 'readback-status')
+            check(label + ' retains the original Git terminal status', result.returncode == status)
+            check(label + ' preserves source, index, references, and launcher identity',
+                  tree_snapshot(selected) == before and identity(selected) == old_id and
+                  identity(target / 'dsr') == old_link and run([str(target / 'dsr')]).stdout.strip() == 'old')
+            calls = (case / 'git.calls').read_text().splitlines()
+            check(label + ' never launches another acquisition or the installed executable',
+                  not (case / 'http.calls').exists() and not (case / 'version.calls').exists() and
+                  not any(' clone ' in ' ' + line or ' fetch ' in ' ' + line for line in calls))
+            check(label + ' creates no replacement source or launcher transaction',
+                  not list(case.glob('.repo.install.*')) and not list(target.glob('.dsr-launcher.*')))
+    request_case('readback-deadline', 'stalled-readback', ['--version', '1.2.30'])
+    request_case('readback-term', 'stalled-readback', ['--version', '1.2.30'], cancel=signal.SIGTERM)
+    request_case('readback-int', 'stalled-readback', ['--version', '1.2.30'], cancel=signal.SIGINT)
+
+if os.environ.get('DSR_ROOT_INSTALLER_GIT_READBACK_ONLY') == '1':
+    print(f'Root installer Git readback: {checks - len(failures)}/{checks} checks passed', flush=True)
+    if failures:
+        print('Fixture diagnostics: ' + str(root), file=sys.stderr)
+    sys.exit(bool(failures))
 
 # The public self-installer must verify the exact bytes it later extracts,
 # using an independently supplied key. Exercise real detached signatures.
@@ -1705,6 +1778,15 @@ trap cleanup EXIT
 # ============================================================================
 # Run All Tests
 # ============================================================================
+
+if [[ "${1:-}" == --git-readback-only ]]; then
+    for dependency in python3 git; do
+        command -v "$dependency" >/dev/null || { echo "Git readback tests require $dependency" >&2; exit 3; }
+    done
+    export DSR_ROOT_INSTALLER_GIT_READBACK_ONLY=1
+    test_root_installer_transactions
+    exit "$((TESTS_FAILED != 0))"
+fi
 
 if [[ "${1:-}" == --signed-release-only ]]; then
     for dependency in python3 git minisign; do

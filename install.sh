@@ -568,22 +568,24 @@ installer_git() (
 )
 
 installed_matches_requested_tag() {
-  local top head tag ref
+  local top head tag ref status
   local context=(-C "$REPO_DIR" -c "core.worktree=$REPO_DIR")
-  top=$(installer_git "${context[@]}" rev-parse --show-toplevel 2>/dev/null) || return 1
+  top=$(installer_git "${context[@]}" rev-parse --show-toplevel 2>/dev/null) || return $?
   [[ "$top" == "$REPO_DIR" ]] || return 1
-  head=$(installer_git "${context[@]}" rev-parse --verify HEAD 2>/dev/null) || return 1
+  head=$(installer_git "${context[@]}" rev-parse --verify HEAD 2>/dev/null) || return $?
   # Main can contain many newer commits with an unchanged DSR_VERSION. Only
   # an unchanged checkout of the requested local tag can satisfy a pinned
   # version without acquisition. Missing/unverifiable identities are misses.
   build_clone_refs
   for ref in "${CLONE_REFS[@]}"; do
-    tag=$(installer_git "${context[@]}" rev-parse --verify "refs/tags/$ref^{commit}" 2>/dev/null) || continue
-    if [[ "$tag" == "$head" ]] &&
-       installer_git "${context[@]}" diff-index --cached --quiet HEAD -- &&
-       installer_git "${context[@]}" diff-files --quiet --; then
-      return 0
-    fi
+    status=0
+    tag=$(installer_git "${context[@]}" rev-parse --verify "refs/tags/$ref^{commit}" 2>/dev/null) || status=$?
+    request_terminal_status "$status" && return "$status"
+    ((status == 0)) || continue
+    [[ "$tag" == "$head" ]] || continue
+    installer_git "${context[@]}" diff-index --cached --quiet HEAD -- || return $?
+    installer_git "${context[@]}" diff-files --quiet -- || return $?
+    return 0
   done
   return 1
 }
@@ -596,7 +598,12 @@ check_existing_install() {
   [[ "$FORCE_INSTALL" == 0 && "$VERSION_EXPLICIT" == 1 && "$VERSION" != main &&
      -z "$OFFLINE_TARBALL" && -z "$RELEASE_PUBKEY" && -L "$installed" && -f "$installed" && -x "$installed" &&
      "$(readlink "$installed")" == "$REPO_DIR/dsr" ]] || return 0
-  installed_matches_requested_tag || return 0
+  # Local Git probes may block on storage or an installed Git wrapper too.
+  # Own the complete readback and preserve cancellation before
+  # deciding whether ordinary missing/dirty source requires acquisition.
+  run_request "${DSR_INSTALLER_TIMEOUT:-300}" installed_matches_requested_tag || status=$?
+  request_terminal_status "$status" && return "$status"
+  ((status == 0)) || return 0
 
   request_workspace || return 1
   run_request "${DSR_INSTALLER_TIMEOUT:-10}" "$installed" --version > "$INSTALL_REQUEST_DIR/body" || status=$?
