@@ -698,7 +698,14 @@ acquire_lock() {
   if (umask 077; mkdir -- "$LOCK_DIR") 2>/dev/null; then
     LOCKED=1
     INSTALL_LOCK_ID=$(install_path_identity "$LOCK_DIR") || return 1
-    (umask 077; printf '%s\n' "$$" >"$LOCK_DIR/pid") || return 1
+    if ! (umask 077; printf '%s\n' "$$" >"$LOCK_DIR/pid") 2>/dev/null; then
+      # A lock we just made but cannot sign (full disk or spent quota) would
+      # block every later install, so release our own empty lock and stop.
+      rm -f -- "$LOCK_DIR/pid" 2>/dev/null || true
+      if rmdir -- "$LOCK_DIR" 2>/dev/null; then LOCKED=0; fi
+      err "Could not write the pid file for lock $LOCK_DIR (disk full or quota exceeded?)"
+      return 1
+    fi
   else
     err "Another dsr installer is running or its lock needs inspection: $LOCK_DIR"
     err "Wait for the active installer; inspect a stopped install before removing its lock."
