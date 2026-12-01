@@ -8878,6 +8878,9 @@ _act_validate_strict_target_cargo_source_closure() {
         target_triple=$(act_get_build_env_value "$build_env" CARGO_BUILD_TARGET 2>/dev/null || true)
         build_cmd=$(act_substitute_build_cmd_tokens "$command_template" "${binary_name:-$tool}" \
             "$version" "${platform%%/*}" "${platform##*/}" "$target_triple") || return 4
+        if ! _act_is_windows_host "$host"; then
+            build_cmd=$(_act_cargo_isolated_output_command "$build_cmd" "$build_env" "$target_triple") || return 4
+        fi
         target_slug="${platform//\//-}"
         [[ -z "$selected" ]] || target_slug+="-$selected"
         build_env+=$'\n'"CARGO_TARGET_DIR=${source_root%/*}/.cargo-target-$target_slug"
@@ -13089,7 +13092,39 @@ _act_cargo_output_profile() {
         pairs+=("$pair")
     done <<< "$build_env"
     script=$(_act_toolchain_identity_script profile /dev/null "$build_cmd" "$implicit_profile") || return 4
-    env -i "${pairs[@]}" "$BASH" -p -s <<< "$script"
+    # The private target directory is allocated after profile planning. Its
+    # spelling cannot choose a profile, but the admitted command may already
+    # refer to it. This inert value is never used for a filesystem operation.
+    env -i "${pairs[@]}" CARGO_TARGET_DIR=/.dsr-private-target "$BASH" -p -s <<< "$script"
+}
+
+# Direct Unix Cargo recipes may name an output directory even though DSR owns
+# a fresh one for every attempt. Keep those arguments inside the existing
+# isolation contract instead of compiling into an uncollected shared path.
+# Opaque recipes are returned unchanged; no shell code or Cargo tools run here.
+_act_cargo_isolated_output_command() {
+    local build_cmd="$1" build_env="$2" target="$3" script pair selected selection
+    local -a pairs=()
+    while IFS= read -r pair; do
+        [[ -z "$pair" ]] && continue
+        [[ "$pair" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || return 4
+        pairs+=("$pair")
+    done <<< "$build_env"
+    script=$(_act_toolchain_identity_script directory /dev/null "$build_cmd") || return 4
+    selection=$(env -i "${pairs[@]}" CARGO_TARGET_DIR=/.dsr-private-target \
+        "$BASH" -p -s <<< "$script") || return 4
+    selected=$(jq -er 'select(type == "object" and (.isolated_directory | type == "boolean")) |
+        .command | strings | select(length > 0)' <<< "$selection") || return 4
+    if jq -e '.isolated_directory' <<< "$selection" >/dev/null; then
+        # The collector's target must still describe the compiler command.
+        # ABI variants use the same existing exact-target parser as dispatch.
+        _act_validate_native_target_command "$selected" \
+            "$build_env"$'\n'CARGO_TARGET_DIR=/.dsr-private-target "$target" || {
+            _log_error 'A redirected Cargo output directory requires the configured task target'
+            return 4
+        }
+    fi
+    printf '%s\n' "$selected"
 }
 
 # Cargo's built-in profile names and output directories are not identical.
@@ -13784,14 +13819,15 @@ PY
 # Internal metadata mode runs locked/offline metadata with the same selection;
 # context mode passes selected executable authority to the intermediate cache.
 # Routing mode only classifies compiler commands for the default glibc floor;
-# profile mode reads explicit output-profile selectors without inspecting the
-# coordinator's Cargo configuration. Neither mode attests a build toolchain.
+# profile mode reads explicit output-profile selectors and directory mode
+# normalizes direct target-directory arguments into the private attempt.
+# These modes do not inspect coordinator Cargo configuration or attest tools.
 # Args: mode output_json build_cmd extra_tools(space-separated) receipt_pin expected_cwd zig_shim_dir
 _act_toolchain_identity_script() {
     local mode="$1" output="$2" build_cmd="$3" extra_tools="${4:-}" receipt_pin="${5:-}" expected_cwd="${6:-}"
     local zig_shim_dir="${7:-}" zig_shim_hash="" shim_dir_q shim_hash_q
     local output_q command_q extra_q pin_q cwd_q native_regex_q native_c_regex_q python_q=python3
-    [[ "$mode" == record || "$mode" == verify || "$mode" == read || "$mode" == metadata || "$mode" == context || "$mode" == target || "$mode" == selection || "$mode" == routing || "$mode" == profile ]] || return 4
+    [[ "$mode" == record || "$mode" == verify || "$mode" == read || "$mode" == metadata || "$mode" == context || "$mode" == target || "$mode" == selection || "$mode" == routing || "$mode" == profile || "$mode" == directory ]] || return 4
     [[ "$output" == /* && "$output" != *..* ]] || return 4
     [[ -z "$expected_cwd" || ( "$expected_cwd" == /* && "$expected_cwd" != *..* ) ]] || return 4
     if [[ -n "$zig_shim_dir" ]]; then
@@ -13814,7 +13850,7 @@ _act_toolchain_identity_script() {
     # Command planning runs on the coordinator without invoking any build
     # tools or reading its Cargo configuration. The configured PATH may be a
     # remote host path, so use the coordinator's absolute Python interpreter.
-    if [[ "$mode" == target || "$mode" == selection || "$mode" == routing || "$mode" == profile ]]; then
+    if [[ "$mode" == target || "$mode" == selection || "$mode" == routing || "$mode" == profile || "$mode" == directory ]]; then
         python_q=$(command -v python3) || return 4
         printf -v python_q '%q' "$python_q"
     else
@@ -13826,7 +13862,7 @@ _act_toolchain_identity_script() {
     fi
     printf '%s -I - %s %s %s %s %s %s %s %s %s %s <<\x27DSR_TOOLCHAIN_IDENTITY_PY\x27\n' "$python_q" "$mode" "$output_q" "$command_q" "$extra_q" "$pin_q" "$cwd_q" "$shim_dir_q" "$shim_hash_q" "$native_regex_q" "$native_c_regex_q"
     cat <<'PY'
-import hashlib, json, os, pathlib, re, shutil, stat, subprocess, sys
+import hashlib, json, os, pathlib, re, shlex, shutil, stat, subprocess, sys
 
 mode, output, command, extra, receipt_pin, expected_cwd, zig_shim_dir, zig_shim_hash = sys.argv[1:9]
 native_environment_pattern = re.compile(sys.argv[9], re.IGNORECASE)
@@ -13837,11 +13873,10 @@ class OpaqueCargoProfile(Exception):
 
 
 def fail(message):
-    if mode == 'profile':
-        # Profile discovery is optional for ordinary recipes. The strict
-        # observer remains authoritative in all its original modes; an opaque
-        # shell context or unrelated dynamic argument cannot add a new refusal
-        # to a build that already declares its output profile.
+    if mode in ('profile', 'directory'):
+        # Planning can distinguish an opaque ordinary recipe from a malformed
+        # selector without changing any strict observer mode. Profile discovery
+        # remains optional when a recipe cannot be parsed safely.
         raise OpaqueCargoProfile(message)
     sys.stderr.write('[dsr] toolchain identity: ' + message + '\n')
     sys.exit(86)
@@ -14390,7 +14425,7 @@ def cargo_configuration():
 
 
 cargo_config, cargo_config_receipts = (({'build': {}, 'target': {}, 'alias': {}}, [])
-                                     if mode in ('target', 'selection', 'routing', 'profile') else cargo_configuration())
+                                     if mode in ('target', 'selection', 'routing', 'profile', 'directory') else cargo_configuration())
 
 
 def cargo_shell_words(text):
@@ -14443,6 +14478,141 @@ def cargo_shell_words(text):
     if word:
         tokens.append(''.join(word))
     return tokens
+
+
+def isolated_directory_command():
+    # Retain the tokenizer's original quoted words. Replacing only a proven
+    # option value cannot retokenize a feature, Rust flag or literal argument.
+    try:
+        tokens = cargo_shell_words(command)
+    except OpaqueCargoProfile:
+        return {'command': command, 'isolated_directory': False}
+    statements, separators, current = [], [], []
+    for token in tokens:
+        if token and all(char in ';&|()\n' for char in token):
+            statements.append(current)
+            current = []
+            separators.append(token)
+        else:
+            current.append(token)
+    statements.append(current)
+
+    def lexical(raw):
+        # Only discover literal option names here. shlex does not expand shell
+        # variables or execute substitutions; shell_word validates every word
+        # once an actual direct Cargo output selector has been found.
+        try:
+            words = shlex.split(raw, posix=True)
+            return words[0] if len(words) == 1 else None
+        except ValueError:
+            return None
+
+    def cargo_position(words):
+        cursor = 0
+        while cursor < len(words) and re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', words[cursor]):
+            cursor += 1
+        if cursor < len(words) and lexical(words[cursor]) == 'command':
+            cursor += 1
+            if cursor < len(words) and lexical(words[cursor]) == '--':
+                cursor += 1
+        if cursor < len(words) and lexical(words[cursor]) == 'env':
+            cursor += 1
+            while cursor < len(words) and re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', words[cursor]):
+                cursor += 1
+        return cursor if cursor < len(words) and lexical(words[cursor]) == 'cargo' else None
+
+    requested = False
+    for words in statements:
+        position = cargo_position(words)
+        if position is None:
+            continue
+        for raw in words[position + 1:]:
+            word = lexical(raw)
+            if word == '--':
+                break  # A rustc/application tail is not a Cargo option.
+            if word == '--target-dir' or (word and word.startswith('--target-dir=')):
+                requested = True
+    if not requested:
+        return {'command': command, 'isolated_directory': False}
+    if any(separator != '&&' for separator in separators) or any(not words for words in statements):
+        fail('target-directory redirection requires direct Cargo commands joined only by &&')
+
+    rewritten = []
+    for words in statements:
+        position = cargo_position(words)
+        if position is None:
+            fail('target-directory redirection cannot rewrite a script, wrapper or output consumer')
+        if any(raw and all(char in '<>&|' for char in raw) for raw in words):
+            fail('target-directory redirection cannot rewrite shell redirections')
+        for raw in words[:position]:
+            word = shell_word(raw)
+            if re.match(r'^(CARGO_HOME|CARGO_TARGET_DIR)=', word):
+                fail('build_cmd cannot replace admitted Cargo isolation settings')
+        raw_arguments = words[position + 1:]
+        argv = [shell_word(raw, ('CARGO_BUILD_TARGET', 'CARGO_TARGET_DIR', 'CARGO_HOME', 'DSR_TARGET_TRIPLE'))
+                for raw in raw_arguments]
+        cursor = 0
+        if argv and argv[0].startswith('+'):
+            if not re.fullmatch(r'\+[A-Za-z0-9][A-Za-z0-9_.-]*', argv[0]):
+                fail('Cargo +toolchain must be one literal installed toolchain name')
+            cursor += 1
+        while cursor < len(argv) and argv[cursor].startswith('-'):
+            option = argv[cursor]
+            if option in ('-Z', '--color'):
+                cursor += 2
+            elif option in ('-v', '-vv', '--verbose', '-q', '--quiet', '--locked', '--offline', '--frozen') or \
+                    option.startswith(('-Z', '--color=')):
+                cursor += 1
+            else:
+                fail('unsupported Cargo global option for output-directory redirection')
+        if cursor >= len(argv):
+            fail('output-directory redirection requires a Cargo build command')
+        subcommand = argv[cursor]
+        cursor += 1
+        if subcommand == 'xwin' and cursor < len(argv):
+            subcommand = argv[cursor]
+            cursor += 1
+        if subcommand not in ('build', 'rustc', 'zigbuild'):
+            fail('output-directory redirection requires Cargo build, rustc, zigbuild or xwin build')
+        selectors = 0
+        while cursor < len(argv):
+            option = argv[cursor]
+            if option == '--':
+                break
+            if option == '--config' or option.startswith('--config=') or option.startswith('-C'):
+                fail('Cargo configuration/cwd overrides are outside output-directory redirection')
+            if option == '--target-dir' or option.startswith('--target-dir='):
+                selectors += 1
+                attached = option.startswith('--target-dir=')
+                if not attached:
+                    cursor += 1
+                    if cursor >= len(argv):
+                        fail('Cargo --target-dir requires a literal directory')
+                directory = option.split('=', 1)[1] if attached else argv[cursor]
+                if not directory or directory.startswith('-') or re.search(r'[\x00-\x1f\x7f]', directory):
+                    fail('Cargo --target-dir requires a nonempty literal directory')
+                raw_arguments[cursor] = ('--target-dir=' if attached else '') + '"$CARGO_TARGET_DIR"'
+            elif option in ('--package', '-p', '--exclude', '--bin', '--example', '--test', '--bench',
+                            '--features', '-F', '--jobs', '-j', '--profile', '--target',
+                            '--manifest-path', '--message-format', '--color', '--lockfile-path', '-Z'):
+                cursor += 1
+                if cursor >= len(argv):
+                    fail('Cargo option requires its literal value: ' + option)
+            cursor += 1
+        if selectors > 1:
+            fail('duplicate Cargo target-directory selectors are ambiguous')
+        rewritten.append(' '.join(words[:position + 1] + raw_arguments))
+    return {'command': ' && '.join(rewritten), 'isolated_directory': True}
+
+
+if mode == 'directory':
+    try:
+        json.dump(isolated_directory_command(), sys.stdout)
+        sys.stdout.write('\n')
+    except OpaqueCargoProfile as error:
+        sys.stderr.write('[dsr] Cargo output directory: ' + str(error) + '\n')
+        sys.exit(86)
+    sys.exit(0)
 
 
 def invocation_selection():
@@ -15483,7 +15653,9 @@ _act_validate_native_target_command() {
     # Quoting a valid recipe inside the observer can exceed the per-argument
     # process limit even when the recipe itself fits. Keep the generated
     # program on its own stdin, without consuming the caller's input.
-    actual=$(env -i "${pairs[@]}" "$BASH" -p -s <<< "$script") || return 4
+    # Target-directory spelling cannot select the compiler target. Its actual
+    # private path is allocated later, so keep canonical references parseable.
+    actual=$(env -i "${pairs[@]}" CARGO_TARGET_DIR=/.dsr-private-target "$BASH" -p -s <<< "$script") || return 4
     [[ "$actual" == "$selected_triple" ]] || return 4
 }
 
@@ -15776,6 +15948,20 @@ act_run_native_build() {
         jq -nc --arg tool "$tool_name" --arg version "$version" --arg platform "$platform" \
             '{status: "error", exit_code: 4, error: ("unsafe build_cmd token value for " + $tool + " " + $version + " " + $platform)}'
         return 4
+    fi
+
+    if [[ "$language" == rust ]] && ! _act_is_windows_host "$host"; then
+        local isolated_cargo_command
+        isolated_cargo_command=$(_act_cargo_isolated_output_command \
+            "$build_cmd" "$build_env" "$native_target_triple") || return 4
+        if [[ "$isolated_cargo_command" != "$build_cmd" ]]; then
+            _log_info 'Redirecting explicit Cargo output directories into this private build attempt'
+            build_cmd="$isolated_cargo_command"
+            if [[ -n "$strict_cache_contract" ]]; then
+                strict_cache_contract=$(jq -c --arg command "$build_cmd" '.command = $command' \
+                    <<< "$strict_cache_contract") || return 4
+            fi
+        fi
     fi
 
     if [[ -n "$selected_triple" ]] && \
@@ -23150,7 +23336,7 @@ export -f act_list_tools act_build_matrix
 export -f act_get_build_cmd act_substitute_build_cmd_tokens act_get_build_env act_get_repo act_get_local_path
 export -f _act_materialized_source_path
 export -f act_get_build_env_value act_get_remote_artifact_path
-export -f _act_cargo_profile_directory _act_cargo_output_profile
+export -f _act_cargo_profile_directory _act_cargo_output_profile _act_cargo_isolated_output_command
 export -f _act_native_c_env_names _act_native_c_influence_regex
 export -f _act_go_ambient_env_names _act_go_pkg_config_env_regex _act_go_build_influence_json
 export -f _act_rust_sdk_influence_regex _act_unix_rust_sdk_env_cleanup

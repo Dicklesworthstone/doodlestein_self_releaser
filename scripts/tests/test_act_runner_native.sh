@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # test_act_runner_native.sh - Unit tests for act_runner.sh native build SSH logic
 #
-# Usage: ./test_act_runner_native.sh [--cargo-profiles-only | --go-outputs-only | --go-command-context-only | --go-paths-only | --go-chdir-only | --typed-companions-only | --typed-companion-preflight-only | --attempt-isolation-only | --large-inventory-only | --workspace-archives-only | --failure-evidence-only | --env-precedence-only | --archive-delivery-only | --zig-dispatch-only | --glibc-routing-only | --windows-launcher-transfer-only | --artifact-transfer-only | --artifact-cancellation-only]
+# Usage: ./test_act_runner_native.sh [--cargo-profiles-only | --cargo-target-dirs-only | --cargo-target-dir-plans-only | --cargo-target-dir-builds-only | --go-outputs-only | --go-command-context-only | --go-paths-only | --go-chdir-only | --typed-companions-only | --typed-companion-preflight-only | --attempt-isolation-only | --large-inventory-only | --workspace-archives-only | --failure-evidence-only | --env-precedence-only | --archive-delivery-only | --zig-dispatch-only | --glibc-routing-only | --windows-launcher-transfer-only | --artifact-transfer-only | --artifact-cancellation-only]
 #
 # Tests native build SSH command construction with mocks.
 # Covers: command construction, path handling, env vars, SCP, error handling.
@@ -854,6 +854,108 @@ if [[ "${1:-}" == --bun-outputs-only || "${1:-}" == --bun-output-plans-only ]]; 
     exit $?
 fi
 
+test_cargo_target_directory_plans() {
+    python3 -I - "$PROJECT_ROOT" <<'PY'
+import os, pathlib, subprocess, sys, tempfile
+
+root = pathlib.Path(sys.argv[1])
+work = pathlib.Path(tempfile.mkdtemp(prefix='dsr-cargo-directory-plans-'))
+module = os.environ.get('DSR_TEST_ACT_RUNNER', str(root / 'src/act_runner.sh'))
+environment = {key: value for key, value in os.environ.items() if not key.startswith('BASH_FUNC_')}
+target = 'x86_64-unknown-linux-gnu'
+worker_environment = '\n'.join(['CARGO_BUILD_TARGET=' + target, 'DSR_TARGET_TRIPLE=' + target,
+    'PATH=/absent/worker/compiler/path', 'BASH_ENV=' + str(work / 'startup.sh')])
+(work / 'startup.sh').write_text('touch ' + str(work / 'startup-ran') + '\n')
+driver = 'source "$1" || exit $?; _act_cargo_isolated_output_command "$2" "$3" "$4"'
+checks = failures = 0
+
+def check(label, condition):
+    global checks, failures
+    checks += 1
+    failures += not condition
+    print(('PASS: ' if condition else 'FAIL: ') + label, flush=True)
+
+def plan(command):
+    return subprocess.run(['bash', '-c', driver, 'cargo-directory-plan', module, command,
+                           worker_environment, target], env=environment,
+                          capture_output=True, text=True, timeout=10)
+
+for label, command, expected in (
+        ('relative directory', 'cargo build --target-dir build/output',
+         'cargo build --target-dir "$CARGO_TARGET_DIR"'),
+        ('absolute attached directory', 'cargo build --release --target-dir=/shared/old',
+         'cargo build --release --target-dir="$CARGO_TARGET_DIR"'),
+        ('quoted directory and profile', "cargo build --profile ship '--target-dir=old output'",
+         'cargo build --profile ship --target-dir="$CARGO_TARGET_DIR"'),
+        ('quoted option name', "cargo build '--target-dir' '../old output'",
+         'cargo build \'--target-dir\' "$CARGO_TARGET_DIR"'),
+        ('single-quoted literal dollar', "cargo build --target-dir '$UNKNOWN_OUTPUT/literal'",
+         'cargo build --target-dir "$CARGO_TARGET_DIR"'),
+        ('single-quoted literal substitution', "cargo build --target-dir '$(literal)`literal`'",
+         'cargo build --target-dir "$CARGO_TARGET_DIR"'),
+        ('escaped literal dollar', 'cargo build --target-dir \\$UNKNOWN_OUTPUT/literal',
+         'cargo build --target-dir "$CARGO_TARGET_DIR"'),
+        ('known private selector', 'cargo build --target-dir "$CARGO_TARGET_DIR"',
+         'cargo build --target-dir "$CARGO_TARGET_DIR"'),
+        ('quoted literal environment', 'env RUSTFLAGS="-C opt-level=2" cargo +stable build --target-dir out',
+         'env RUSTFLAGS="-C opt-level=2" cargo +stable build --target-dir "$CARGO_TARGET_DIR"'),
+        ('command wrapper', 'command -- cargo --color never build --target-dir=out',
+         'command -- cargo --color never build --target-dir="$CARGO_TARGET_DIR"'),
+        ('complete foreground family', 'cargo build --bin app --target-dir one && cargo build --bin helper --target-dir two',
+         'cargo build --bin app --target-dir "$CARGO_TARGET_DIR" && cargo build --bin helper --target-dir "$CARGO_TARGET_DIR"'),
+        ('xwin Cargo producer', 'cargo xwin build --release --target-dir=out',
+         'cargo xwin build --release --target-dir="$CARGO_TARGET_DIR"'),
+        ('explicit GNU ABI', 'cargo zigbuild --target=x86_64-unknown-linux-gnu.2.17 --target-dir out',
+         'cargo zigbuild --target=x86_64-unknown-linux-gnu.2.17 --target-dir "$CARGO_TARGET_DIR"'),
+        ('continued line', 'cargo build \\\n --target-dir out',
+         'cargo build --target-dir "$CARGO_TARGET_DIR"'),
+):
+    result = plan(command)
+    check(label + ' retains argv while selecting private output',
+          result.returncode == 0 and result.stdout.rstrip('\n') == expected)
+
+for label, command in (
+        ('missing directory', 'cargo build --target-dir'),
+        ('empty directory', "cargo build --target-dir=''"),
+        ('duplicate directories', 'cargo build --target-dir one --target-dir=two'),
+        ('dynamic directory', 'cargo build --target-dir "$UNKNOWN_OUTPUT"'),
+        ('substitution directory', 'cargo build --target-dir "$(touch ' + str(work / 'substitution-ran') + ')"'),
+        ('backtick directory', 'cargo build --target-dir "`touch ' + str(work / 'substitution-ran') + '`"'),
+        ('conditional build', 'false && cargo build --target-dir out'),
+        ('masked producer', 'cargo build --target-dir out || true'),
+        ('output consumer', 'cargo build --target-dir out && cp out/app dist/app'),
+        ('later command', 'cargo build --target-dir out; true'),
+        ('redirection', 'cargo build --target-dir out > output.log'),
+        ('file descriptor redirection', 'cargo build --target-dir out 2>&1'),
+        ('input redirection', 'cargo build --target-dir out < input.txt'),
+        ('pipeline', 'cargo build --target-dir out | tee output.log'),
+        ('cwd change', 'cd project && cargo build --target-dir out'),
+        ('environment replacement', 'CARGO_TARGET_DIR=other cargo build --target-dir out'),
+        ('Cargo configuration override', 'cargo build --config build.target-dir="other" --target-dir out'),
+        ('wrong target', 'cargo build --target aarch64-unknown-linux-gnu --target-dir out'),
+        ('wrong target with canonical directory', 'cargo build --target aarch64-unknown-linux-gnu --target-dir "$CARGO_TARGET_DIR"'),
+):
+    result = plan(command)
+    check(label + ' refuses before command execution', result.returncode == 4 and not result.stdout)
+
+for command in ('bash build.sh', 'bash build.sh --target-dir out',
+                "sh -c 'cargo build --target-dir out'", 'cargo build --release',
+                'cargo rustc -- --cfg=literal_target_dir'):
+    result = plan(command)
+    check(command + ': existing recipe bytes remain unchanged',
+          result.returncode == 0 and result.stdout.rstrip('\n') == command)
+check('planning runs neither worker startup files nor command substitutions',
+      not (work / 'startup-ran').exists() and not (work / 'substitution-ran').exists())
+print('Cargo output-directory planning: %d passed, %d failed' % (checks - failures, failures), flush=True)
+sys.exit(1 if failures else 0)
+PY
+}
+
+if [[ "${1:-}" == --cargo-target-dir-plans-only ]]; then
+    test_cargo_target_directory_plans
+    exit $?
+fi
+
 # Real offline Cargo compilation through the native launcher and collector.
 # Host readiness is the only adapter; no compiler, artifact, archive or profile
 # selection is mocked. The retained paths permit replay on a baseline module.
@@ -865,10 +967,11 @@ test_cargo_native_profile_selection() {
             return 3
         }
     done
-    python3 -I - "$PROJECT_ROOT" <<'PY'
+    python3 -I - "$PROJECT_ROOT" "${1:-profiles}" <<'PY'
 import hashlib, json, os, pathlib, shlex, shutil, subprocess, sys, tarfile, tempfile
 
 root = pathlib.Path(sys.argv[1])
+mode = sys.argv[2]
 work = pathlib.Path(tempfile.mkdtemp(prefix='dsr-cargo-profiles-'))
 print('Retained native Cargo profile evidence: ' + str(work), flush=True)
 environment = {key: value for key, value in os.environ.items()
@@ -886,13 +989,12 @@ if triple not in platforms:
     sys.exit(3)
 platform = platforms[triple]
 if environment.get('DSR_TEST_ACT_RUNNER'):
-    baseline = work / 'baseline-module'
-    baseline.mkdir()
-    for module in (root / 'src').iterdir():
-        if module.name == 'act_runner.sh':
-            shutil.copy2(environment['DSR_TEST_ACT_RUNNER'], baseline / module.name)
-        else:
-            (baseline / module.name).symlink_to(module.resolve(), target_is_directory=module.is_dir())
+    # The Cargo observer intentionally refuses linked runtime modules. Replay
+    # an original runner with real private copies of its unchanged siblings.
+    baseline = work / 'baseline-module/src'
+    shutil.copytree(root / 'src', baseline)
+    shutil.copytree(root / 'scripts', baseline.parent / 'scripts')
+    shutil.copy2(environment['DSR_TEST_ACT_RUNNER'], baseline / 'act_runner.sh')
     environment['DSR_TEST_ACT_RUNNER'] = str(baseline / 'act_runner.sh')
 checks = failures = 0
 
@@ -916,10 +1018,21 @@ source "$root/src/config.sh" || exit 90
 source "${DSR_TEST_ACT_RUNNER:-$root/src/act_runner.sh}" || exit 91
 source "$root/src/artifact_naming.sh" || exit 92
 host_health_is_ready() { return 0; }
-act_run_native_build profiles "$platform" v1.0.0 profile-test '' '' '' localnative
+if [[ "${4:-}" == strict ]]; then
+    sha=$(git -C "$case_root/source" rev-parse HEAD) || exit 93
+    _act_sync_strict_checkout localnative "$case_root/source" "$sha" \
+        "$case_root/snapshot/source" source.tar profiles || exit 94
+    _act_validate_strict_target_cargo_source_closure profiles "$platform" v1.0.0 localnative \
+        "$case_root/snapshot/source" '[]' || exit 95
+    act_run_native_build profiles "$platform" v1.0.0 profile-test \
+        "$case_root/snapshot/source" "$sha" v1.0.0 localnative
+else
+    act_run_native_build profiles "$platform" v1.0.0 profile-test '' '' '' localnative
+fi
 '''
 
-def run_case(name, command, directory, *, declared=None, family=False, refused=False):
+def run_case(name, command, directory, *, declared=None, family=False, refused=False,
+             target_directory=None, repeat=False, strict=False):
     case = work / name
     source = case / 'source'
     source.mkdir(parents=True)
@@ -931,12 +1044,28 @@ def run_case(name, command, directory, *, declared=None, family=False, refused=F
         write(source / 'src/bin/profilehelper.rs', 'fn main() { println!("fresh-profilehelper"); }\n')
     write(source / 'build-profile.sh', 'cargo build --locked --offline --profile ship\n')
     marker = case / 'compiler-dispatched'
-    recipe = 'printf dispatched > ' + shlex.quote(str(marker)) + '; ' + command
+    recipe = command
+    decoys = {}
+    if target_directory is not None:
+        selected_directory = case / 'shared-old-output' if target_directory == 'absolute' else source / target_directory
+        for binary in (['profiletool', 'profilehelper'] if family else ['profiletool']):
+            decoy = selected_directory / triple / directory / binary
+            decoy.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(stale_binary, decoy)
+            decoys[decoy] = hashlib.sha256(decoy.read_bytes()).hexdigest()
+        selector = str(selected_directory) if target_directory == 'absolute' else target_directory
+        recipe = command.replace('@OUTPUT@', shlex.quote(selector))
+    if mode == 'profiles':
+        recipe = 'printf dispatched > ' + shlex.quote(str(marker)) + '; ' + recipe
     env = {'PATH': environment['PATH'], 'CARGO_TARGET_DIR': str(case / 'targets'),
            'CARGO_NET_OFFLINE': 'true'}
     for key in ('RUSTUP_HOME', 'RUSTUP_TOOLCHAIN'):
         if key in environment:
             env[key] = environment[key]
+    if mode == 'directories':
+        env.update(CARGO_PROFILE_DEV_DEBUG='0', CARGO_PROFILE_RELEASE_DEBUG='0',
+                   CARGO_PROFILE_SHIP_DEBUG='0', CARGO_PROFILE_DEV_STRIP='symbols',
+                   CARGO_PROFILE_RELEASE_STRIP='symbols', CARGO_PROFILE_SHIP_STRIP='symbols')
     config = dict(tool_name='profiles', repo='fixture/profiles', language='rust',
                   binary_name='profiletool', local_path=str(source), build_cmd=recipe,
                   targets=[platform], act_job_map={platform: None}, hosts={platform: 'localnative'},
@@ -951,7 +1080,16 @@ def run_case(name, command, directory, *, declared=None, family=False, refused=F
     write(case / 'config/hosts.yaml', json.dumps(dict(schema_version='1.0.0', hosts={
         'localnative': dict(platform=platform, connection='local', concurrency=1,
                             build_root=str(case / 'stages'))})))
-    result = subprocess.run(['bash', '-c', driver, 'cargo-profile-test', str(root), str(case), platform],
+    source_bytes = {path.relative_to(source): path.read_bytes() for path in source.rglob('*') if path.is_file()}
+    if strict:
+        for args in (['init', '-q', '-b', 'main'], ['add', '.'],
+                     ['-c', 'user.name=DSR fixture', '-c', 'user.email=fixture@example.invalid',
+                      'commit', '-qm', 'Pinned Cargo output fixture'], ['tag', 'v1.0.0']):
+            subprocess.run(['git', '-C', str(source)] + args, env=environment,
+                           capture_output=True, check=True, timeout=10)
+    invocation = ['bash', '-c', driver, 'cargo-profile-test', str(root), str(case), platform,
+                  'strict' if strict else 'ordinary']
+    result = subprocess.run(invocation,
                             env=environment, capture_output=True, text=True, timeout=45)
     write(case / 'stdout.json', result.stdout)
     write(case / 'stderr.log', result.stderr)
@@ -960,9 +1098,10 @@ def run_case(name, command, directory, *, declared=None, family=False, refused=F
     except ValueError:
         receipt = {}
     if refused:
-        check(name + ': inconsistent profiles refuse before the build program',
+        check(name + ': invalid output selection refuses before the build program',
               result.returncode == 4 and not marker.exists() and
-              not receipt.get('artifact_path') and not receipt.get('artifact_paths'))
+              not receipt.get('artifact_path') and not receipt.get('artifact_paths') and
+              (mode != 'directories' or not (case / 'targets').exists()))
         return
     ok = result.returncode == 0 and receipt.get('status') == 'success'
     check(name + ': native Cargo build and collection succeed', ok)
@@ -994,6 +1133,59 @@ def run_case(name, command, directory, *, declared=None, family=False, refused=F
         output = subprocess.run([str(executable)], capture_output=True, text=True, timeout=5)
         matched = matched and output.returncode == 0 and output.stdout.strip() == 'fresh-' + binary
     check(name + ': collected bytes equal and execute the actual selected-profile outputs', matched)
+    if mode == 'directories':
+        check(name + ': original source and previously shared outputs remain unchanged',
+              all(path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == digest
+                  for path, digest in decoys.items()) and
+              all((source / path).read_bytes() == contents for path, contents in source_bytes.items()))
+        if strict:
+            isolated = receipt.get('cargo_isolation', {})
+            check(name + ': strict source, compiler and dependency receipts remain admitted',
+                  isolated.get('mode') == 'strict-release-snapshot' and
+                  isolated.get('toolchain', {}).get('target_triple') == triple and
+                  bool(isolated.get('dependency_sources', {}).get('metadata_sha256')) and
+                  bool(isolated.get('dependency_cache', {}).get('final')) and
+                  all((case / 'snapshot/source' / path).read_bytes() == contents
+                      for path, contents in source_bytes.items()))
+        if repeat:
+            first_artifact = artifact.read_bytes()
+            repeated = subprocess.run(invocation, env=environment, capture_output=True, text=True, timeout=45)
+            write(case / 'retry.stdout.json', repeated.stdout)
+            write(case / 'retry.stderr.log', repeated.stderr)
+            try:
+                next_receipt = json.loads(repeated.stdout)
+            except ValueError:
+                next_receipt = {}
+            check(name + ': retry owns distinct compiler and collection directories',
+                  repeated.returncode == 0 and next_receipt.get('status') == 'success' and
+                  next_receipt.get('cargo_isolation', {}).get('target_dir') != receipt['cargo_isolation']['target_dir'] and
+                  next_receipt.get('artifact_paths') != paths and artifact.read_bytes() == first_artifact and
+                  all(path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == digest
+                      for path, digest in decoys.items()))
+
+if mode == 'directories':
+    write(work / 'stale.rs', 'fn main() { println!("stale-output-must-not-be-collected"); }\n')
+    stale_binary = work / 'stale-executable'
+    subprocess.run(['rustc', '-C', 'debuginfo=0', '-C', 'strip=symbols', str(work / 'stale.rs'), '-o', str(stale_binary)],
+                   env=environment, capture_output=True, check=True, timeout=30)
+    run_case('relative-directory', 'cargo build --locked --offline --target-dir @OUTPUT@', 'debug',
+             target_directory='old-output', repeat=True)
+    run_case('absolute-directory', 'cargo build --locked --offline --release --target-dir=@OUTPUT@', 'release',
+             target_directory='absolute')
+    run_case('quoted-profile-directory', 'cargo build --locked --offline --profile ship --target-dir @OUTPUT@', 'ship',
+             target_directory='old output')
+    run_case('complete-directory-family',
+             'cargo build --locked --offline --bin profiletool --target-dir @OUTPUT@ && '
+             'cargo build --locked --offline --bin profilehelper --target-dir=@OUTPUT@', 'debug',
+             target_directory='old-output', family=True)
+    run_case('strict-directory-family', 'cargo build --locked --offline --bins --profile ship --target-dir @OUTPUT@',
+             'ship', target_directory='absolute', family=True, strict=True)
+    run_case('conflicting-directory-target',
+             'cargo build --target definitely-wrong-target --target-dir out', '', refused=True)
+    run_case('directory-output-consumer',
+             'cargo build --target-dir out && cp out/profiletool dist/tool', '', refused=True)
+    print('Native Cargo output-directory checks: %d passed, %d failed' % (checks - failures, failures), flush=True)
+    sys.exit(1 if failures else 0)
 
 run_case('custom-inherits-release', 'cargo build --locked --offline --profile ship', 'ship')
 run_case('built-in-dev', 'cargo build --locked --offline --profile dev', 'debug', declared='dev')
@@ -1014,6 +1206,14 @@ PY
 
 if [[ "${1:-}" == --cargo-profiles-only ]]; then
     test_cargo_native_profile_selection
+    exit $?
+fi
+
+if [[ "${1:-}" == --cargo-target-dirs-only || "${1:-}" == --cargo-target-dir-builds-only ]]; then
+    if [[ "$1" == --cargo-target-dirs-only ]]; then
+        test_cargo_target_directory_plans || exit $?
+    fi
+    test_cargo_native_profile_selection directories
     exit $?
 fi
 

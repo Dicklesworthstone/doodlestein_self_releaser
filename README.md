@@ -2282,6 +2282,27 @@ set, it collects Cargo's `dev` output from `debug/`. Opaque build scripts keep
 the `release` default. Set `build_profile` when a script chooses another
 profile internally.
 
+On Unix native hosts, direct Cargo recipes may also set an explicit output
+directory:
+
+```yaml
+build_cmd: cargo build --locked --profile ship --target-dir build/output
+```
+
+DSR redirects this option to the fresh private directory for the current
+attempt, then collects the selected target and profile there. The directory
+named in the command is never used as a source of previously compiled binaries.
+Set `env.CARGO_TARGET_DIR` to choose the parent of these private directories.
+This applies to direct `cargo build`, `cargo rustc`, `cargo zigbuild`,
+`cargo xwin build` and `cargo xwin rustc`, including literal `+toolchain`
+selection and multiple direct Cargo producers joined by `&&`. Their target and
+profile selections must agree. The same rewritten command is used for strict
+source admission, compiler observation and cache identity; the original recipe
+remains bound by the configuration hash. A recipe with an explicit directory
+and additional shell commands, pipelines, redirections or dynamic arguments is
+refused because its output use cannot be redirected safely. Opaque build
+scripts retain their declared output convention.
+
 Linux Rust builds targeting `*-linux-gnu` — ordinary and strict
 release-contract builds alike — default to a **portable glibc floor of
 2.28**: a `cargo` shim (staged with the isolated source, or beside a strict

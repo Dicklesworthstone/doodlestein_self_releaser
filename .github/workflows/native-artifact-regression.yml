@@ -550,6 +550,8 @@ jobs:
           bash -n scripts/tests/test_act_runner_native.sh
           timeout 120 bash scripts/tests/test_act_runner_native.sh --cargo-profiles-only \
             2>&1 | tee "$RUNNER_TEMP/collector-evidence/native-cargo-profiles.log"
+          timeout 120 bash scripts/tests/test_act_runner_native.sh --cargo-target-dirs-only \
+            2>&1 | tee "$RUNNER_TEMP/collector-evidence/native-cargo-target-dirs.log"
           test -z "$(git status --porcelain)"
       - name: Validate local Go and Rust upgrade source layouts
         if: runner.os == 'Linux'
