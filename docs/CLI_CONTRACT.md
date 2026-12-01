@@ -1787,6 +1787,17 @@ exit zero. Both preserve the state bytes and make no network requests. Missing,
 conflicting, corrupt, nonprivate, or relocated state is refused. See
 [dispatch recovery](DISPATCH.md) for the full contract.
 
+Repository-configured strict `release finalize` requires exactly one of
+`--no-dispatch` and `--dispatch`. The latter completes the configured handoff
+after signed verification, publication and successful receipt retention, using
+the same guarded release-ID outbox. It accepts `--dispatch-event` and
+`--dispatch-repos` overrides; these require `--dispatch`. Explicit delivery
+overrides configured opt-outs. Delivery failure remains separate in
+`details.dispatch` without changing successful publication's exit zero.
+Dry-run and `--no-dispatch` create no downstream work. Already-public retries
+re-verify original custody and skip accepted destinations; uncertain resends
+still require `release dispatch --outbox PATH --retry-uncertain`.
+
 Ordinary creation requires Python 3 to preserve its original POST response and
 immutable publication intent in a private directory under
 `$DSR_STATE_DIR/releases`. `details.staging_receipt` identifies that intent;

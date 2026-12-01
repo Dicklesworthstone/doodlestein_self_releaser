@@ -57,12 +57,48 @@ successful when downstream delivery is incomplete. JSON reports
 `details.dispatch.status`, `exit_code`, `outbox_file`, and per-destination
 `results`. HTTP acceptance does not establish that a downstream workflow ran.
 
+## Finalizing a reviewed strict draft
+
+The repository-configured strict finalizer can complete downstream delivery when
+you explicitly select `--dispatch`:
+
+```bash
+TMPDIR=/private/dsr-create-custody.XXXXXXXX \
+  dsr release finalize ntm 1.2.3 \
+    --artifacts /absolute/path/to/artifacts \
+    --create-response /private/dsr-create-custody.XXXXXXXX/dsr-api-response.XXXXXXXX \
+    --dispatch --dispatch-repos owner/checksums,owner/formulas
+```
+
+Use the original `create_response` and `finalization_tmpdir` returned by draft
+creation, together with that draft's artifact directory. Choose exactly one of
+`--dispatch` and `--no-dispatch`; finalization still requires an explicit choice.
+`--no-dispatch` publishes without reading downstream policy or creating an outbox.
+`--dispatch-event` and `--dispatch-repos` require `--dispatch` and retain the
+ordinary release command's precedence. As with `dsr release --dispatch`, this
+explicit delivery request overrides configured or environment opt-outs. An
+explicit empty repository array still supplies no receivers.
+
+All existing original-POST, source, signature, complete-inventory and publication
+checks run before delivery. The owned finalizer writes its successful receipt
+first, then supplies its frozen signed plan and observed public release to the
+same guarded dispatcher. A publication or receipt failure cannot start a handoff.
+Dry-run performs verification without publishing or creating downstream work.
+
+Successful finalization keeps exit zero when delivery fails and reports the
+separate result in `details.dispatch`. Repeating the original finalization command
+with `--dispatch` re-verifies the retained custody and signed files, then reuses
+the release-ID outbox without replaying accepted destinations. Once an outbox
+exists, `dsr release dispatch --outbox PATH` recovers it without the build files.
+Uncertain requests still require that recovery command's explicit
+`--retry-uncertain`; repeating finalization alone does not authorize a resend.
+
 ## Fallback publication and recovery
 
 `dsr fallback` retains the release command's downstream report in its own
 `details.dispatch` field. A strict `dsr fallback --resume=RUN_ID` also completes
 configured downstream delivery after recovering and verifying its original
-release. The strict finalizer still performs only publication; fallback then
+release. Fallback invokes the strict finalizer with `--no-dispatch`, then
 passes its authenticated source commit, complete signed asset plan, release ID
 and observed URL to the same persistent dispatcher used by a new release.
 The dispatcher rechecks the public release before sending each event.

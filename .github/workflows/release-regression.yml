@@ -181,12 +181,24 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [recovery, uncertain, disabled, draft, guard, fresh]
+        include:
+          - {route: fallback, scenario: recovery}
+          - {route: fallback, scenario: uncertain}
+          - {route: fallback, scenario: disabled}
+          - {route: fallback, scenario: draft}
+          - {route: fallback, scenario: guard}
+          - {route: fallback, scenario: fresh}
+          - {route: finalize, scenario: delivery}
+          - {route: finalize, scenario: consent}
+          - {route: finalize, scenario: rejected}
+          - {route: finalize, scenario: uncertain}
+          - {route: finalize, scenario: guard}
+          - {route: finalize, scenario: receipt_failure}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Install signed fallback handoff dependencies
+      - name: Install signed release handoff dependencies
         shell: bash
         run: |
           set -euo pipefail
@@ -199,8 +211,10 @@ jobs:
       - name: Verify recovered publication and retained downstream delivery
         shell: bash
         env:
-          DSR_TEST_STRICT_FALLBACK_DISPATCH_ONLY: '1'
+          DSR_TEST_STRICT_FALLBACK_DISPATCH_ONLY: ${{ matrix.route == 'fallback' && '1' || '0' }}
           DSR_TEST_STRICT_FALLBACK_DISPATCH_CASE: ${{ matrix.scenario }}
+          DSR_TEST_STRICT_FINALIZE_DISPATCH_ONLY: ${{ matrix.route == 'finalize' && '1' || '0' }}
+          DSR_TEST_STRICT_FINALIZE_DISPATCH_CASE: ${{ matrix.scenario }}
         run: |
           set -euo pipefail
           bash -n dsr
@@ -212,7 +226,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: fallback-dispatch-${{ matrix.scenario }}
+          name: release-dispatch-${{ matrix.route }}-${{ matrix.scenario }}
           path: ${{ runner.temp }}/fallback-dispatch-evidence
           retention-days: 7
           if-no-files-found: error

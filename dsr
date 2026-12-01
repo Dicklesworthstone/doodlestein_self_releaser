@@ -9644,8 +9644,9 @@ cmd_release_finalize() {
 _release_finalize_execute() {
     trap - EXIT
     trap 'exit 5' HUP INT TERM
-    local tool="" version="" response="" artifacts="" no_dispatch=false
-    local usage="Usage: dsr release finalize <tool> <version> [--artifacts <dir>] --create-response /abs/path/dsr-api-response.XXXXXXXX --no-dispatch"
+    local tool="" version="" response="" artifacts="" no_dispatch=false dispatch_requested=false
+    local dispatch_event_override="" dispatch_repos_override=""
+    local usage="Usage: dsr release finalize <tool> <version> [--artifacts <dir>] --create-response /abs/path/dsr-api-response.XXXXXXXX (--no-dispatch | --dispatch)"
     while (($#)); do
         case "$1" in
             --create-response)
@@ -9657,12 +9658,23 @@ _release_finalize_execute() {
                 }
                 artifacts="$2"; shift 2 ;;
             --no-dispatch) no_dispatch=true; shift ;;
+            --dispatch) dispatch_requested=true; shift ;;
+            --dispatch-event|--dispatch-repos)
+                [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || {
+                    log_error "$1 requires a value"; return 4;
+                }
+                case "$1" in
+                    --dispatch-event) dispatch_event_override="$2" ;;
+                    --dispatch-repos) dispatch_repos_override="$2" ;;
+                esac
+                shift 2 ;;
             --help|-h)
                 cat << 'EOF'
 dsr release finalize - Publish a verified strict draft from its creation response
 
 USAGE:
     dsr release finalize <tool> <version> [--artifacts <dir>] --create-response <path> --no-dispatch
+    dsr release finalize <tool> <version> [--artifacts <dir>] --create-response <path> --dispatch [--dispatch-repos <list>]
     dsr release finalize --build-plan PLAN --build-dir DIR [--build-jobs N] [--dry-run]
     dsr release finalize --build-set SET --bundle-dir DIR [--dry-run]
 
@@ -9675,10 +9687,19 @@ OPTIONS:
                               created the draft (creation custody)
     --artifacts <dir>         Artifact directory used to create the draft;
                               defaults to $DSR_STATE_DIR/artifacts/<tool>-<tag>
-    --no-dispatch             Required: finalization does not dispatch
+    --no-dispatch             Explicitly publish without downstream delivery
+    --dispatch                Deliver configured downstream events after publication
+    --dispatch-event <name>   Override the configured event (requires --dispatch)
+    --dispatch-repos <list>   Override comma-separated targets (requires --dispatch)
 
 Finalization re-verifies every signed asset, the source tag and the release
 contract, then publishes the draft. See README "strict releases".
+Choose exactly one of --no-dispatch and --dispatch. An explicit --dispatch
+overrides configured opt-outs, as it does for dsr release. Delivery uses the
+same release-ID outbox and public-release checks. Its result is separate from
+successful publication; retrying an already public finalization skips accepted
+destinations. Uncertain deliveries require the saved 'release dispatch --outbox'
+command with --retry-uncertain. Dry-run never creates or sends downstream work.
 Interrupted finalization drains its local publication processes before returning
 exit 5. Controlling-terminal ownership requires Python 3 for interactive use.
 EOF
@@ -9701,8 +9722,12 @@ EOF
         log_error "--create-response must be the absolute path of a preserved dsr-api-response.XXXXXXXX file"
         return 4
     fi
-    if [[ "$no_dispatch" != true ]]; then
-        log_error "release finalize requires --no-dispatch (finalization never dispatches)"
+    if [[ "$no_dispatch" == "$dispatch_requested" ]]; then
+        log_error "release finalize requires exactly one of --no-dispatch and --dispatch"
+        return 4
+    fi
+    if ! $dispatch_requested && [[ -n "$dispatch_event_override$dispatch_repos_override" ]]; then
+        log_error "Dispatch event and destination overrides require --dispatch"
         return 4
     fi
     gh_require_auth || return $?
@@ -9840,7 +9865,11 @@ EOF
     finalize_owned_versions=()
     trap - EXIT
     log_ok "Strict release finalized and verified: $observed_url"
-    $JSON_MODE && json_envelope "release-finalize" "success" 0 "$(jq -nc --arg receipt "$final_output" --argjson id "$release_id" '{receipt:$receipt,release_id:$id}')"
+    $JSON_MODE && json_envelope "release-finalize" "success" 0 "$(jq -nc \
+        --arg receipt "$final_output" --argjson id "$release_id" --slurpfile completion /dev/fd/3 '
+        {receipt:$receipt,release_id:$id} +
+        (if $completion[0].dispatch == null then {} else {dispatch:$completion[0].dispatch} end)
+    ' 3<<< "$finalize_completion")"
     return 0
 }
 
@@ -10042,10 +10071,81 @@ _release_finalize_execute_locked() {
         }
         return 7
     fi
+    # Publication and its signed verification receipt are complete. Keep the
+    # actual frozen plan in this owned worker for the optional handoff rather
+    # than reconstructing authority from a later tag or receipt lookup.
+    local finalize_dispatch_result=null finalize_dispatch_code=0
+    if $dispatch_requested; then
+        if finalize_dispatch_result=$(_release_finalize_dispatch "$tool" "$version" "$tag" "$repo" \
+                "$plan" "$observed" "$dispatch_event_override" "$dispatch_repos_override"); then :; else
+            finalize_dispatch_code=$?
+            ((finalize_dispatch_code < 129)) || finalize_dispatch_code=5
+            printf -v finalize_dispatch_result \
+                '{"status":"failed","exit_code":%d,"event":"","repos":[],"outbox_file":null,"results":[]}' \
+                "$finalize_dispatch_code"
+            log_warn "Release publication succeeded; downstream dispatch report failed (exit $finalize_dispatch_code)"
+        fi
+    fi
     jq -nc --arg receipt "$final_output" --argjson id "$release_id" \
-        --arg url "$(jq -r '.html_url' <<< "$observed")" \
-        '{status:"success",receipt:$receipt,release_id:$id,html_url:$url}' \
+        --arg url "$(jq -r '.html_url' <<< "$observed")" --slurpfile dispatch /dev/fd/3 \
+        '{status:"success",receipt:$receipt,release_id:$id,html_url:$url,dispatch:$dispatch[0]}' \
+        3<<< "$finalize_dispatch_result" \
         > "$_release_finalize_result_work/completion.json"
+}
+
+_release_finalize_dispatch() {
+    local dispatch_tool="$1" dispatch_version="$2" dispatch_tag="$3" dispatch_repo="$4"
+    local verified_plan="$5" verified_release="$6"
+    local dispatch_cfg dispatch_enabled=false dispatch_event="" dispatch_repos=""
+    local dispatch_exit=0 dispatch_status=skipped dispatch_outbox="" dispatch_result="" dispatch_results='[]'
+    local dispatch_sha dispatch_assets dispatch_id dispatch_url
+    # The operator chose --dispatch explicitly. Destination and event fields
+    # retain the release command's CLI/environment/tool/global precedence.
+    dispatch_cfg=$(_dispatch_load_config "$dispatch_tool" true "${7:-}" "${8:-}") || dispatch_exit=$?
+    if [[ $dispatch_exit -eq 0 ]]; then
+        IFS=$'\t' read -r dispatch_enabled dispatch_event dispatch_repos <<< "$dispatch_cfg"
+    fi
+    if [[ $dispatch_exit -eq 0 ]] && _dispatch_is_true "$dispatch_enabled"; then
+        if [[ -n "$dispatch_repos" ]]; then
+            dispatch_sha=$(jq -er '.git_sha' <<< "$verified_plan") || return 4
+            dispatch_assets=$(jq -c '.assets' <<< "$verified_plan") || return 4
+            dispatch_id=$(jq -er '.id' <<< "$verified_release") || return 4
+            dispatch_url=$(jq -er '.html_url' <<< "$verified_release") || return 4
+            dispatch_result=$(_dispatch_send_all "$dispatch_tool" "$dispatch_version" "$dispatch_tag" "$dispatch_repo" \
+                "$dispatch_sha" "$dispatch_url" "$dispatch_event" "$dispatch_repos" \
+                "$dispatch_id" false "$dispatch_assets") || dispatch_exit=$?
+            if jq -es --argjson rc "$dispatch_exit" '
+                length == 1 and (.[0] | type == "object" and .exit_code == $rc and
+                    (.results | type == "array") and (.outbox_file | type == "string"))
+            ' <<< "$dispatch_result" >/dev/null 2>&1; then
+                dispatch_results=$(jq -c '.results' <<< "$dispatch_result") || return 4
+                dispatch_outbox=$(jq -r '.outbox_file' <<< "$dispatch_result") || return 4
+            elif [[ $dispatch_exit -eq 0 ]]; then
+                dispatch_exit=1
+                log_error "Dispatch did not return a valid delivery receipt"
+            fi
+            dispatch_status=completed
+        else
+            log_warn "Dispatch enabled but no target repos configured"
+        fi
+    fi
+    if [[ $dispatch_exit -ne 0 ]]; then
+        dispatch_status=failed
+        log_warn "Release publication succeeded; downstream dispatch is incomplete (exit $dispatch_exit)"
+        if [[ -n "$dispatch_outbox" ]]; then
+            local recovery_command
+            printf -v recovery_command 'dsr release dispatch --outbox %q' "$dispatch_outbox"
+            log_info "Recover downstream delivery: $recovery_command"
+            [[ $dispatch_exit -ne 8 ]] || log_warn "Uncertain delivery requires an explicit --retry-uncertain after checking the receiver"
+        fi
+    fi
+    jq -nc --arg status "$dispatch_status" --argjson code "$dispatch_exit" \
+        --arg event "$dispatch_event" --arg repos "$dispatch_repos" --arg outbox "$dispatch_outbox" \
+        --slurpfile results /dev/fd/3 '
+        {status:$status,exit_code:$code,event:$event,
+         repos:(if $repos == "" then [] else ($repos | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) end),
+         outbox_file:(if $outbox == "" then null else $outbox end),results:$results[0]}
+    ' 3<<< "$dispatch_results"
 }
 
 _source_release_resume_receipt_matches() {

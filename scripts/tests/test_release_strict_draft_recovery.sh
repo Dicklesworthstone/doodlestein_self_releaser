@@ -1138,6 +1138,156 @@ def test_strict_publication_interruptions():
                   response.read_bytes()==original and response.stat().st_ino==identity)
 
 
+def test_strict_finalize_dispatch():
+    selected=os.environ.get('DSR_TEST_STRICT_FINALIZE_DISPATCH_CASE','all')
+    cases=('delivery','rejected','uncertain','guard','consent','receipt_failure')
+    if selected not in ('all',*cases):
+        raise AssertionError('Select a known strict finalization dispatch case')
+
+    def requests(c):
+        return [json.loads(line) for line in (c/'requests.jsonl').read_text().splitlines()]
+
+    def deliveries(c):
+        path=c/'dispatches.jsonl'
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def finalize(c,env,response,*options):
+        result=subprocess.run(['bash','-c',script,'fixture','public-finalize','app','1.2.3',
+                               '--create-response',str(response),*options],
+                              env=env,capture_output=True,text=True,timeout=120)
+        (c/'finalize-dispatch.stdout').write_text(result.stdout)
+        (c/'finalize-dispatch.stderr').write_text(result.stderr)
+        return result
+
+    def report(c,result,code,event='fixture_release'):
+        check('finalization keeps publication separate from downstream outcome',result.returncode==0)
+        envelope=json.loads(result.stdout);details=envelope['details']
+        receipt=json.loads(Path(details['receipt']).read_text())
+        check('handoff follows a genuine successful signed finalization receipt',
+              envelope['command']=='release-finalize' and envelope['status']=='success' and
+              details['release_id']==9 and receipt['status']=='success' and
+              receipt['release']['draft'] is False and receipt['plan']['git_sha']==env['SOURCE_SHA'] and
+              json.loads((c/'remote.json').read_text())['draft'] is False)
+        value=details.get('dispatch',{})
+        check('finalization retains the separate delivery result',
+              value.get('status')==('completed' if code==0 else 'failed') and
+              value.get('exit_code')==code and value.get('event')==event and
+              value.get('repos')==['owner/checksums','owner/formulas'])
+        return value
+
+    for name in cases:
+        if selected not in ('all',name):continue
+        c,env,_,_=setup('finalize-dispatch-'+name,{'absent':True})
+        config=c/'config/repos.d/app.yaml';value=json.loads(config.read_text())
+        value['dispatch']={'enabled':name!='consent','event_type':'fixture_release',
+                           'repos':['owner/checksums','owner/formulas']}
+        config.write_text(json.dumps(value))
+        for key in ('DSR_DISPATCH_ENABLED','DSR_DISPATCH_EVENT','DSR_DISPATCH_REPOS','DISPATCH_STATE_DIR'):
+            env.pop(key,None)
+        env.update(STRICT_TEST_DISPATCH='true',DSR_GH_TOKEN='fixture-dispatch-token',
+                   DSR_CONFIG_FILE=str(c/'config/config.yaml'),
+                   DISPATCH_MAX_RETRIES='1',DISPATCH_RETRY_DELAY='0',DISPATCH_MAX_WAIT='0')
+        # The actual release producer supplies the private original POST;
+        # this lane does not synthesize finalization custody from a GET.
+        created=subprocess.run(['bash','-c',script,'fixture','create'],env=env,
+                               capture_output=True,text=True,timeout=120)
+        (c/'create-dispatch.stdout').write_text(created.stdout)
+        (c/'create-dispatch.stderr').write_text(created.stderr)
+        check(name+' obtains the original retained creation response',created.returncode==0)
+        details=json.loads(created.stdout)['details']
+        response=Path(details['create_response']);env['TMPDIR']=details['finalization_tmpdir']
+        original=response.read_bytes();inode=response.stat().st_ino
+        check(name+' review draft does not send downstream work',
+              not deliveries(c) and not (c/'state/dispatch').exists() and
+              json.loads((c/'remote.json').read_text())['draft'] is True)
+        before=len(requests(c))
+
+        if name=='consent':
+            for options in (('--dispatch','--no-dispatch'),
+                            ('--no-dispatch','--dispatch-event','unexpected'),
+                            ('--no-dispatch','--dispatch-repos','owner/unexpected')):
+                refused=finalize(c,env,response,*options)
+                check('conflicting finalization consent refuses before any GitHub call',
+                      refused.returncode==4 and len(requests(c))==before and not deliveries(c))
+            quiet=finalize(c,env,response,'--no-dispatch')
+            check('explicit no-dispatch finalizes without creating an outbox',
+                  quiet.returncode==0 and not deliveries(c) and not (c/'state/dispatch').exists() and
+                  'dispatch' not in json.loads(quiet.stdout)['details'])
+            before=len(requests(c))
+            env.update(DSR_DISPATCH_ENABLED='false',DSR_DISPATCH_EVENT='environment-event',
+                       DSR_DISPATCH_REPOS='owner/shadow')
+            result=finalize(c,env,response,'--dispatch','--dispatch-event','finalized|ready',
+                            '--dispatch-repos','owner/checksums,owner/formulas')
+            report(c,result,0,'finalized|ready')
+            check('explicit consent and CLI routes override environment and repository opt-outs',
+                  [row['repo'] for row in deliveries(c)]==['owner/checksums','owner/formulas'] and
+                  all(json.loads(row['body'])['event_type']=='finalized|ready' for row in deliveries(c)) and
+                  not any('--method' in row or '--post' in row or row[0]=='upload-boundary'
+                          for row in requests(c)[before:]))
+        elif name=='receipt_failure':
+            refused=finalize(c,dict(env,FAIL_FINAL='true'),response,'--dispatch')
+            check('failure to retain the final receipt never starts downstream delivery',
+                  refused.returncode==7 and not deliveries(c) and not (c/'state/dispatch').exists() and
+                  not list((c/'state/releases').glob('app-v1.2.3-finalized.*')) and
+                  json.loads((c/'remote.json').read_text())['draft'] is True)
+            result=finalize(c,env,response,'--dispatch')
+            report(c,result,0)
+            check('healthy recovery of the same original receipt completes the handoff',len(deliveries(c))==2)
+        else:
+            if name=='delivery':
+                preview,changes=invoke(c,env,response,dry=True,flags=['app','1.2.3',
+                    '--create-response',str(response),'--dispatch'])
+                check('verified finalization dry run never publishes or starts downstream work',
+                      preview.returncode==0 and not changes and not deliveries(c) and
+                      not (c/'state/dispatch').exists() and json.loads((c/'remote.json').read_text())['draft'] is True)
+            controls={'delivery':{},'rejected':{'dispatch_reject':True},
+                      'uncertain':{'dispatch_uncertain':True},'guard':{'dispatch_asset_drift':True}}[name]
+            (c/'control.json').write_text(json.dumps(controls))
+            result=finalize(c,env,response,'--dispatch')
+            value=report(c,result,{'delivery':0,'rejected':1,'uncertain':8,'guard':7}[name])
+            check(name+' publishes the original ID once without another create or upload',
+                  sum('--method' in row for row in requests(c)[before:])==1 and
+                  not any('--post' in row or row[0]=='upload-boundary' for row in requests(c)[before:]))
+            if name=='guard':
+                check('changed post-finalization public asset evidence prevents every dispatch',
+                      not deliveries(c) and value['outbox_file'] is None and value['results']==[] and
+                      not (c/'state/dispatch').exists())
+            else:
+                outbox=Path(value['outbox_file']);saved=json.loads(outbox.read_text());sent=deliveries(c)
+                check(name+' binds the persistent handoff to the signed source and complete asset set',
+                      [row['repo'] for row in sent]==['owner/checksums','owner/formulas'] and
+                      saved['plan']['release_id']==9 and saved['plan']['payload']['sha']==env['SOURCE_SHA'] and
+                      saved['plan']['payload']['run_id']=='release-9' and
+                      {row['name']:row['sha256'] for row in saved['plan']['release_binding']['assets']}==
+                      {row['name']:row['sha256'] for row in json.loads((c/'plan.json').read_text())['assets']})
+                accepted=saved['deliveries'][0];state_bytes=outbox.read_bytes()
+                before=len(requests(c));(c/'control.json').write_text('{}')
+                if name=='uncertain':
+                    args=['bash','-c',script,'fixture','dispatch','--outbox',str(outbox)]
+                    resumed=subprocess.run(args,env=env,capture_output=True,text=True,timeout=120)
+                    check('ordinary saved recovery leaves uncertain delivery and accepted peer unchanged',
+                          resumed.returncode==8 and deliveries(c)==sent and outbox.read_bytes()==state_bytes)
+                    resumed=subprocess.run(args+['--retry-uncertain'],env=env,
+                                           capture_output=True,text=True,timeout=120)
+                    check('explicit uncertain recovery resends only the exact saved request',
+                          resumed.returncode==0 and deliveries(c)==sent+[sent[1]] and
+                          json.loads(outbox.read_text())['deliveries'][0]==accepted and
+                          json.loads(outbox.read_text())['deliveries'][1]['history'][-1]['resend_uncertain'] is True)
+                else:
+                    resumed=finalize(c,env,response,'--dispatch')
+                    again=report(c,resumed,0)
+                    check('public finalization retry reuses the outbox without replaying accepted destinations',
+                          again['outbox_file']==str(outbox) and
+                          deliveries(c)==(sent if name=='delivery' else sent+[sent[1]]) and
+                          json.loads(outbox.read_text())['deliveries'][0]==accepted and
+                          (name!='delivery' or outbox.read_bytes()==state_bytes))
+                check('handoff recovery never creates, uploads or changes public release visibility',
+                      not any('--method' in row or '--post' in row or row[0]=='upload-boundary'
+                              for row in requests(c)[before:]))
+        check(name+' keeps original creation custody bytes and identity',
+              response.read_bytes()==original and response.stat().st_ino==inode)
+
+
 def test_fallback_recovery(pagination_only=False, prerelease_only=False, interruption_only=False,
                            caller_interruption_only=False, draft_only=False, upgrade_only=False,
                            dispatch_only=False, formulas_only=False):
@@ -2570,6 +2720,11 @@ if os.environ.get('DSR_TEST_STRICT_FALLBACK_UPGRADE_ONLY')=='1':
     print(json.dumps({'checks':checks,'passed':True,'fixtures':str(work)}),flush=True)
     raise SystemExit(0)
 
+if os.environ.get('DSR_TEST_STRICT_FINALIZE_DISPATCH_ONLY')=='1':
+    test_strict_finalize_dispatch()
+    print(json.dumps({'checks':checks,'passed':True,'fixtures':str(work)}),flush=True)
+    raise SystemExit(0)
+
 if os.environ.get('DSR_TEST_STRICT_FALLBACK_DISPATCH_ONLY')=='1':
     test_fallback_recovery(dispatch_only=True)
     print(json.dumps({'checks':checks,'passed':True,'fixtures':str(work)}),flush=True)
@@ -2888,6 +3043,7 @@ test_fallback_recovery(draft_only=True)
 test_fallback_recovery(upgrade_only=True)
 test_fallback_recovery(dispatch_only=True)
 test_fallback_recovery(formulas_only=True)
+test_strict_finalize_dispatch()
 test_strict_upload_interruptions()
 test_strict_creation_interruptions()
 test_strict_publication_interruptions()
