@@ -15343,6 +15343,7 @@ cmd_fallback() {
     local resume_publication=false
     local sbom_override="" sbom_format="" sbom_policy
     local verify_upgrade=false verify_upgrade_hosts=false upgrade_plan=null upgrade_report=null
+    local fallback_dispatch=null
     local -a upgrade_host_args=()
 
     while [[ $# -gt 0 ]]; do
@@ -15467,10 +15468,14 @@ DESCRIPTION:
     releases it reconciles an existing release or creates one when absent.
     Strict retries recover only this build's preserved original draft creation
     custody. Missing assets are added without replacement, then the existing
-    signed finalizer verifies and publishes the owned draft without dispatch.
+    signed finalizer verifies and publishes the owned draft, then fallback
+    delivers its configured downstream events through the retained outbox.
     An explicit --draft keeps it private. Repeat --draft when resuming that
     strict attempt; retain its creation response for manual finalization.
     Missing original POST responses, changed inputs, and unrelated drafts block.
+    Downstream results are reported separately from successful publication.
+    Accepted events are not resent; uncertain delivery requires the saved
+    'dsr release dispatch --outbox' recovery command with --retry-uncertain.
     Upgrade host selectors imply --verify-upgrade. Host selection and its updater
     recipes are frozen before the build; checks run once after confirmed publication,
     including strict recovery. Drafts skip the check. Verification is advisory:
@@ -15751,7 +15756,7 @@ EOF
                 --argjson check_step "$fallback_check_step" --arg trigger "$fallback_trigger" \
                 --arg build_started "$fallback_build_started_ms" \
                 --arg release_started "$fallback_release_started_ms" \
-                --slurpfile upgrade /dev/fd/4 '
+                --slurpfile upgrade /dev/fd/4 --slurpfile dispatch /dev/fd/5 '
                 def step($command; $failed; $started; $ended):
                     {command: $command,
                      status: (if $failed | not then "success" elif $rc == 1 then "partial" else "error" end),
@@ -15787,8 +15792,9 @@ EOF
                 + (if $isolate_source then {isolated_source:true,source_materialization:$materialization} else {} end)
                 + (if $publication_recovery == null then {} else {publication_recovery:$publication_recovery} end)
                 + (if $interruption == null then {} else {interruption:$interruption} end)
+                + (if $dispatch[0] == null then {} else {dispatch:$dispatch[0]} end)
                 + (if $upgrade[0] == null then {} else {upgrade_verification:$upgrade[0]} end)' \
-                3<<< "$configured_workflow_event" 4<<< "$upgrade_report") || return 4
+                3<<< "$configured_workflow_event" 4<<< "$upgrade_report" 5<<< "$fallback_dispatch") || return 4
             if ! json_envelope fallback "$status" "$rc" "$details"; then
                 log_error "Could not write the final fallback result; inspect retained publication evidence before retrying"
                 return 4
@@ -16739,6 +16745,57 @@ EOF
         strict_seen_assets="$inventory"
     }
 
+    # The strict finalizer owns publication only. Complete the same configured
+    # handoff as cmd_release after its authenticated receipt proves success.
+    # The shared dispatcher re-observes public source and complete asset bytes,
+    # and its release-ID outbox preserves accepted and uncertain deliveries.
+    _fallback_strict_dispatch() {
+        local verified_url="$1" dispatch_cfg dispatch_enabled="" dispatch_event="" dispatch_repos=""
+        local dispatch_exit=0 dispatch_status=skipped dispatch_outbox="" dispatch_result="" dispatch_results='[]'
+        local dispatch_sha dispatch_assets
+        dispatch_cfg=$(_dispatch_load_config "$tool_name") || dispatch_exit=$?
+        IFS='|' read -r dispatch_enabled dispatch_event dispatch_repos <<< "$dispatch_cfg"
+        if [[ $dispatch_exit -eq 0 ]] && _dispatch_is_true "$dispatch_enabled"; then
+            if [[ -n "$dispatch_repos" ]]; then
+                dispatch_sha=$(jq -er '.git_sha' <<< "$strict_plan") || return 4
+                dispatch_assets=$(jq -c '.assets' <<< "$strict_plan") || return 4
+                dispatch_result=$(_dispatch_send_all "$tool_name" "$version" "$tag" "$repo" \
+                    "$dispatch_sha" "$verified_url" "$dispatch_event" "$dispatch_repos" \
+                    "$strict_release_id" false "$dispatch_assets") || dispatch_exit=$?
+                if jq -es --argjson rc "$dispatch_exit" '
+                    length == 1 and (.[0] | type == "object" and .exit_code == $rc and
+                        (.results | type == "array") and (.outbox_file | type == "string"))
+                ' <<< "$dispatch_result" >/dev/null 2>&1; then
+                    dispatch_results=$(jq -c '.results' <<< "$dispatch_result") || return 4
+                    dispatch_outbox=$(jq -r '.outbox_file' <<< "$dispatch_result") || return 4
+                elif [[ $dispatch_exit -eq 0 ]]; then
+                    dispatch_exit=1
+                    log_error "Dispatch did not return a valid delivery receipt"
+                fi
+                dispatch_status=completed
+            else
+                log_warn "Dispatch enabled but no target repos configured"
+            fi
+        fi
+        if [[ $dispatch_exit -ne 0 ]]; then
+            dispatch_status=failed
+            log_warn "Release publication succeeded; downstream dispatch is incomplete (exit $dispatch_exit)"
+            if [[ -n "$dispatch_outbox" ]]; then
+                local recovery_command
+                printf -v recovery_command 'dsr release dispatch --outbox %q' "$dispatch_outbox"
+                log_info "Recover downstream delivery: $recovery_command"
+                [[ $dispatch_exit -ne 8 ]] || log_warn "Uncertain delivery requires an explicit --retry-uncertain after checking the receiver"
+            fi
+        fi
+        fallback_dispatch=$(jq -nc --arg status "$dispatch_status" --argjson code "$dispatch_exit" \
+            --arg event "$dispatch_event" --arg repos "$dispatch_repos" --arg outbox "$dispatch_outbox" \
+            --slurpfile results /dev/fd/3 '
+            {status:$status,exit_code:$code,event:$event,
+             repos:(if $repos == "" then [] else ($repos | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) end),
+             outbox_file:(if $outbox == "" then null else $outbox end),results:$results[0]}
+        ' 3<<< "$dispatch_results") || return 4
+    }
+
     _fallback_strict_recover() {
         local asset name file content_type upload_rc final_result final_receipt final_proof
         local planned_rows parse_status
@@ -16828,6 +16885,7 @@ EOF
         _fallback_strict_inputs_match || return $?
         publication_recovery=$(jq -c --arg receipt "$final_receipt" \
             '. + {status:"finalized",finalization_receipt:$receipt}' <<< "$publication_recovery") || return 4
+        _fallback_strict_dispatch "$(jq -r '.record.release.html_url' <<< "$final_proof")" || return $?
         release_result=$(jq -nc --arg repo "$repo" --arg tag "$tag" --argjson id "$strict_release_id" \
             --argjson prerelease "$prerelease" '
             {command:"release",status:"success",exit_code:0,
@@ -16999,6 +17057,11 @@ EOF
             publication_unconfirmed=true
             _fallback_result 7 release "Published release differs from the original strict creation custody"
             return 7
+        fi
+        # New ordinary/strict publication already performed its handoff in the
+        # release child. Retain that report without issuing another delivery.
+        if [[ "$fallback_dispatch" == null ]]; then
+            fallback_dispatch=$(jq -c '.details.dispatch // null' <<< "$release_result") || return 4
         fi
         prerelease=$(jq -r '.details.prerelease' <<< "$release_result") || return 4
         release_status="success"

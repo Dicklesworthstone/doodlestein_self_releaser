@@ -39,6 +39,26 @@ successful when downstream delivery is incomplete. JSON reports
 `details.dispatch.status`, `exit_code`, `outbox_file`, and per-destination
 `results`. HTTP acceptance does not establish that a downstream workflow ran.
 
+## Fallback publication and recovery
+
+`dsr fallback` retains the release command's downstream report in its own
+`details.dispatch` field. A strict `dsr fallback --resume=RUN_ID` also completes
+configured downstream delivery after recovering and verifying its original
+release. The strict finalizer still performs only publication; fallback then
+passes its authenticated source commit, complete signed asset plan, release ID
+and observed URL to the same persistent dispatcher used by a new release.
+The dispatcher rechecks the public release before sending each event.
+
+Repository/global dispatch configuration and environment overrides retain their
+usual precedence. An explicit opt-out suppresses delivery, and `--draft` never
+dispatches. If downstream delivery fails after the release becomes public,
+fallback still reports successful publication and records the separate delivery
+status and recovery path. A successful release retry preserves already accepted
+events. A retry of definitively rejected delivery uses the existing outbox;
+uncertain requests still require explicit `--retry-uncertain` through the saved
+handoff command below. Changing destinations or event content cannot replace
+an existing handoff plan.
+
 Recover the saved handoff directly, including after a strict release has already
 been published:
 

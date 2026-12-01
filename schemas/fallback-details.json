@@ -24,6 +24,20 @@
       "type": "boolean",
       "description": "Whether --prerelease explicitly requires prerelease publication"
     },
+    "dispatch": {
+      "type": "object",
+      "description": "Configured downstream handoff after confirmed publication, including strict recovery. Delivery failure does not change the successful release outcome; the saved outbox supports independent recovery.",
+      "required": ["status", "exit_code", "outbox_file", "event", "repos", "results"],
+      "properties": {
+        "status": { "enum": ["completed", "failed", "skipped"] },
+        "exit_code": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "outbox_file": { "type": ["string", "null"] },
+        "event": { "type": "string" },
+        "repos": { "type": "array", "items": { "type": "string" } },
+        "results": { "type": "array", "items": { "type": "object" } }
+      },
+      "additionalProperties": false
+    },
     "upgrade_verification": {
       "type": "object",
       "description": "Optional advisory updater check after confirmed public publication. Host dry runs contain a planned matrix; skipped and failed pipeline outcomes retain their reason independently of release status.",

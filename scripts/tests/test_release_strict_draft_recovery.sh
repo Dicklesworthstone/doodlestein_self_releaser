@@ -30,10 +30,11 @@ os.umask(0o077)
 # directories may themselves be exposed through a symlink (macOS /var).
 work = Path(tempfile.mkdtemp(prefix='dsr-strict-finalize-')).resolve()
 source = Path(os.environ.get('DSR_TEST_COMMAND_FILE', str(root / 'dsr'))).read_text()
-names = re.findall(r'^(_release_[A-Za-z0-9_]+)\(\) \{', source, re.M)
+names = re.findall(r'^(_release_[A-Za-z0-9_]+|_dispatch_[A-Za-z0-9_]+)\(\) \{', source, re.M)
 names += ['json_envelope', '_source_release_read_private_receipt', '_source_release_metadata_matches',
           '_source_release_restore_draft', '_source_release_identity',
-          '_source_release_inputs_match', 'cmd_release_finalize', 'cmd_release', 'cmd_release_verify', 'cmd_fallback', 'main']
+          '_source_release_inputs_match', 'cmd_release_finalize', 'cmd_release', 'cmd_release_verify',
+          'cmd_release_dispatch', 'cmd_fallback', 'main']
 functions = work / 'functions.sh'
 extracted=[]
 for name in names:
@@ -157,6 +158,21 @@ elif endpoint=='signed-download':
     stop_boundary('download')
     target=Path(args[2]);assert not target.exists()
     target.write_bytes((c/'bytes'/args[1]).read_bytes())
+elif endpoint=='dispatch-boundary':
+    destination,body_path,directory=args[1:]
+    body=Path(body_path).read_text()
+    assert r['draft'] is False
+    with (c/'dispatches.jsonl').open('a') as f:
+        f.write(json.dumps({'repo':destination,'body':body})+'\n')
+    code='204';status=0
+    if destination=='owner/formulas':
+        if control.get('dispatch_reject'):code='422'
+        if control.get('dispatch_uncertain'):code='000';status=28
+    directory=Path(directory)
+    (directory/'headers').write_text('HTTP/2 '+code+'\r\n\r\n')
+    (directory/'code').write_text(code)
+    (directory/'response').write_text('{}')
+    sys.exit(status)
 elif endpoint=='repos/owner/app' or endpoint.startswith('repos/owner/app/rulesets/'):
     stop_boundary('ruleset')
     policy={'id':22,'name':'immutable tags','source':'owner/app','source_type':'Repository',
@@ -279,6 +295,8 @@ elif endpoint=='repos/owner/app/releases/9':
 elif endpoint.startswith('repos/owner/app/releases/9/assets?'):
     stop_boundary('inventory')
     page=int(endpoint.rsplit('page=',1)[1]);assets=list(r['assets'])
+    if control.get('dispatch_asset_drift') and list((c/'state/releases').glob('app-v1.2.3-finalized.*')):
+        assets[-1]=dict(assets[-1],digest='sha256:'+'0'*64)
     if page==1:
         control['inventories']=control.get('inventories',0)+1
         (c/'control.json').write_text(json.dumps(control))
@@ -311,6 +329,7 @@ source "${DSR_TEST_SIGNING_MODULE:-$ROOT/src/signing.sh}"
 source "$ROOT/src/artifact_naming.sh"
 source "$ROOT/src/sbom.sh"
 source "$ROOT/src/upgrade_verify.sh"
+source "$ROOT/src/dispatch.sh"
 source "$FUNCTIONS"
 export DSR_CHECKER_SECRET_PROBE='must not reach the downstream process'
 dsr_checker_injected_function() { return 42; }
@@ -329,8 +348,10 @@ _dsr_load_all_modules() { :; }
 _dsr_require() {
     case "$1" in release_finalize_core) source "$ROOT/src/release_finalize_core.sh" ;; esac
 }
-_dispatch_load_config() { printf 'false|||\n'; }
-_dispatch_is_true() { [[ "$1" == true ]]; }
+if [[ "${STRICT_TEST_DISPATCH:-false}" != true ]]; then
+    _dispatch_load_config() { printf 'false|||\n'; }
+fi
+_dp_http() { python3 "$CASE/api.py" dispatch-boundary "$@"; }
 gh_check() { return 0; }
 gh_check_token() { return 0; }
 gh_api() {
@@ -389,7 +410,8 @@ DSR_VERSION=fixture
 VERBOSE=false
 QUIET=false
 NON_INTERACTIVE=false
-if [[ "$1" == create || "$1" == publish || "$1" == fallback || "$1" == verify || "$1" == public-finalize ]]; then
+if [[ "$1" == create || "$1" == publish || "$1" == fallback || "$1" == verify ||
+      "$1" == public-finalize || "$1" == dispatch ]]; then
     mode="$1"
     shift
     # Retain the real API adapter and creation producer. Only HTTP transport
@@ -422,6 +444,8 @@ if [[ "$1" == create || "$1" == publish || "$1" == fallback || "$1" == verify ||
         }
         DRY_RUN="$1"; shift
         cmd_release_verify app 1.2.3 "$@"
+    elif [[ "$mode" == dispatch ]]; then
+        cmd_release_dispatch "$@"
     elif [[ "$mode" == public-finalize ]]; then
         # Exercise the real public dispatcher, API adapter, timeout ownership,
         # signed verification and build leases. Only remote bytes are local.
@@ -1092,7 +1116,8 @@ def test_strict_publication_interruptions():
 
 
 def test_fallback_recovery(pagination_only=False, prerelease_only=False, interruption_only=False,
-                           caller_interruption_only=False, draft_only=False, upgrade_only=False):
+                           caller_interruption_only=False, draft_only=False, upgrade_only=False,
+                           dispatch_only=False):
     run_id='11111111-1111-4111-8111-111111111111'
     missing='payload.tar.gz.sha256'
 
@@ -1152,6 +1177,133 @@ def test_fallback_recovery(pagination_only=False, prerelease_only=False, interru
               len([row for row in rows if '--post' in row])==1 and
               json.loads((c/'remote.json').read_text())['draft'] is True)
         return c,env,output,details['publication_recovery']
+
+    if dispatch_only:
+        selected=os.environ.get('DSR_TEST_STRICT_FALLBACK_DISPATCH_CASE','all')
+        if selected not in ('all','recovery','uncertain','disabled','draft','guard','fresh'):
+            raise AssertionError('Select a known fallback dispatch case')
+
+        def prepare_dispatch(label,enabled=True,controls=None):
+            c,env,output=prepare('dispatch-'+label,controls)
+            config=c/'config/repos.d/app.yaml'
+            value=json.loads(config.read_text())
+            value['dispatch']={'enabled':enabled,'event_type':'fixture_release',
+                               'repos':['owner/checksums','owner/formulas']}
+            config.write_text(json.dumps(value))
+            for key in ('DSR_DISPATCH_ENABLED','DSR_DISPATCH_EVENT','DSR_DISPATCH_REPOS','DISPATCH_STATE_DIR'):
+                env.pop(key,None)
+            env.update(STRICT_TEST_DISPATCH='true',DSR_GH_TOKEN='fixture-dispatch-token',
+                       DSR_CONFIG_FILE=str(c/'config/config.yaml'),
+                       DISPATCH_MAX_RETRIES='1',DISPATCH_RETRY_DELAY='0',DISPATCH_MAX_WAIT='0')
+            return c,env,output
+
+        def deliveries(c):
+            path=c/'dispatches.jsonl'
+            return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+        def saved_handoff(c,env,outbox,*extra):
+            return subprocess.run(['bash','-c',script,'fixture','dispatch','--outbox',str(outbox),*extra],
+                                  env=env,capture_output=True,text=True,timeout=120)
+
+        def assert_report(label,result,code):
+            check(label+' keeps successful publication independent of downstream delivery',result.returncode==0)
+            details=json.loads(result.stdout)['details']
+            report=details.get('dispatch',{})
+            check(label+' reports the configured downstream result',
+                  report.get('status')==('completed' if code==0 else 'failed') and
+                  report.get('exit_code')==code and report.get('event')=='fixture_release' and
+                  report.get('repos')==['owner/checksums','owner/formulas'])
+            validator=Draft202012Validator(json.loads((root/'schemas/fallback-details.json').read_text()))
+            check(label+' preserves valid fallback JSON and the confirmed public identity',
+                  not list(validator.iter_errors(details)) and details['release']==
+                  {'repo':'owner/app','tag':'v1.2.3','id':9,'draft':False,'prerelease':False})
+            return details,report
+
+        if selected in ('all','recovery','uncertain','guard'):
+            for label in ('recovery','uncertain','guard'):
+                if selected not in ('all',label):continue
+                c,env,output=prepare_dispatch(label,controls={'fail_upload_name':missing})
+                initial,rows=invoke_fallback(c,env,output)
+                recovery=json.loads(initial.stdout)['details']['publication_recovery']
+                response=Path(recovery['create_response'])
+                original=response.read_bytes();inode=response.stat().st_ino
+                check(label+' failed publication cannot dispatch or create a handoff',
+                      initial.returncode!=0 and not deliveries(c) and not (c/'state/dispatch').exists())
+                controls={'recovery':{'dispatch_reject':True},'uncertain':{'dispatch_uncertain':True},
+                          'guard':{'dispatch_asset_drift':True}}[label]
+                (c/'control.json').write_text(json.dumps(controls))
+                result,rows=invoke_fallback(c,env,output,True)
+                details,report=assert_report(label,result,{'recovery':1,'uncertain':8,'guard':7}[label])
+                check(label+' repairs only the missing signed asset and retains creation custody',
+                      [row[2] for row in rows if row[0]=='upload-boundary']==[missing] and
+                      not any('--post' in row for row in rows) and
+                      response.read_bytes()==original and response.stat().st_ino==inode and
+                      (c/'build-calls').read_text().splitlines().count('build')==1)
+                if label=='guard':
+                    check('changed public release bytes block downstream delivery before its outbox',
+                          not deliveries(c) and report['outbox_file'] is None and report['results']==[] and
+                          not (c/'state/dispatch').exists())
+                    continue
+                sent=deliveries(c)
+                check(label+' routes both destinations after verified publication',
+                      [row['repo'] for row in sent]==['owner/checksums','owner/formulas'])
+                outbox=Path(report['outbox_file']);saved=json.loads(outbox.read_text())
+                expected_payload={'tool':'app','version':'1.2.3','tag':'v1.2.3','repo':'owner/app',
+                                  'sha':env['SOURCE_SHA'],'run_id':'release-9',
+                                  'release_url':json.loads((c/'remote.json').read_text())['html_url']}
+                check(label+' binds the durable handoff to the exact finalized source and asset set',
+                      saved['plan']['payload']==expected_payload and saved['plan']['release_id']==9 and
+                      {row['name']:row['sha256'] for row in saved['plan']['release_binding']['assets']}==
+                      {row['name']:row['sha256'] for row in json.loads((c/'plan.json').read_text())['assets']} and
+                      all(json.loads(row['body'])['event_type']=='fixture_release' for row in sent))
+                accepted=saved['deliveries'][0]
+                (c/'control.json').write_text('{}')
+                if label=='recovery':
+                    resumed,rows=invoke_fallback(c,env,output,True,label='handoff-resumed')
+                    _,again=assert_report('downstream retry',resumed,0)
+                    check('fallback retry reuses the outbox and retries only the rejected destination',
+                          again['outbox_file']==str(outbox) and not mutations(rows) and
+                          deliveries(c)==sent+[sent[1]] and
+                          json.loads(outbox.read_text())['deliveries'][0]==accepted)
+                else:
+                    before=outbox.read_bytes()
+                    resumed=saved_handoff(c,env,outbox)
+                    check('ordinary downstream recovery never replays an uncertain POST',
+                          resumed.returncode==8 and deliveries(c)==sent and outbox.read_bytes()==before)
+                    resumed=saved_handoff(c,env,outbox,'--retry-uncertain')
+                    check('explicit uncertain retry preserves exact request bytes and accepted peer history',
+                          resumed.returncode==0 and deliveries(c)==sent+[sent[1]] and
+                          json.loads(outbox.read_text())['deliveries'][0]==accepted and
+                          json.loads(outbox.read_text())['deliveries'][1]['history'][-1]['resend_uncertain'] is True)
+                before=outbox.read_bytes();sent=deliveries(c)
+                replay=saved_handoff(c,env,outbox)
+                check(label+' completed handoff is repeatable without another POST or state rewrite',
+                      replay.returncode==0 and deliveries(c)==sent and outbox.read_bytes()==before)
+
+        if selected in ('all','fresh'):
+            c,env,output=prepare_dispatch('fresh')
+            result,_=invoke_fallback(c,env,output)
+            _,report=assert_report('new publication',result,0)
+            outbox=Path(report['outbox_file']);before=outbox.read_bytes();sent=deliveries(c)
+            resumed,rows=invoke_fallback(c,env,output,True)
+            _,again=assert_report('already delivered publication',resumed,0)
+            check('strict recovery preserves the original successful handoff without duplicate events',
+                  len(sent)==2 and deliveries(c)==sent and not mutations(rows) and
+                  again['outbox_file']==str(outbox) and outbox.read_bytes()==before and
+                  (c/'build-calls').read_text().splitlines().count('build')==1)
+
+        for label in ('disabled','draft'):
+            if selected not in ('all',label):continue
+            c,env,output=prepare_dispatch(label,enabled=label!='disabled')
+            options=['--draft'] if label=='draft' else []
+            initial,_=invoke_fallback(c,env,output,extra=options)
+            check(label+' initial publication honors dispatch policy',initial.returncode==0 and not deliveries(c))
+            resumed,rows=invoke_fallback(c,env,output,True,extra=options)
+            check(label+' recovered publication never creates or sends downstream work',
+                  resumed.returncode==0 and not deliveries(c) and not mutations(rows) and
+                  not (c/'state/dispatch').exists() and
+                  json.loads((c/'remote.json').read_text())['draft'] is (label=='draft'))
+        return
 
     if upgrade_only:
         c,env,output=prepare('upgrade-recovery',{'fail_upload_name':missing})
@@ -2341,6 +2493,11 @@ if os.environ.get('DSR_TEST_STRICT_FALLBACK_UPGRADE_ONLY')=='1':
     print(json.dumps({'checks':checks,'passed':True,'fixtures':str(work)}),flush=True)
     raise SystemExit(0)
 
+if os.environ.get('DSR_TEST_STRICT_FALLBACK_DISPATCH_ONLY')=='1':
+    test_fallback_recovery(dispatch_only=True)
+    print(json.dumps({'checks':checks,'passed':True,'fixtures':str(work)}),flush=True)
+    raise SystemExit(0)
+
 if os.environ.get('DSR_TEST_FALLBACK_CALLER_INTERRUPTION_ONLY')=='1':
     test_fallback_recovery(caller_interruption_only=True)
     print(json.dumps({'checks':checks,'passed':True,'fixtures':str(work)}),flush=True)
@@ -2647,6 +2804,7 @@ test_fallback_recovery(pagination_only=True)
 test_fallback_recovery(prerelease_only=True)
 test_fallback_recovery(draft_only=True)
 test_fallback_recovery(upgrade_only=True)
+test_fallback_recovery(dispatch_only=True)
 test_strict_upload_interruptions()
 test_strict_creation_interruptions()
 test_strict_publication_interruptions()

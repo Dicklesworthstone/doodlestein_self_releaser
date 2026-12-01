@@ -90,6 +90,8 @@ on:
       - tests/unit/test_dispatch.bats
       - tests/unit/test_version_detect.bats
       - scripts/tests/test_fallback_pipeline.sh
+      - scripts/tests/test_release_strict_draft_recovery.sh
+      - schemas/fallback-details.json
       - tests/integration/test_commands.bats
       - .github/workflows/release-regression.yml
 permissions:
@@ -173,6 +175,47 @@ jobs:
           timeout 120 bash scripts/tests/test_sbom_batch.sh
           timeout 120 bash scripts/tests/test_sbom_publish.sh
           test -z "$(git status --porcelain)"
+  fallback-dispatch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [recovery, uncertain, disabled, draft, guard, fresh]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install signed fallback handoff dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends git jq python3 python3-jsonschema minisign shellcheck curl util-linux coreutils procps
+          mkdir -p "$RUNNER_TEMP/dsr-test-bin" "$RUNNER_TEMP/fallback-dispatch-evidence"
+          GOBIN="$RUNNER_TEMP/dsr-test-bin" go install github.com/mikefarah/yq/v4@v4.47.1
+          echo "$RUNNER_TEMP/dsr-test-bin" >> "$GITHUB_PATH"
+          git rev-parse HEAD > "$RUNNER_TEMP/fallback-dispatch-evidence/head.txt"
+      - name: Verify recovered publication and retained downstream delivery
+        shell: bash
+        env:
+          DSR_TEST_STRICT_FALLBACK_DISPATCH_ONLY: '1'
+          DSR_TEST_STRICT_FALLBACK_DISPATCH_CASE: ${{ matrix.scenario }}
+        run: |
+          set -euo pipefail
+          bash -n dsr
+          bash -n scripts/tests/test_release_strict_draft_recovery.sh
+          shellcheck -S warning scripts/tests/test_release_strict_draft_recovery.sh
+          timeout 120 bash scripts/tests/test_release_strict_draft_recovery.sh 2>&1 | tee "$RUNNER_TEMP/fallback-dispatch-evidence/result.log"
+          test -z "$(git status --porcelain)"
+      - name: Retain fallback handoff validation evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: fallback-dispatch-${{ matrix.scenario }}
+          path: ${{ runner.temp }}/fallback-dispatch-evidence
+          retention-days: 7
+          if-no-files-found: error
   draft-custody:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
