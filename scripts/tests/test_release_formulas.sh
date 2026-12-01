@@ -25,6 +25,7 @@ nonzero() { [[ "$1" -ne 0 ]]; }
 json_is() { jq -e "$2" "$1" >/dev/null; }
 log_info() { printf 'INFO %s\n' "$*" >&2; }
 log_error() { printf 'ERROR %s\n' "$*" >&2; }
+log_warn() { printf 'WARN %s\n' "$*" >&2; }
 json_envelope() { jq -nc --arg command "$1" --arg status "$2" --argjson code "$3" --argjson details "$4" \
     '{command:$command,status:$status,exit_code:$code,details:$details}'; }
 
@@ -687,7 +688,151 @@ RUBY
         '(.urls | map(split("/")[-1]) | sort) == ["tool-1.0.1-arm64.dmg","tool-1.0.1.dmg"]'
 }
 
+formula_delivery_seed() {
+    seed "$1" || return 1
+    ACT_REPOS_DIR="$CASE/config/repos.d" DSR_CONFIG_FILE="$CASE/config/selected.yaml"
+    mkdir -p "$ACT_REPOS_DIR" || return 1
+    printf 'formulas:\n  managers: [%s]\n  homebrew_tap: owner/homebrew-tap\n  scoop_bucket: owner/scoop-bucket\n' \
+        "${2:-scoop}" > "$DSR_CONFIG_FILE"
+}
+
+formula_delivery_scoop_cases() {
+    local ACT_REPOS_DIR DSR_CONFIG_FILE plan before after status value
+    formula_delivery_seed delivery-scoop || return 1
+    plan=$(_formulas_delivery_plan tool) || return 1
+    printf '%s\n' "$plan" > "$CASE/selection.json"
+    check 'delivery uses the explicitly selected configuration file' json_is "$CASE/selection.json" \
+        '.managers==["scoop"] and .scoop_bucket=="owner/scoop-bucket" and .package_name=="tool"'
+    check 'planning does not observe or modify package repositories' test ! -s "$GIT_CALLS"
+    check 'planning does not require a published release' test ! -s "$API_CALLS"
+    # Frozen arguments must survive both route and manager changes while a
+    # build runs; the only Git push below targets the originally selected repo.
+    printf 'formulas: {managers: [homebrew], scoop_bucket: other/unselected}\n' > "$DSR_CONFIG_FILE"
+    before=$(remote_sha homebrew)
+    _formulas_deliver_release tool 1.0.1 owner/tool 9 "$SHA" "$plan" \
+        > "$CASE/delivery.json" 2> "$CASE/delivery.log" || return 1
+    check 'delivery pushes the frozen Scoop selection with a bound receipt' json_is "$CASE/delivery.json" \
+        '.status=="completed" and .exit_code==0 and .result.scoop.status=="pushed" and
+         .result.homebrew.status=="skipped" and .release.repo=="owner/tool" and .release.id==9'
+    check 'configuration drift cannot add a Homebrew push' equal "$(remote_sha homebrew)" "$before"
+    check 'retry command retains explicit publication and manager identity' json_is "$CASE/delivery.json" \
+        '(.recovery_command | contains("--expected-repo owner/tool") and contains("--expected-release-id 9") and
+            contains("--expected-sha") and contains("--skip-homebrew") and contains("--scoop-bucket owner/scoop-bucket"))'
+    after=$(remote_sha scoop)
+    _formulas_deliver_release tool 1.0.1 owner/tool 9 "$SHA" "$plan" \
+        > "$CASE/retry.json" 2> "$CASE/retry.log" || return 1
+    check 'accepted delivery retry observes unchanged remote recipes' json_is "$CASE/retry.json" \
+        '.status=="completed" and .result.scoop.status=="unchanged"'
+    check 'accepted delivery retry makes no duplicate commit or push' equal "$(remote_sha scoop)" "$after"
+    check 'only the first accepted push was attempted' equal "$(grep -c ' push ' "$GIT_CALLS")" 1
+
+    for value in repo release sha; do
+        formula_delivery_seed "delivery-binding-$value" || return 1
+        local bound_repo=owner/tool bound_id=9 bound_sha="$SHA"
+        case "$value" in repo) bound_repo=other/tool ;; release) bound_id=10 ;; sha) bound_sha=ffffffffffffffffffffffffffffffffffffffff ;; esac
+        invoke false --skip-homebrew --push --expected-repo "$bound_repo" \
+            --expected-release-id "$bound_id" --expected-sha "$bound_sha"
+        check "$value identity drift blocks the standalone retry" equal "$RESULT" 7
+        check "$value identity drift stops before cloning or writing recipes" test ! -s "$GIT_CALLS"
+    done
+    for value in '--expected-repo owner/tool' '--expected-release-id 9' '--expected-sha short' \
+        '--expected-repo owner/tool --expected-release-id 0 --expected-sha 0123456789abcdef0123456789abcdef01234567' \
+        '--expected-repo owner/tool --expected-release-id 9007199254740992 --expected-sha 0123456789abcdef0123456789abcdef01234567'; do
+        # These fixtures contain CLI words only, never executable shell data.
+        # shellcheck disable=SC2086
+        invoke false --skip-homebrew $value
+        check "invalid publication binding is refused: $value" equal "$RESULT" 4
+    done
+
+    formula_delivery_seed delivery-invalid-plan || return 1
+    for value in '[]' '[scoop, scoop]' '[other]' 'scoop' 'null'; do
+        printf 'formulas: {managers: %s}\n' "$value" > "$ACT_REPOS_DIR/tool.yaml"
+        status=0
+        _formulas_delivery_plan tool > "$CASE/invalid-plan.json" 2> "$CASE/invalid-plan.log" || status=$?
+        check "invalid manager selection cannot inherit another route: $value" equal "$status" 4
+    done
+    printf 'formulas: {managers: [scoop], package_name: ee}\n' > "$ACT_REPOS_DIR/tool.yaml"
+    _formulas_delivery_plan tool > "$CASE/tool-plan.json" || return 1
+    check 'tool manager selection and package name override the global defaults' json_is "$CASE/tool-plan.json" \
+        '.managers==["scoop"] and .package_name=="ee"'
+}
+
+formula_delivery_dual_cases() {
+    local ACT_REPOS_DIR DSR_CONFIG_FILE plan before_brew before_scoop pushed_brew pushes
+    formula_delivery_seed delivery-partial 'homebrew, scoop' || return 1
+    plan=$(_formulas_delivery_plan tool) || return 1
+    before_brew=$(remote_sha homebrew); before_scoop=$(remote_sha scoop)
+    SCENARIO=push-fails
+    _formulas_deliver_release tool 1.0.1 owner/tool 9 "$SHA" "$plan" \
+        > "$CASE/partial.json" 2> "$CASE/partial.log" || return 1
+    pushed_brew=$(remote_sha homebrew)
+    check 'one rejected manager is a distinct partial delivery result' json_is "$CASE/partial.json" \
+        '.status=="partial" and .exit_code==1 and .result.homebrew.status=="pushed" and .result.scoop.status=="push_failed"'
+    check 'successful Homebrew delivery remains published' test "$pushed_brew" != "$before_brew"
+    check 'rejected Scoop delivery preserves its original remote branch' equal "$(remote_sha scoop)" "$before_scoop"
+    pushes=$(grep -c ' push ' "$GIT_CALLS")
+    SCENARIO=healthy
+    _formulas_deliver_release tool 1.0.1 owner/tool 9 "$SHA" "$plan" \
+        > "$CASE/retry.json" 2> "$CASE/retry.log" || return 1
+    check 'explicit retry completes only the remaining manager' json_is "$CASE/retry.json" \
+        '.status=="completed" and .result.homebrew.status=="unchanged" and .result.scoop.status=="pushed"'
+    check 'retry preserves the accepted Homebrew commit' equal "$(remote_sha homebrew)" "$pushed_brew"
+    check 'retry issues exactly one remaining push' equal "$(grep -c ' push ' "$GIT_CALLS")" "$((pushes + 1))"
+
+    formula_delivery_seed delivery-interrupted 'homebrew, scoop' || return 1
+    plan=$(_formulas_delivery_plan tool) || return 1
+    before_scoop=$(remote_sha scoop)
+    FORMULA_INTERRUPT_STAGE=homebrew-push-accepted FORMULA_INTERRUPT_CODE=130
+    _formulas_deliver_release tool 1.0.1 owner/tool 9 "$SHA" "$plan" \
+        > "$CASE/interrupted.json" 2> "$CASE/interrupted.log" || return 1
+    check 'interrupted accepted push is retained without advancing another manager' json_is "$CASE/interrupted.json" \
+        '.status=="interrupted" and .exit_code==5 and .result.operation_exit_code==130 and
+         .result.homebrew.push_outcome=="uncertain" and .result.scoop.status=="not_attempted"'
+    check 'interrupted push stops before Scoop mutation' equal "$(remote_sha scoop)" "$before_scoop"
+    FORMULA_INTERRUPT_STAGE=''
+    _formulas_deliver_release tool 1.0.1 owner/tool 9 "$SHA" "$plan" \
+        > "$CASE/retry.json" 2> "$CASE/retry.log" || return 1
+    check 'interrupted accepted push reconciles on a new explicit invocation' json_is "$CASE/retry.json" \
+        '.status=="completed" and .result.homebrew.status=="unchanged" and .result.scoop.status=="pushed"'
+}
+
+formula_delivery_argument_admission_cases() {
+    local ACT_REPOS_DIR DSR_CONFIG_FILE plan fault
+    for fault in 130 5; do
+        formula_delivery_seed "delivery-parser-$fault" || return 1
+        plan=$(_formulas_delivery_plan tool) || return 1
+        (
+            jq() {
+                if [[ "$*" == *'.package_name,.homebrew_kind'* ]]; then
+                    printf 'selection\n' >> "$CASE/parser-fault"
+                    # Emit the entire valid row before failing: a reader
+                    # must honor the producer status, not just useful stdout.
+                    command jq "$@" || return $?
+                    if [[ "$fault" == 130 ]]; then bash -c 'kill -INT "$$"'; return $?; fi
+                    return "$fault"
+                fi
+                command jq "$@"
+            }
+            _formulas_deliver_release tool 1.0.1 owner/tool 9 "$SHA" "$plan" \
+                > "$CASE/delivery.json" 2> "$CASE/delivery.log"
+        ) || return 1
+        check "parser $fault exercised the actual selection boundary" test -s "$CASE/parser-fault"
+        check "parser $fault blocks all package clone/commit/push operations" test ! -s "$GIT_CALLS"
+        check "parser $fault blocks even release API reads" test ! -s "$API_CALLS"
+        if [[ "$fault" == 130 ]]; then
+            check 'signal after a complete selection row remains terminal' json_is "$CASE/delivery.json" \
+                '.status=="interrupted" and .exit_code==5 and .result.operation_exit_code==130'
+        else
+            check 'ordinary jq error is a failed delivery selection' json_is "$CASE/delivery.json" \
+                '.status=="failed" and .exit_code==4 and .result.operation_exit_code==5'
+        fi
+    done
+}
+
 case "${FORMULAS_TEST_SCOPE:-all}" in
+    delivery-parser) formula_delivery_argument_admission_cases || exit 1; printf '\nResults: %s passed, %s failed\n' "$PASS" "$FAIL"; [[ "$FAIL" -eq 0 ]]; exit $? ;;
+    delivery-scoop) formula_delivery_scoop_cases || exit 1; printf '\nResults: %s passed, %s failed\n' "$PASS" "$FAIL"; [[ "$FAIL" -eq 0 ]]; exit $? ;;
+    delivery) formula_delivery_scoop_cases && formula_delivery_dual_cases || exit 1; printf '\nResults: %s passed, %s failed\n' "$PASS" "$FAIL"; [[ "$FAIL" -eq 0 ]]; exit $? ;;
     arch-casks) formula_arch_cask_cases || exit 1; printf '\nResults: %s passed, %s failed\n' "$PASS" "$FAIL"; [[ "$FAIL" -eq 0 ]]; exit $? ;;
     homebrew-casks) formula_cask_cases || exit 1; printf '\nResults: %s passed, %s failed\n' "$PASS" "$FAIL"; [[ "$FAIL" -eq 0 ]]; exit $? ;;
     release-companion) formula_companion_cases || exit 1; printf '\nResults: %s passed, %s failed\n' "$PASS" "$FAIL"; [[ "$FAIL" -eq 0 ]]; exit $? ;;
@@ -940,6 +1085,9 @@ formula_partial_inventory_cases || exit 1
 formula_companion_cases || exit 1
 formula_cask_cases || exit 1
 formula_arch_cask_cases || exit 1
+formula_delivery_scoop_cases || exit 1
+formula_delivery_dual_cases || exit 1
+formula_delivery_argument_admission_cases || exit 1
 
 printf '\nResults: %s passed, %s failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

@@ -224,6 +224,9 @@ elif endpoint=='repos/owner/app/git/ref/tags/v1.2.3':
     stop_boundary('tag')
     moved=control.get('tag_drift_always') or (control.get('tag_drift_after_publish') and not r['draft'])
     print(json.dumps({'object':{'type':'commit','sha':'f'*40 if moved else os.environ['SOURCE_SHA']}}))
+elif endpoint=='repos/owner/app/releases/tags/v1.2.3':
+    if control.get('absent'):sys.exit(8)
+    print(json.dumps(r))
 elif endpoint=='repos/owner/app/releases/9':
     pending=list((c/'state/releases').glob('app-v1.2.3-finalization-pending.*'))
     if '--method' not in args and pending:
@@ -292,6 +295,10 @@ elif endpoint=='repos/owner/app/releases/9':
     if control.get('embedded_fault')=='malformed' and observed['assets']:
         observed['assets'][0]=dict(observed['assets'][0],size='invalid')
     print(json.dumps(observed))
+elif endpoint.startswith('repos/owner/app/releases/assets/'):
+    selected=[a for a in r['assets'] if str(a['id'])==endpoint.rsplit('/',1)[1]]
+    if len(selected)!=1:sys.exit(89)
+    print(json.dumps(selected[0]))
 elif endpoint.startswith('repos/owner/app/releases/9/assets?'):
     stop_boundary('inventory')
     page=int(endpoint.rsplit('page=',1)[1]);assets=list(r['assets'])
@@ -330,6 +337,7 @@ source "$ROOT/src/artifact_naming.sh"
 source "$ROOT/src/sbom.sh"
 source "$ROOT/src/upgrade_verify.sh"
 source "$ROOT/src/dispatch.sh"
+source "$ROOT/src/release_formulas.sh"
 source "$FUNCTIONS"
 export DSR_CHECKER_SECRET_PROBE='must not reach the downstream process'
 dsr_checker_injected_function() { return 42; }
@@ -352,6 +360,21 @@ if [[ "${STRICT_TEST_DISPATCH:-false}" != true ]]; then
     _dispatch_load_config() { printf 'false\tdsr_release\t\n'; }
 fi
 _dp_http() { python3 "$CASE/api.py" dispatch-boundary "$@"; }
+if [[ "${STRICT_TEST_FORMULAS:-false}" == true ]]; then
+    git() {
+        local arg operation=''; local -a args=()
+        for arg in "$@"; do
+            case "$arg" in
+                https://github.com/owner/scoop-bucket.git) arg="$CASE/scoop.git" ;;
+                clone|commit|push) operation="$arg" ;;
+            esac
+            args+=("$arg")
+        done
+        [[ -z "$operation" ]] || printf '%s\n' "$operation" >> "$CASE/formula-git-calls"
+        if [[ "$operation" == push && "${STRICT_TEST_FORMULA_PUSH:-}" == reject ]]; then return 1; fi
+        command git "${args[@]}"
+    }
+fi
 gh_check() { return 0; }
 gh_check_token() { return 0; }
 gh_api() {
@@ -1117,7 +1140,7 @@ def test_strict_publication_interruptions():
 
 def test_fallback_recovery(pagination_only=False, prerelease_only=False, interruption_only=False,
                            caller_interruption_only=False, draft_only=False, upgrade_only=False,
-                           dispatch_only=False):
+                           dispatch_only=False, formulas_only=False):
     run_id='11111111-1111-4111-8111-111111111111'
     missing='payload.tar.gz.sha256'
 
@@ -1177,6 +1200,60 @@ def test_fallback_recovery(pagination_only=False, prerelease_only=False, interru
               len([row for row in rows if '--post' in row])==1 and
               json.loads((c/'remote.json').read_text())['draft'] is True)
         return c,env,output,details['publication_recovery']
+
+    if formulas_only:
+        c,env,output=prepare('formulas-recovery',{'fail_upload_name':missing})
+        (c/'config/config.yaml').write_text(json.dumps({'formulas':{
+            'managers':['scoop'],'scoop_bucket':'owner/scoop-bucket'}}))
+        package=c/'scoop-source';(package/'bucket').mkdir(parents=True)
+        (package/'bucket/app.json').write_text(json.dumps({'version':'1.2.2',
+            'url':'https://github.com/owner/app/releases/download/v1.2.2/payload.tar.gz','hash':'old'}))
+        for args in [['init','-q','-b','main'],['config','user.name','DSR fixture'],
+                     ['config','user.email','dsr@example.invalid'],['add','.'],['commit','-qm','old package']]:
+            subprocess.run(['git','-C',str(package)]+args,check=True)
+        subprocess.run(['git','clone','-q','--bare',str(package),str(c/'scoop.git')],check=True)
+        env.update(STRICT_TEST_FORMULAS='true',DSR_GH_TOKEN='fixture-formulas-token',
+            DSR_CONFIG_FILE=str(c/'config/config.yaml'),GIT_AUTHOR_NAME='DSR fixture',
+            GIT_AUTHOR_EMAIL='dsr@example.invalid',GIT_COMMITTER_NAME='DSR fixture',
+            GIT_COMMITTER_EMAIL='dsr@example.invalid',GIT_CONFIG_NOSYSTEM='1',GIT_CONFIG_GLOBAL='/dev/null')
+        original_package=subprocess.check_output(['git','--git-dir',str(c/'scoop.git'),'rev-parse','main'],text=True).strip()
+        initial,_=invoke_fallback(c,env,output,extra=['--update-formulas'])
+        check('strict failed publication never invokes formula Git',
+              initial.returncode!=0 and not (c/'formula-git-calls').exists())
+        recovery=json.loads(initial.stdout)['details']['publication_recovery']
+        response=Path(recovery['create_response']);original=response.read_bytes();inode=response.stat().st_ino
+        (c/'control.json').write_text('{}')
+        env['STRICT_TEST_FORMULA_PUSH']='reject'
+        result,rows=invoke_fallback(c,env,output,True,extra=['--update-formulas'])
+        details=json.loads(result.stdout)['details'];report=details.get('formulas',{})
+        check('strict finalizer success reaches formula delivery with independent failure',
+              result.returncode==0 and details['phases']['release']=='success' and
+              report.get('status')=='failed' and report.get('exit_code')==1 and
+              report.get('release')=={'repo':'owner/app','tag':'v1.2.3','id':9,'git_sha':env['SOURCE_SHA']})
+        check('strict recovery uploads only the missing asset and preserves original custody',
+              [row[2] for row in rows if row[0]=='upload-boundary']==[missing] and
+              not any('--post' in row for row in rows) and response.read_bytes()==original and
+              response.stat().st_ino==inode and (c/'build-calls').read_text().splitlines().count('build')==1)
+        validator=Draft202012Validator(json.loads((root/'schemas/fallback-details.json').read_text()))
+        check('strict formula failure retains typed fallback output and confirmed publication',
+              not list(validator.iter_errors(details)) and details['release']['draft'] is False)
+        check('rejected formula push leaves package repository unchanged',
+              subprocess.check_output(['git','--git-dir',str(c/'scoop.git'),'rev-parse','main'],text=True).strip()==original_package)
+        env['STRICT_TEST_FORMULA_PUSH']='success'
+        resumed,rows=invoke_fallback(c,env,output,True,extra=['--update-formulas'],label='formula-resumed')
+        report=json.loads(resumed.stdout)['details']['formulas']
+        published=json.loads(subprocess.check_output(['git','--git-dir',str(c/'scoop.git'),'show','main:bucket/app.json'],text=True))
+        check('strict delivery retry completes the actual recipe without rebuilding or republishing',
+              resumed.returncode==0 and report['status']=='completed' and report['result']['scoop']['status']=='pushed' and
+              not mutations(rows) and (c/'build-calls').read_text().splitlines().count('build')==1 and
+              published['version']=='1.2.3' and published['hash']==hashlib.sha256((output/'payload.tar.gz').read_bytes()).hexdigest())
+        before=(c/'formula-git-calls').read_text().splitlines().count('push')
+        repeated,rows=invoke_fallback(c,env,output,True,extra=['--update-formulas'],label='formula-repeated')
+        report=json.loads(repeated.stdout)['details']['formulas']
+        check('strict completed delivery retry adds no duplicate push or publication',
+              repeated.returncode==0 and report['status']=='completed' and report['result']['scoop']['status']=='unchanged' and
+              not mutations(rows) and (c/'formula-git-calls').read_text().splitlines().count('push')==before)
+        return
 
     if dispatch_only:
         selected=os.environ.get('DSR_TEST_STRICT_FALLBACK_DISPATCH_CASE','all')
@@ -2498,6 +2575,11 @@ if os.environ.get('DSR_TEST_STRICT_FALLBACK_DISPATCH_ONLY')=='1':
     print(json.dumps({'checks':checks,'passed':True,'fixtures':str(work)}),flush=True)
     raise SystemExit(0)
 
+if os.environ.get('DSR_TEST_STRICT_FALLBACK_FORMULAS_ONLY')=='1':
+    test_fallback_recovery(formulas_only=True)
+    print(json.dumps({'checks':checks,'passed':True,'fixtures':str(work)}),flush=True)
+    raise SystemExit(0)
+
 if os.environ.get('DSR_TEST_FALLBACK_CALLER_INTERRUPTION_ONLY')=='1':
     test_fallback_recovery(caller_interruption_only=True)
     print(json.dumps({'checks':checks,'passed':True,'fixtures':str(work)}),flush=True)
@@ -2805,6 +2887,7 @@ test_fallback_recovery(prerelease_only=True)
 test_fallback_recovery(draft_only=True)
 test_fallback_recovery(upgrade_only=True)
 test_fallback_recovery(dispatch_only=True)
+test_fallback_recovery(formulas_only=True)
 test_strict_upload_interruptions()
 test_strict_creation_interruptions()
 test_strict_publication_interruptions()

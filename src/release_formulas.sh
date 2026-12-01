@@ -569,15 +569,149 @@ _formulas_revalidate() {
     done < "$plan.assets"
 }
 
+# Resolve opt-in delivery before a long build or publication. Pass every
+# selected value back to the existing command explicitly, so later config
+# edits cannot change the package, manager set, or destination repositories.
+_formulas_delivery_plan() {
+    local tool="$1" global_formulas=null tool_formulas=null plan dependency homebrew_selected
+    local global_file="${DSR_CONFIG_FILE:-${DSR_CONFIG_DIR:-$HOME/.config/dsr}/config.yaml}"
+    local tool_file="${ACT_REPOS_DIR:-${DSR_CONFIG_DIR:-$HOME/.config/dsr}/repos.d}/$tool.yaml"
+    for dependency in jq yq git base64; do
+        command -v "$dependency" >/dev/null || { log_error "Missing formula delivery dependency: $dependency"; return 3; }
+    done
+    if [[ -f "$global_file" ]]; then
+        global_formulas=$(yq -o=json -I=0 '.formulas' "$global_file") || return 4
+    fi
+    if [[ -f "$tool_file" ]]; then
+        tool_formulas=$(yq -o=json -I=0 '.formulas' "$tool_file") || return 4
+    fi
+    if ! plan=$(jq -nc --arg tool "$tool" --argjson global "$global_formulas" --argjson recipe "$tool_formulas" '
+        def object: if . == null then {} elif type == "object" then . else error("formulas must be an object") end;
+        def repo: type == "string" and test("\\A[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\\z");
+        ($global | object) as $global | ($recipe | object) as $recipe |
+        (if $recipe | has("managers") then $recipe.managers
+         elif $global | has("managers") then $global.managers
+         else ["homebrew", "scoop"] end) as $managers |
+        {tool:$tool,
+         managers:$managers,
+         package_name:(if $recipe | has("package_name") then $recipe.package_name else $tool end),
+         homebrew_kind:(if $recipe | has("homebrew_kind") then $recipe.homebrew_kind else "formula" end),
+         homebrew_tap:(if $global.homebrew_tap == null or $global.homebrew_tap == "" then "Dicklesworthstone/homebrew-tap" else $global.homebrew_tap end),
+         scoop_bucket:(if $global.scoop_bucket == null or $global.scoop_bucket == "" then "Dicklesworthstone/scoop-bucket" else $global.scoop_bucket end)} |
+        if (.managers | type == "array" and length > 0 and (unique | length) == length and
+                all(.[]; . == "homebrew" or . == "scoop")) and
+           (.package_name | type == "string" and test("\\A[A-Za-z0-9][A-Za-z0-9._-]*\\z")) and
+           (.homebrew_kind | . == "formula" or . == "cask" or . == "both") and
+           (.homebrew_tap | repo) and (.scoop_bucket | repo)
+        then . else error("invalid formula delivery selection") end'); then
+        log_error "Invalid formulas configuration for $tool"
+        return 4
+    fi
+    homebrew_selected=$(jq -er '.managers | index("homebrew") != null | tostring' <<< "$plan") || return 4
+    if [[ "$homebrew_selected" == true ]] && ! command -v ruby >/dev/null; then
+        log_error "Ruby is required to safely parse Homebrew formulas"
+        return 3
+    fi
+    printf '%s\n' "$plan"
+}
+
+# Publication and downstream delivery have independent outcomes. A failed
+# push never makes the caller rebuild or republish a successful release. The
+# bound standalone retry re-reads real remote Git history: accepted commits
+# are unchanged, while an unfinished manager gets its remaining update.
+_formulas_deliver_release() {
+    local tool="$1" version="$2" repo="$3" release_id="$4" sha="$5" plan="$6"
+    local package kind tap bucket result="" code=0 status=failed recovery="" arg
+    local selection="" selection_status=0 homebrew_selected scoop_selected overall="" receipt_status=0
+    if [[ ! "$repo" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$ ||
+          ! "$sha" =~ ^[0-9a-f]{40}$ || "$sha" == 0000000000000000000000000000000000000000 ||
+          ! "$release_id" =~ ^[1-9][0-9]{0,15}$ ]] || ((release_id > 9007199254740991)); then
+        log_warn "Release is published; formula delivery requires its original repository, release ID and source commit"
+        jq -nc --argjson plan "$plan" '{status:"failed",exit_code:4,plan:$plan,
+            error:"Missing original publication identity; formula delivery was not attempted",result:null,recovery_command:null}'
+        return $?
+    fi
+    # A producer can emit a complete-looking row before it dies. Capture one
+    # checked selection, including both manager decisions, before any Git or
+    # API operation. A parser error cannot become an implicit manager opt-out.
+    selection=$(jq -ers --arg tool "$tool" '
+        def repo: type == "string" and test("\\A[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\\z");
+        if length == 1 and (.[0] | .tool == $tool and
+            (.package_name | type == "string" and test("\\A[A-Za-z0-9][A-Za-z0-9._-]*\\z")) and
+            (.homebrew_kind | . == "formula" or . == "cask" or . == "both") and
+            (.homebrew_tap | repo) and (.scoop_bucket | repo) and
+            (.managers | type == "array" and length > 0 and (unique | length) == length and
+                all(.[]; . == "homebrew" or . == "scoop")))
+        then .[0] | [.package_name,.homebrew_kind,.homebrew_tap,.scoop_bucket,
+            (.managers | index("homebrew") != null | tostring),
+            (.managers | index("scoop") != null | tostring)] | @tsv
+        else error("invalid frozen formula delivery selection") end' <<< "$plan") || selection_status=$?
+    if ((selection_status == 0)); then
+        IFS=$'\t' read -r package kind tap bucket homebrew_selected scoop_selected \
+            <<< "$selection" || selection_status=$?
+    fi
+    if ((selection_status != 0)); then
+        code=4
+        if ((selection_status == 124 || selection_status == 125 || selection_status >= 129)); then
+            code=5; status=interrupted
+        fi
+        log_warn "Release is published; formula delivery selection did not complete (exit $selection_status)"
+        jq -nc --arg status "$status" --argjson code "$code" --argjson operation "$selection_status" \
+            --argjson plan "$plan" '{status:$status,exit_code:$code,plan:$plan,recovery_command:null,
+                result:{error:"Formula delivery selection did not complete; no package operation was attempted",
+                    operation_exit_code:$operation}}'
+        return $?
+    fi
+    local -a args=("$tool" "$version" --push --package-name "$package" --homebrew-kind "$kind"
+        --homebrew-tap "$tap" --scoop-bucket "$bucket"
+        --expected-repo "$repo" --expected-release-id "$release_id" --expected-sha "$sha")
+    [[ "$homebrew_selected" == true ]] || args+=(--skip-homebrew)
+    [[ "$scoop_selected" == true ]] || args+=(--skip-scoop)
+    recovery='dsr release formulas'
+    for arg in "${args[@]}"; do printf -v arg '%q' "$arg"; recovery+=" $arg"; done
+    result=$(DRY_RUN=false JSON_MODE=true cmd_release_formulas "${args[@]}") || code=$?
+    overall=$(jq -ers --argjson code "$code" --arg tool "$tool" --arg repo "$repo" \
+        --arg tag "v${version#v}" --arg sha "$sha" --argjson id "$release_id" '
+        select(length == 1 and (.[0] | .command == "release-formulas" and .exit_code == $code and
+            (.details | type == "object") and
+            (if $code == 0 then .status == "success" and .details.tool == $tool and
+                .details.repo == $repo and .details.tag == $tag and .details.release_id == $id and
+                .details.git_sha == $sha and .details.dry_run == false
+             else .status == "error" or .status == "partial" end))) | .[0].status
+    ' <<< "$result" 2>/dev/null) || receipt_status=$?
+    if ((receipt_status != 0)); then
+        if ((receipt_status == 124 || receipt_status == 125 || receipt_status >= 129)); then code=5; fi
+        ((code != 0)) || code=4
+        result=$(jq -nc --argjson operation "$receipt_status" \
+            '{details:{error:"Formula delivery did not return a valid bound receipt",operation_exit_code:$operation}}') || return 4
+    fi
+    if ((code == 0)); then status=completed
+    elif _gh_operation_interrupted "$code"; then status=interrupted
+    elif [[ "$overall" == partial ]]; then status=partial; fi
+    if ((code == 0)); then
+        log_info "Package manager delivery completed for $tool v${version#v}"
+    else
+        log_warn "Release publication succeeded; package manager delivery is $status (exit $code)"
+        log_info "Retry package manager delivery without rebuilding or republishing: $recovery"
+    fi
+    jq -nc --arg status "$status" --argjson code "$code" --argjson plan "$plan" \
+        --arg recovery "$recovery" --arg repo "$repo" --arg tag "v${version#v}" \
+        --argjson id "$release_id" --arg sha "$sha" --slurpfile result /dev/fd/3 '
+        {status:$status,exit_code:$code,plan:$plan,
+         release:{repo:$repo,tag:$tag,id:$id,git_sha:$sha},
+         result:$result[0].details,recovery_command:$recovery}' 3<<< "$result"
+}
+
 cmd_release_formulas() (
     local tool_name="" version="" package_name="" homebrew_tap="" scoop_bucket=""
     local homebrew_kind=""
+    local expected_repo="" expected_release_id="" expected_sha=""
     local skip_homebrew=false skip_scoop=false push_changes=false
     local dry_run="${DRY_RUN:-false}" start_time
     start_time=$(date +%s)
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --tool|-t|--version|-V|--package-name|--homebrew-kind|--homebrew-tap|--scoop-bucket)
+            --tool|-t|--version|-V|--package-name|--homebrew-kind|--homebrew-tap|--scoop-bucket|--expected-repo|--expected-release-id|--expected-sha)
                 if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
                     _formulas_error 4 "Missing value for $1"; return 4
                 fi
@@ -588,6 +722,9 @@ cmd_release_formulas() (
                     --homebrew-kind) homebrew_kind="$2" ;;
                     --homebrew-tap) homebrew_tap="$2" ;;
                     --scoop-bucket) scoop_bucket="$2" ;;
+                    --expected-repo) expected_repo="$2" ;;
+                    --expected-release-id) expected_release_id="$2" ;;
+                    --expected-sha) expected_sha="$2" ;;
                 esac
                 shift 2 ;;
             --skip-homebrew) skip_homebrew=true; shift ;;
@@ -610,6 +747,9 @@ OPTIONS:
     --skip-homebrew            Update Scoop only
     --skip-scoop               Update Homebrew only
     --push                     Push verified commits to the cloned branches
+    --expected-repo <repo>      Bind a delivery retry to its original repository
+    --expected-release-id <id>  Bind it to the original published release ID
+    --expected-sha <sha>        Bind it to the original source commit
 
 Global --dry-run validates recipes and downloads without commits or pushes.
 Every configured download must resolve to its exact release asset; bytes,
@@ -621,6 +761,9 @@ then to the tool key. It selects only the recipe filenames. Release assets
 must still belong to the tool's configured GitHub repository.
 Set formulas.homebrew_kind in the tool recipe to persist the selection.
 Local commits and evidence are retained under XDG state when not a dry run.
+The three --expected-* options must be used together. Release/fallback
+--update-formulas emits a retry command with this original publication binding.
+Retries verify current remote recipes; already accepted updates stay unchanged.
 HELP
                 return 0 ;;
             -*) _formulas_error 4 "Unknown option: $1"; return 4 ;;
@@ -638,6 +781,12 @@ HELP
     fi
     if $skip_homebrew && $skip_scoop; then
         _formulas_error 4 "Both package managers were disabled"; return 4
+    fi
+    if [[ -n "$expected_repo$expected_release_id$expected_sha" ]] && {
+        [[ ! "$expected_repo" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$ ||
+           ! "$expected_sha" =~ ^[0-9a-f]{40}$ || "$expected_sha" == 0000000000000000000000000000000000000000 ||
+           ! "$expected_release_id" =~ ^[1-9][0-9]{0,15}$ ]] || ((expected_release_id > 9007199254740991)); }; then
+        _formulas_error 4 "Expected repository, release ID and full source SHA must be supplied together"; return 4
     fi
     local dependency
     for dependency in jq git base64; do
@@ -686,6 +835,9 @@ HELP
     local repo tag release release_id source_sha config_file status=0
     repo=$(act_get_repo "$tool_name") || return 4
     [[ "$repo" == */* ]] || repo="Dicklesworthstone/$repo"
+    if [[ -n "$expected_repo" && "$repo" != "$expected_repo" ]]; then
+        _formulas_error 7 "Configured repository differs from the original publication"; return 7
+    fi
     tag=$(git_ops_version_to_tag "$version") || return 4
     config_file="${DSR_CONFIG_DIR:-$HOME/.config/dsr}/config.yaml"
     if [[ -z "$homebrew_tap" ]] && command -v yq >/dev/null && [[ -f "$config_file" ]]; then
@@ -712,11 +864,17 @@ HELP
         _formulas_error 7 "Expected a published release with the exact requested tag"; return 7
     fi
     release_id=$(jq -r '.id' <<< "$release") || return 7
+    if [[ -n "$expected_release_id" && "$release_id" != "$expected_release_id" ]]; then
+        _formulas_error 7 "Published release ID differs from the original publication"; return 7
+    fi
     source_sha=$(gh_resolve_tag_sha "$repo" "$tag") || status=$?
     if ((status != 0)); then
         _formulas_operation_error "$status" 7 'Cannot bind release tag'; return $?
     fi
     [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]] || return 7
+    if [[ -n "$expected_sha" && "$source_sha" != "$expected_sha" ]]; then
+        _formulas_error 7 "Release tag differs from the original publication commit"; return 7
+    fi
 
     umask 077
     local work state_root cleanup

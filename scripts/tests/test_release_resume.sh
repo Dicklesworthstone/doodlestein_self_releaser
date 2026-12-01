@@ -21,6 +21,9 @@ source "$PROJECT_ROOT/src/build_state.sh"
 # fixture. Only its HTTP boundary is replaced, alongside release asset uploads.
 # shellcheck source=/dev/null
 source "${DISPATCH_TEST_MODULE:-$PROJECT_ROOT/src/dispatch.sh}"
+# Formula delivery exercises the real renderer, Git clones/commits/pushes and
+# publication binding. Only GitHub HTTP and the clone URL are local fixtures.
+source "$PROJECT_ROOT/src/release_formulas.sh"
 # Load the real command without dispatching the CLI or contacting build hosts.
 # shellcheck source=/dev/null
 source <(awk '/^cmd_release\(\) \{/{copy=1} copy{print} copy && /^\}/{exit}' "${DSR_TEST_COMMAND_FILE:-$PROJECT_ROOT/dsr}")
@@ -311,6 +314,10 @@ gh_api() {
         [[ "$endpoint" == repos/owner/repo/releases/9 ]] || return 8
         if [[ "$data" == '{"draft":false}' ]]; then
             printf 'PUBLISH\n' >> "$CALLS"
+            if [[ "${FORMULAS_MUTATE_CONFIG:-false}" == true ]]; then
+                printf 'formulas: {managers: [homebrew], scoop_bucket: other/unselected}\n' \
+                    > "$DSR_CONFIG_FILE" || return 8
+            fi
             if [[ "${UPGRADE_HOST_DRIFT_ON_PUBLISH:-false}" == true ]]; then
                 printf '{"hosts":{}}\n' > "$DSR_HOSTS_FILE" || return 8
                 printf 'binary_name: changed-after-publication\nupgrade_check_args: [wrong]\n' \
@@ -444,8 +451,12 @@ gh_api() {
         repos/owner/repo/releases/assets/*)
             # Negative-control behavior: old cmd_release deletes valid assets.
             local id="${endpoint##*/}"
-            jq --argjson id "$id" '[.[] | select(.id != $id)]' "$CASE/inventory.json" > "$CASE/inventory.next" &&
-                mv "$CASE/inventory.next" "$CASE/inventory.json"
+            if [[ "$method" == DELETE ]]; then
+                jq --argjson id "$id" '[.[] | select(.id != $id)]' "$CASE/inventory.json" > "$CASE/inventory.next" &&
+                    mv "$CASE/inventory.next" "$CASE/inventory.json"
+            else
+                jq -ce --argjson id "$id" '.[] | select(.id == $id)' "$CASE/inventory.json"
+            fi
             ;;
         *) return 8 ;;
     esac
@@ -2962,6 +2973,121 @@ manifest_source_setup() {
         mv "$CASE/source-manifest" "$CASE/artifacts/tool-v1.2.3-manifest.json"
 }
 
+release_formulas_fixture() {
+    manifest_source_setup "$1" || return 1
+    mkdir -p "$CASE/scoop-source/bucket" || return 1
+    printf 'formulas: {managers: [scoop], scoop_bucket: owner/scoop-bucket}\n' > "$DSR_CONFIG_FILE"
+    printf '%s\n' '{"version":"1.2.2","url":"https://github.com/owner/repo/releases/download/v1.2.2/payload.bin","hash":"old","bin":"payload.bin"}' \
+        > "$CASE/scoop-source/bucket/tool.json"
+    export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=fixture@example.invalid
+    export GIT_COMMITTER_NAME=Fixture GIT_COMMITTER_EMAIL=fixture@example.invalid
+    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+    command git init -q -b main "$CASE/scoop-source" &&
+        command git -C "$CASE/scoop-source" add . &&
+        command git -C "$CASE/scoop-source" commit -qm seed &&
+        command git clone -q --bare "$CASE/scoop-source" "$CASE/scoop.git" || return 1
+    FORMULAS_PUSH_MODE=success FORMULAS_MUTATE_CONFIG=false
+    git() {
+        local arg operation=""; local -a args=()
+        for arg in "$@"; do
+            case "$arg" in
+                https://github.com/owner/scoop-bucket.git) arg="$CASE/scoop.git" ;;
+                https://*) printf 'Unexpected formula repository: %s\n' "$arg" >&2; return 4 ;;
+                clone|commit|push) operation="$arg" ;;
+            esac
+            args+=("$arg")
+        done
+        printf 'FORMULAS-GIT %s\n' "$operation" >> "$CALLS"
+        if [[ "$operation" == push ]]; then
+            [[ "$(jq -r '.draft' "$CASE/release.json")" == false ]] || return 4
+            [[ "$FORMULAS_PUSH_MODE" != reject ]] || return 1
+        fi
+        command git "${args[@]}" || return $?
+        if [[ "$operation" == push && "$FORMULAS_PUSH_MODE" == interrupted ]]; then return 130; fi
+    }
+}
+
+test_release_formulas_publish_and_resume() {
+    release_formulas_fixture formulas_publish || return 1
+    run_release --update-formulas --no-dispatch
+    [[ "$STATUS" == 0 ]] && jq -e '.status=="success" and .details.draft==false and
+        .details.formulas.status=="completed" and .details.formulas.result.scoop.status=="pushed" and
+        .details.formulas.release.id==.details.release_id' "$CASE/stdout" >/dev/null || return 1
+    local published count
+    published=$(command git --git-dir="$CASE/scoop.git" rev-parse main)
+    command git --git-dir="$CASE/scoop.git" show main:bucket/tool.json | \
+        jq -e --arg sha "$(_gh_asset_sha256 "$CASE/artifacts/payload.bin")" \
+            '.version=="1.2.3" and .hash==$sha and (.url | contains("/v1.2.3/"))' >/dev/null || return 1
+    count=$(grep -c '^POST\|^PUBLISH\|^CREATE' "$CALLS")
+    run_release --update-formulas --no-dispatch --resume
+    [[ "$STATUS" == 0 && "$(command git --git-dir="$CASE/scoop.git" rev-parse main)" == "$published" &&
+       "$(grep -c '^POST\|^PUBLISH\|^CREATE' "$CALLS")" == "$count" &&
+       "$(grep -c '^FORMULAS-GIT push$' "$CALLS")" == 1 ]] &&
+        jq -e '.details.formulas.status=="completed" and .details.formulas.result.scoop.status=="unchanged"' \
+            "$CASE/stdout" >/dev/null
+}
+
+test_release_formulas_failure_and_bound_retry() {
+    release_formulas_fixture formulas_retry || return 1
+    FORMULAS_PUSH_MODE=reject
+    run_release --update-formulas --no-dispatch
+    [[ "$STATUS" == 0 ]] && jq -e '.status=="success" and .details.draft==false and
+        .details.formulas.status=="failed" and .details.formulas.exit_code==1 and
+        (.details.formulas.recovery_command | contains("--expected-release-id 9"))' "$CASE/stdout" >/dev/null || return 1
+    local before
+    before=$(grep -c '^POST\|^PUBLISH\|^CREATE' "$CALLS")
+    FORMULAS_PUSH_MODE=success
+    # Run the documented bound standalone retry with the actual command. It
+    # must complete package delivery without calling publication at all.
+    JSON_MODE=true cmd_release_formulas tool 1.2.3 --push --skip-homebrew \
+        --scoop-bucket owner/scoop-bucket --expected-repo owner/repo --expected-release-id 9 \
+        --expected-sha "$STAGED_SOURCE_SHA" > "$CASE/retry.json" 2> "$CASE/retry.log" || return 1
+    [[ "$(grep -c '^POST\|^PUBLISH\|^CREATE' "$CALLS")" == "$before" ]] &&
+        jq -e '.status=="success" and .details.scoop.status=="pushed"' "$CASE/retry.json" >/dev/null
+}
+
+test_release_formulas_frozen_selection() {
+    release_formulas_fixture formulas_frozen || return 1
+    FORMULAS_MUTATE_CONFIG=true
+    run_release --update-formulas --no-dispatch
+    [[ "$STATUS" == 0 ]] && jq -e '.details.formulas.status=="completed" and
+        .details.formulas.plan.managers==["scoop"] and .details.formulas.result.scoop.repo=="owner/scoop-bucket" and
+        .details.formulas.result.homebrew.status=="skipped"' "$CASE/stdout" >/dev/null
+}
+
+test_release_formulas_skips_unpublished_and_unrequested() {
+    local mode
+    for mode in disabled draft failed plan; do
+        release_formulas_fixture "formulas_skip_$mode" || return 1
+        local -a args=(--no-dispatch)
+        [[ "$mode" == disabled ]] || args+=(--update-formulas)
+        case "$mode" in
+            draft) args+=(--draft) ;;
+            failed) PUBLISH_FAIL=true ;;
+            plan) DRY_RUN=true ;;
+        esac
+        run_release "${args[@]}"
+        ! grep -q '^FORMULAS-GIT ' "$CALLS" || return 1
+        case "$mode" in
+            disabled) [[ "$STATUS" == 0 ]] && jq -e '.status=="success" and (.details | has("formulas") | not)' "$CASE/stdout" >/dev/null || return 1 ;;
+            draft) [[ "$STATUS" == 0 ]] && jq -e '.details.formulas.reason=="draft"' "$CASE/stdout" >/dev/null || return 1 ;;
+            failed) [[ "$STATUS" != 0 ]] && jq -e '.details.formulas.status=="skipped"' "$CASE/stdout" >/dev/null || return 1 ;;
+            plan) [[ "$STATUS" == 0 ]] && jq -e '.status=="dry_run" and .details.formulas.status=="planned" and
+                .details.formulas.plan.managers==["scoop"]' "$CASE/stdout" >/dev/null || return 1 ;;
+        esac
+    done
+}
+
+test_release_formulas_interruption_stops_optional_checks() {
+    release_formulas_fixture formulas_interrupted || return 1
+    FORMULAS_PUSH_MODE=interrupted
+    run_release --update-formulas --verify-upgrade --no-dispatch
+    [[ "$STATUS" == 0 ]] && ! grep -q '^UPGRADE' "$CALLS" &&
+        jq -e '.status=="success" and .details.draft==false and .details.formulas.status=="interrupted" and
+            .details.formulas.result.operation_exit_code==130 and
+            .details.upgrade_verification.reason=="formula_delivery_interrupted"' "$CASE/stdout" >/dev/null
+}
+
 test_manifest_source_without_checkout_pins_creation_and_dispatch() {
     manifest_source_setup source_no_checkout || return 1
     run_release
@@ -4807,7 +4933,10 @@ test_sbom_missing_aggregate_blocks_publication() {
         jq -e '.draft==true' "$CASE/release.json" >/dev/null
 }
 
-for test in test_release_auth_cancellation_never_falls_back_or_publishes \
+for test in test_release_formulas_publish_and_resume test_release_formulas_failure_and_bound_retry \
+    test_release_formulas_frozen_selection test_release_formulas_skips_unpublished_and_unrequested \
+    test_release_formulas_interruption_stops_optional_checks \
+    test_release_auth_cancellation_never_falls_back_or_publishes \
     test_release_auth_token_fallback_preserves_cancellation test_release_auth_deadlines_never_publish \
     test_release_auth_invalid_deadline_never_launches_credentials \
     test_release_auth_refusal_never_tries_another_transport \

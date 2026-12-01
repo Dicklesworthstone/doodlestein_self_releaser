@@ -1146,6 +1146,63 @@ saved handoff with the `outbox_file` path from release JSON, without uploading o
 publishing again; DSR rechecks the public release, source tag, and complete asset
 inventory before sending. See [dispatch and recovery](docs/DISPATCH.md).
 
+Add `--update-formulas` to deliver verified Homebrew and Scoop recipes after
+public publication:
+
+```bash
+dsr release ntm v1.2.3 --update-formulas
+dsr fallback ntm --version v1.2.3 --update-formulas
+dsr --dry-run release ntm v1.2.3 --update-formulas
+```
+
+This flag explicitly authorizes commits and pushes to the selected package
+repositories. Existing release commands keep their current behavior without
+the flag. Select destinations and, optionally, a default manager set in the
+selected global configuration file (`--config` is respected):
+
+```yaml
+formulas:
+  homebrew_tap: owner/homebrew-tap
+  scoop_bucket: owner/scoop-bucket
+  managers: [homebrew, scoop]
+```
+
+The manager set defaults to both. A tool can override it in
+`repos.d/<tool>.yaml`, along with the existing package basename and Homebrew
+recipe selection:
+
+```yaml
+formulas:
+  managers: [homebrew]       # Or [scoop], or [homebrew, scoop]
+  package_name: ntm         # Defaults to the tool key
+  homebrew_kind: formula   # formula, cask, or both
+```
+
+DSR freezes these selections before uploading or building. It verifies every
+selected recipe's release download, including architecture variants and
+same-release companion resources, against the actual asset bytes and checksums.
+Homebrew parsing requires Ruby and does not evaluate recipe code. Drafts and
+failed publications skip delivery; dry runs show the intended managers without
+cloning, committing, or pushing package repositories. `fallback --build-only`
+cannot be combined with `--update-formulas`.
+
+Package delivery has its own `details.formulas` result. A failed or interrupted
+manager leaves the successful release published, and the release/fallback exit
+status continues to describe publication. Inspect `details.formulas.status`
+for `completed`, `partial`, `failed`, or `interrupted`. Its `recovery_command`
+runs `dsr release formulas` with the frozen destinations and the original
+repository, release ID, and source commit. Use that command to retry delivery
+without rebuilding or uploading the release. Accepted Git updates remain
+unchanged; a retry completes the remaining manager. An interrupted push stops
+before later managers and optional upgrade checks. A moved tag or replacement
+release blocks the bound retry.
+
+Delivery requires the source commit originally bound to publication, normally
+from the build manifest, strict plan, or tagged checkout. Legacy
+`--no-manifest` inputs without a source pin can still publish, but formula
+delivery reports a separate failure and makes no package changes. DSR does not
+resolve a new tag afterward and present it as the original source evidence.
+
 Retry interrupted uploads or publication with the same artifact directory:
 
 ```bash
@@ -1582,6 +1639,7 @@ dsr fallback --repo ntm --version v1.2.3        # One command does it all
 dsr fallback --repo ntm --version v1.2.3 --jobs 3  # Build up to three targets concurrently
 dsr fallback --repo ntm --version v1.3.0-rc.1 --prerelease
 dsr fallback --repo ntm --version v1.3.0 --draft
+dsr fallback --repo ntm --version v1.2.3 --update-formulas
 ```
 
 Target builds run serially by default. `--parallel` (or `-p`) selects two targets,
@@ -1637,6 +1695,12 @@ retry cannot change that attempt's release mode. Strict fallback custody created
 before the prerelease choice was recorded is refused by automatic recovery;
 use the existing explicit `dsr release finalize` command with its original
 `--create-response` file to verify and finalize that older draft.
+
+`--update-formulas` runs once after confirmed public publication, including
+strict recovery. `--resume=RUN_UUID --update-formulas` reuses the verified
+completed build and reconciles package recipes after release verification.
+For a delivery-only retry, use `details.formulas.recovery_command`; this calls
+the standalone updater without compiling, uploading, or publishing again.
 
 ### `dsr watch`
 

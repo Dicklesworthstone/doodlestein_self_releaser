@@ -10590,6 +10590,7 @@ cmd_release() {
     local verify_tag=false
     local resume=false
     local publish_draft=false
+    local update_formulas=false formulas_plan=null formulas_report=null
     local verify_upgrade=false
     local verify_upgrade_hosts=false upgrade_host_plan='null' upgrade_host_preview='null'
     local -a upgrade_host_args=()
@@ -10644,6 +10645,10 @@ cmd_release() {
                 ;;
             --publish-draft)
                 publish_draft=true
+                shift
+                ;;
+            --update-formulas)
+                update_formulas=true
                 shift
                 ;;
             --verify-upgrade)
@@ -10743,6 +10748,8 @@ OPTIONS:
                              every target succeeded; without it the directory
                              may hold a partial build, and no checksums are made)
     --verify-upgrade         Run upgrade verification after successful release
+    --update-formulas        Push verified Homebrew/Scoop updates after public
+                             publication; report delivery and bound retries separately
     --verify-upgrade-host <name,...>
                              Check selected configured hosts (repeatable)
     --verify-upgrade-platform <os/arch>
@@ -10779,6 +10786,7 @@ EXAMPLES:
     dsr release ntm 1.2.3 --verify-upgrade-host linux-builder,mac-builder
                                           Release + check the selected hosts
     dsr release ntm 1.2.3 --dispatch        Release + dispatch downstream workflows
+    dsr release ntm 1.2.3 --update-formulas Release + update package managers
     dsr release ntm 1.2.3 --sbom            Release + complete verified SBOM coverage
     dsr release ntm 1.2.3 --resume          Resume interrupted upload
     dsr release verify ntm 1.2.3            Verify release assets
@@ -10849,6 +10857,13 @@ EOF
     sbom_policy=$(_release_sbom_policy "$sbom_override" "$sbom_format_override") || return $?
     sbom_enabled=$(jq -r '.enabled' <<< "$sbom_policy") || return 4
     sbom_format=$(jq -r '.format // empty' <<< "$sbom_policy") || return 4
+
+    if $update_formulas; then
+        _dsr_require release_formulas || return 3
+        formulas_plan=$(_formulas_delivery_plan "$tool_name") || return $?
+        formulas_report=$(jq -nc --argjson plan "$formulas_plan" \
+            '{status:"skipped",reason:"release_incomplete",plan:$plan}') || return 4
+    fi
 
     # Select every updater host and its literal recipe before any publication
     # work. Keep the prepared matrix in memory: a long upload must not silently
@@ -11717,6 +11732,12 @@ EOF
 
     # Dry-run mode: show planned actions and exit
     if $DRY_RUN; then
+        if $update_formulas; then
+            formulas_report=$(jq -nc --argjson plan "$formulas_plan" --argjson draft "$requested_draft" \
+                '{status:(if $draft then "skipped" else "planned" end),
+                  reason:(if $draft then "draft" else "dry_run" end),plan:$plan}') || return 4
+            log_info "[dry-run] Package managers: $(jq -r '.managers | join(", ")' <<< "$formulas_plan") (after public publication)"
+        fi
         log_info "[dry-run] Would execute release:"
         log_info "  Tool:        $tool_name"
         log_info "  Version:     $tag"
@@ -11839,7 +11860,7 @@ EOF
                 --slurpfile reports /dev/fd/6 \
                 --slurpfile contract_assets /dev/fd/5 \
                 'if ($artifacts | length) == 1 and ($extra | length) == 1 and
-                    ($contract_assets | length) == 1 and ($reports | length) == 3 then
+                    ($contract_assets | length) == 1 and ($reports | length) == 4 then
                  $artifacts[0] as $artifacts | $extra[0] as $extra |
                  $contract_assets[0] as $contract_assets |
                  $reports[0] as $installer | $reports[1] as $sbom |
@@ -11853,12 +11874,13 @@ EOF
                   installer_check: $installer, sbom:$sbom} +
                  (if $verify_upgrade then {upgrade_verification:({status:"skipped",reason:"dry_run"} +
                     (if $reports[2] == null then {} else {mode:"hosts",plan:$reports[2]} end))} else {} end)
+                 + (if $reports[3] == null then {} else {formulas:$reports[3]} end)
                  else error("Invalid release plan report inputs") end' \
                 3<<< "$plan_artifacts_json" 4<<< "$plan_extra_json" \
                 5< <(if $release_contract_enabled; then
                     jq -c '[.assets[].name]' <<< "$release_contract_plan"
                 else printf '[]\n'; fi) \
-                6< <(printf '%s\n' "$installer_report" "$ordinary_sbom_report" "$upgrade_host_preview"))"
+                6< <(printf '%s\n' "$installer_report" "$ordinary_sbom_report" "$upgrade_host_preview" "$formulas_report"))"
         fi
         return 0
     fi
@@ -13549,6 +13571,23 @@ EOF
         $release_interrupted || exit_code=4
     fi
 
+    if $update_formulas; then
+        if [[ $exit_code -ne 0 ]] || $draft; then
+            formulas_report=$(jq -nc --argjson plan "$formulas_plan" --argjson draft "$draft" \
+                '{status:"skipped",reason:(if $draft then "draft" else "release_failed" end),plan:$plan}') || return 4
+        else
+            # Use the source frozen by publication, never a newly observed tag
+            # that could silently rebind an already published release.
+            local formulas_sha="$release_contract_git_sha"
+            if [[ -z "$formulas_sha" && "$ordinary_manifest" != null ]]; then
+                formulas_sha=$(jq -r '.source.git_sha // empty' <<< "$ordinary_manifest") || return 4
+            fi
+            [[ -n "$formulas_sha" ]] || formulas_sha="$release_tag_sha"
+            formulas_report=$(_formulas_deliver_release "$tool_name" "$version" "$repo" \
+                "$release_id" "$formulas_sha" "$formulas_plan") || return $?
+        fi
+    fi
+
     # Publication is complete before this optional advisory check. Human and
     # JSON callers each invoke the updater once, after releasing build custody.
     local upgrade_report=null
@@ -13561,6 +13600,10 @@ EOF
         elif $draft; then
             upgrade_report='{"status":"skipped","reason":"draft"}'
             log_info "Upgrade verification skipped while release remains a draft"
+            return 0
+        elif $update_formulas && ! jq -e '.status != "interrupted"' <<< "$formulas_report" >/dev/null; then
+            upgrade_report='{"status":"skipped","reason":"formula_delivery_interrupted"}'
+            log_info "Upgrade verification skipped after interrupted package manager delivery"
             return 0
         fi
 
@@ -13640,7 +13683,7 @@ EOF
             --arg dispatch_outbox "$dispatch_outbox" \
             --slurpfile reports /dev/fd/5 \
             --argjson completed "$([[ $exit_code -eq 0 ]] && ! $draft && echo true || echo false)" \
-            '($reports | if length == 4 then . else error("Expected four release reports") end) as $reports |
+            '($reports | if length == 5 then . else error("Expected five release reports") end) as $reports |
             $reports[0] as $dispatch_results | $reports[1] as $installer_check | $reports[2] as $sbom |
             {
                 repo: $repo,
@@ -13676,6 +13719,7 @@ EOF
                     results: $dispatch_results
                 }
             } + (if $reports[3] != null then {upgrade_verification:$reports[3]} else {} end)
+              + (if $reports[4] != null then {formulas:$reports[4]} else {} end)
               + (if $release_interrupted then
                 {interruption:{stage:$release_stop_stage,exit_code:$release_stop_status,outcome:"unconfirmed"}}
                 else {} end)
@@ -13683,7 +13727,7 @@ EOF
                 {stage:"build_custody",error:$custody_error} end)' \
             3< <(printf '%s\n' "${uploaded_assets[@]}") \
             4< <(printf '%s\n' "${failed_assets[@]}") \
-            5< <(printf '%s\n' "$dispatch_results_json" "$installer_report" "$ordinary_sbom_report" "$upgrade_report")) || return 4
+            5< <(printf '%s\n' "$dispatch_results_json" "$installer_report" "$ordinary_sbom_report" "$upgrade_report" "$formulas_report")) || return 4
         json_envelope "release" "$status" "$exit_code" "$details"
     else
         echo ""
@@ -15404,6 +15448,7 @@ cmd_fallback() {
     local sbom_override="" sbom_format="" sbom_policy
     local verify_upgrade=false verify_upgrade_hosts=false upgrade_plan=null upgrade_report=null
     local fallback_dispatch=null
+    local update_formulas=false formulas_plan=null formulas_report=null
     local -a upgrade_host_args=()
 
     while [[ $# -gt 0 ]]; do
@@ -15441,6 +15486,7 @@ cmd_fallback() {
             --build-only) build_only=true; shift ;;
             --draft) keep_draft=true; shift ;;
             --prerelease) prerelease=true; prerelease_requested=true; shift ;;
+            --update-formulas) update_formulas=true; shift ;;
             --verify-upgrade) verify_upgrade=true; shift ;;
             --verify-upgrade-host|--verify-upgrade-platform)
                 [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || {
@@ -15499,6 +15545,7 @@ OPTIONS:
     --build-only           Build and verify artifacts without publishing
     --draft                Upload and verify a draft for manual review
     --prerelease           Publish as a prerelease; retain this choice on strict resume
+    --update-formulas      Push verified Homebrew/Scoop updates after public publication
     --verify-upgrade       Check the updater after confirmed public publication
     --verify-upgrade-host <names>       Check selected configured hosts (comma-separated)
     --verify-upgrade-platform <targets> Check hosts for selected platforms
@@ -15536,6 +15583,11 @@ DESCRIPTION:
     Downstream results are reported separately from successful publication.
     Accepted events are not resent; uncertain delivery requires the saved
     'dsr release dispatch --outbox' recovery command with --retry-uncertain.
+    --update-formulas freezes the configured package managers before building.
+    After public publication it verifies release bytes, updates their recipes,
+    and pushes the selected repositories. Drafts skip delivery. A failed manager
+    does not undo publication; JSON includes a bound standalone retry command
+    that requires no rebuild or release upload. --resume can retry delivery too.
     Upgrade host selectors imply --verify-upgrade. Host selection and its updater
     recipes are frozen before the build; checks run once after confirmed publication,
     including strict recovery. Drafts skip the check. Verification is advisory:
@@ -15600,6 +15652,10 @@ EOF
     fi
     if $verify_upgrade && $build_only; then
         log_error "--verify-upgrade requires a release pipeline; it conflicts with --build-only"
+        return 4
+    fi
+    if $update_formulas && $build_only; then
+        log_error "--update-formulas requires a release pipeline; it conflicts with --build-only"
         return 4
     fi
     if $watch_admission_set && { ! $expected_sha_set || $build_only; }; then
@@ -15816,7 +15872,7 @@ EOF
                 --argjson check_step "$fallback_check_step" --arg trigger "$fallback_trigger" \
                 --arg build_started "$fallback_build_started_ms" \
                 --arg release_started "$fallback_release_started_ms" \
-                --slurpfile upgrade /dev/fd/4 --slurpfile dispatch /dev/fd/5 '
+                --slurpfile upgrade /dev/fd/4 --slurpfile dispatch /dev/fd/5 --slurpfile formulas /dev/fd/6 '
                 def step($command; $failed; $started; $ended):
                     {command: $command,
                      status: (if $failed | not then "success" elif $rc == 1 then "partial" else "error" end),
@@ -15853,8 +15909,10 @@ EOF
                 + (if $publication_recovery == null then {} else {publication_recovery:$publication_recovery} end)
                 + (if $interruption == null then {} else {interruption:$interruption} end)
                 + (if $dispatch[0] == null then {} else {dispatch:$dispatch[0]} end)
+                + (if $formulas[0] == null then {} else {formulas:$formulas[0]} end)
                 + (if $upgrade[0] == null then {} else {upgrade_verification:$upgrade[0]} end)' \
-                3<<< "$configured_workflow_event" 4<<< "$upgrade_report" 5<<< "$fallback_dispatch") || return 4
+                3<<< "$configured_workflow_event" 4<<< "$upgrade_report" 5<<< "$fallback_dispatch" \
+                6<<< "$formulas_report") || return 4
             if ! json_envelope fallback "$status" "$rc" "$details"; then
                 log_error "Could not write the final fallback result; inspect retained publication evidence before retrying"
                 return 4
@@ -15935,6 +15993,21 @@ EOF
         return 4
     fi
 
+    if $update_formulas; then
+        _dsr_require release_formulas || return 3
+        local formulas_plan_status=0
+        formulas_plan=$(_formulas_delivery_plan "$tool_name") || formulas_plan_status=$?
+        if ((formulas_plan_status != 0)); then
+            build_status=blocked; release_status=blocked
+            _fallback_result "$formulas_plan_status" config "Package manager delivery could not be planned"
+            return "$formulas_plan_status"
+        fi
+        formulas_report=$(jq -nc --argjson plan "$formulas_plan" --argjson dry "$dry_run" \
+            --argjson draft "$keep_draft" '
+            {status:(if $dry and ($draft | not) then "planned" else "skipped" end),
+             reason:(if $draft then "draft" elif $dry then "dry_run" else "pipeline_incomplete" end),plan:$plan}') || return 4
+    fi
+
     # Plan before builds, signing or publication. Keep the selected hosts and
     # literal updater recipes in this invocation, even if configuration changes
     # while a long build runs. The release child must not run the check too.
@@ -15970,6 +16043,9 @@ EOF
         log_info "[dry-run] Target concurrency: $parallel_jobs"
         $keep_draft && log_info "[dry-run] Would retain the verified release as a draft"
         log_info "[dry-run] Prerelease: $prerelease (explicit request: $prerelease_requested)"
+        if $update_formulas; then
+            log_info "[dry-run] Package managers: $(jq -r '.managers | join(", ")' <<< "$formulas_plan") (after public publication)"
+        fi
         _fallback_result 0 plan
         return $?
     fi
@@ -17135,8 +17211,23 @@ EOF
         return 4
     fi
     trap - EXIT
+    if $update_formulas && ! $keep_draft; then
+        # The coordinator owns this hook for both fresh releases and strict
+        # recovery. The release child receives no formula flag, so it cannot
+        # reread configuration after the build or deliver the same update twice.
+        local formulas_sha
+        formulas_sha=$(jq -r '.source.git_sha // empty' <<< "$manifest_json") || return 4
+        if [[ "$contract" != null ]]; then
+            formulas_sha=$(jq -er '.git_sha' <<< "$strict_plan") || return 4
+        fi
+        formulas_report=$(_formulas_deliver_release "$tool_name" "$version" "$repo" \
+            "$(jq -r '.id' <<< "$confirmed_release")" "$formulas_sha" "$formulas_plan") || return $?
+    fi
     if $verify_upgrade; then
-        if $keep_draft; then
+        if $update_formulas && ! jq -e '.status != "interrupted"' <<< "$formulas_report" >/dev/null; then
+            upgrade_report='{"status":"skipped","reason":"formula_delivery_interrupted"}'
+            log_info "Upgrade verification skipped after interrupted package manager delivery"
+        elif $keep_draft; then
             upgrade_report='{"status":"skipped","reason":"draft"}'
             log_info "Upgrade verification skipped while release remains a draft"
         else

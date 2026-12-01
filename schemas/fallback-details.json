@@ -38,13 +38,48 @@
       },
       "additionalProperties": false
     },
+    "formulas": {
+      "type": "object",
+      "description": "Explicitly requested package manager delivery after confirmed public publication, including strict recovery. Delivery failure preserves release success; the bound standalone retry performs no build or release upload.",
+      "required": ["status", "plan"],
+      "properties": {
+        "status": { "enum": ["planned", "skipped", "completed", "partial", "failed", "interrupted"] },
+        "reason": { "enum": ["dry_run", "draft", "release_incomplete", "release_failed", "pipeline_incomplete"] },
+        "exit_code": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "error": { "type": "string" },
+        "recovery_command": { "type": ["string", "null"] },
+        "result": { "type": ["object", "null"] },
+        "plan": {
+          "type": "object",
+          "required": ["tool", "managers", "package_name", "homebrew_kind", "homebrew_tap", "scoop_bucket"],
+          "properties": {
+            "tool": { "type": "string", "minLength": 1 },
+            "managers": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "enum": ["homebrew", "scoop"] } },
+            "package_name": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
+            "homebrew_kind": { "enum": ["formula", "cask", "both"] },
+            "homebrew_tap": { "type": "string", "minLength": 3 },
+            "scoop_bucket": { "type": "string", "minLength": 3 }
+          }
+        },
+        "release": {
+          "type": "object",
+          "required": ["repo", "tag", "id", "git_sha"],
+          "properties": {
+            "repo": { "type": "string", "minLength": 3 },
+            "tag": { "type": "string", "minLength": 1 },
+            "id": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+            "git_sha": { "type": "string", "pattern": "^(?!0{40}$)[0-9a-f]{40}$" }
+          }
+        }
+      }
+    },
     "upgrade_verification": {
       "type": "object",
       "description": "Optional advisory updater check after confirmed public publication. Host dry runs contain a planned matrix; skipped and failed pipeline outcomes retain their reason independently of release status.",
       "properties": {
         "mode": { "const": "hosts" },
         "status": { "enum": ["passed", "failed", "error", "interrupted", "skipped"] },
-        "reason": { "enum": ["dry_run", "draft", "pipeline_incomplete"] },
+        "reason": { "enum": ["dry_run", "draft", "pipeline_incomplete", "formula_delivery_interrupted"] },
         "verification_exit_code": { "type": "integer", "minimum": 0, "maximum": 255 },
         "dry_run": { "type": "boolean" },
         "checks": { "type": "array", "items": { "type": "object" } },

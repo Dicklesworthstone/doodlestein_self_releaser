@@ -31,6 +31,8 @@ source "$ROOT/src/github.sh"
 # real for the post-publication verification scenarios below.
 # shellcheck source=src/upgrade_verify_remote.sh
 source "$ROOT/src/upgrade_verify_remote.sh"
+# Exercise post-publication delivery through the production formula engine.
+source "$ROOT/src/release_formulas.sh"
 COMMAND_FILE="${DSR_TEST_COMMAND_FILE:-$ROOT/dsr}"
 HELPERS_FILE="${DSR_TEST_HELPERS_FILE:-$COMMAND_FILE}"
 # shellcheck source=/dev/null
@@ -193,6 +195,10 @@ signing_verify() {
 signing_sign_files() { signing_sign_batch "$@"; }
 cmd_release() {
     printf 'RELEASE %s\n' "$*" >> "$CALLS"
+    if [[ "${FORMULAS_MUTATE_CONFIG:-false}" == true ]]; then
+        printf 'formulas: {managers: [homebrew], scoop_bucket: other/unselected}\n' \
+            > "$DSR_CONFIG_FILE" || return 4
+    fi
     if [[ "${UPGRADE_MUTATE_HOSTS:-false}" == true ]]; then
         printf '%s\n' '{"hosts":{"replacement":{"platform":"windows/arm64","connection":"ssh","ssh_host":"unselected-host"}}}' \
             > "$DSR_HOSTS_FILE"
@@ -488,6 +494,124 @@ printf 'UPGRADE_SSH %s\n' "$1" >> "$DSR_FALLBACK_UPGRADE_CALLS"
 exec bash --noprofile --norc -c "$2"
 TRANSPORT
     chmod 700 "$CASE/bin/tool" "$CASE/bin/ssh"
+}
+
+fallback_formulas_fixture() {
+    setup "$1"
+    completed_fixture || return 1
+    export DSR_CONFIG_DIR="$CASE/config" DSR_CONFIG_FILE="$CASE/config/selected.yaml"
+    mkdir -p "$CASE/scoop-source/bucket" "$DSR_CONFIG_DIR" || return 1
+    printf 'formulas: {managers: [scoop], scoop_bucket: owner/scoop-bucket}\n' > "$DSR_CONFIG_FILE"
+    printf '%s\n' '{"version":"1.2.2","url":"https://github.com/owner/tool/releases/download/v1.2.2/daemon","hash":"old","bin":"daemon"}' \
+        > "$CASE/scoop-source/bucket/tool.json"
+    export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=fixture@example.invalid
+    export GIT_COMMITTER_NAME=Fixture GIT_COMMITTER_EMAIL=fixture@example.invalid
+    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+    command git init -q -b main "$CASE/scoop-source" &&
+        command git -C "$CASE/scoop-source" add . &&
+        command git -C "$CASE/scoop-source" commit -qm seed &&
+        command git clone -q --bare "$CASE/scoop-source" "$CASE/scoop.git" || return 1
+    jq -nc --arg sha "$(_release_sha256 "$OUT/daemon")" --argjson size "$(_release_file_size "$OUT/daemon")" \
+        '{id:11,name:"daemon",state:"uploaded",size:$size,digest:("sha256:"+$sha),
+          created_at:"2026-09-01T00:00:00Z",updated_at:"2026-09-01T00:00:00Z"}' > "$CASE/formula-asset.json"
+    FORMULAS_PUSH_MODE=success FORMULAS_MUTATE_CONFIG=false
+    gh_check() { return 0; }
+    gh_check_token() { return 0; }
+    _gh_resolve_token() { printf 'fixture-token\n'; }
+    gh_api() {
+        printf 'FORMULAS-API %s\n' "$1" >> "$CALLS"
+        grep -q '^RELEASE ' "$CALLS" || return 8
+        case "$1" in
+            repos/owner/tool/releases/tags/v1.2.3|repos/owner/tool/releases/9)
+                printf '{"id":9,"tag_name":"v1.2.3","draft":false}\n' ;;
+            repos/owner/tool/releases/9/assets\?per_page=100\&page=1)
+                jq -sc '.' "$CASE/formula-asset.json" ;;
+            repos/owner/tool/releases/9/assets\?per_page=100\&page=*) printf '[]\n' ;;
+            repos/owner/tool/releases/assets/11) cat "$CASE/formula-asset.json" ;;
+            *) return 8 ;;
+        esac
+    }
+    gh_download_release_asset() {
+        printf 'FORMULAS-DOWNLOAD %s %s\n' "$1" "$2" >> "$CALLS"
+        [[ "$1" == owner/tool && "$2" == 11 && ! -e "$3" ]] || return 4
+        cp "$OUT/daemon" "$3"
+    }
+    git() {
+        local arg operation=""; local -a args=()
+        for arg in "$@"; do
+            case "$arg" in
+                https://github.com/owner/scoop-bucket.git) arg="$CASE/scoop.git" ;;
+                https://*) return 4 ;;
+                clone|commit|push) operation="$arg" ;;
+            esac
+            args+=("$arg")
+        done
+        [[ -z "$operation" ]] || printf 'FORMULAS-GIT %s\n' "$operation" >> "$CALLS"
+        if [[ "$operation" == push && "$FORMULAS_PUSH_MODE" == reject ]]; then return 1; fi
+        command git "${args[@]}" || return $?
+        if [[ "$operation" == push && "$FORMULAS_PUSH_MODE" == interrupted ]]; then return 130; fi
+    }
+    upgrade_verify_tool() {
+        printf 'UPGRADE\n' >> "$CALLS"
+        printf '{"tool":"tool","status":"passed","expected_version":"1.2.3"}\n'
+    }
+}
+
+test_formulas_delivery() {
+    local mode="$1"
+    fallback_formulas_fixture "formulas-$mode" || return 1
+    local -a options=(--update-formulas)
+    case "$mode" in
+        resume) RELEASE_EXISTS=true; options+=(--resume) ;;
+        frozen) FORMULAS_MUTATE_CONFIG=true ;;
+        rejected) FORMULAS_PUSH_MODE=reject ;;
+        interrupted) FORMULAS_PUSH_MODE=interrupted; options+=(--verify-upgrade) ;;
+    esac
+    run_fallback "${options[@]}"
+    [[ "$RC" == 0 && ! -e "$CASE/lock" ]] && one_result &&
+        [[ $(grep -c '^RELEASE ' "$CALLS") == 1 ]] &&
+        ! grep '^RELEASE ' "$CALLS" | grep -q -- --update-formulas || return 1
+    jq -e --arg sha "$SOURCE_SHA" '.status=="success" and .details.phases.release=="success" and
+        .details.formulas.release.id==.details.release.id and .details.formulas.release.git_sha==$sha and
+        .details.formulas.plan.managers==["scoop"]' "$CASE/stdout" >/dev/null || return 1
+    case "$mode" in
+        rejected) jq -e '.details.formulas.status=="failed" and .details.formulas.exit_code==1 and
+            (.details.formulas.recovery_command | contains("--expected-repo owner/tool"))' "$CASE/stdout" >/dev/null ;;
+        interrupted) ! grep -q '^UPGRADE' "$CALLS" && jq -e '.details.formulas.status=="interrupted" and
+            .details.formulas.result.operation_exit_code==130 and
+            .details.upgrade_verification.reason=="formula_delivery_interrupted"' "$CASE/stdout" >/dev/null ;;
+        *)
+            jq -e '.details.formulas.status=="completed" and .details.formulas.result.scoop.status=="pushed"' \
+                "$CASE/stdout" >/dev/null || return 1
+            command git --git-dir="$CASE/scoop.git" show main:bucket/tool.json | \
+                jq -e --arg sha "$(_release_sha256 "$OUT/daemon")" '.version=="1.2.3" and .hash==$sha' >/dev/null || return 1
+            [[ "$mode" != resume ]] || { ! grep -q '^BUILD ' "$CALLS" && grep -Eq '^RELEASE .* --resume( |$)' "$CALLS"; } ;;
+    esac
+}
+
+test_formulas_delivery_skipped() {
+    local mode="$1" expected=0
+    fallback_formulas_fixture "formulas-skip-$mode" || return 1
+    local -a options=(--update-formulas)
+    case "$mode" in
+        disabled) options=() ;;
+        draft) options+=(--draft) ;;
+        plan) options+=(--dry-run) ;;
+        build-failed) BUILD_RC=1; expected=1 ;;
+        release-failed) RELEASE_RC=1; expected=1 ;;
+        build-only) options+=(--build-only); expected=4 ;;
+        invalid) printf 'formulas: {managers: []}\n' > "$DSR_CONFIG_FILE"; expected=4 ;;
+    esac
+    run_fallback "${options[@]}"
+    [[ "$RC" == "$expected" ]] && ! grep -q '^FORMULAS-' "$CALLS" || return 1
+    case "$mode" in
+        disabled) one_result && jq -e '.details | has("formulas") | not' "$CASE/stdout" >/dev/null ;;
+        plan) one_result && jq -e '.status=="dry_run" and .details.formulas.status=="planned" and
+            .details.formulas.plan.managers==["scoop"]' "$CASE/stdout" >/dev/null ;;
+        draft) one_result && jq -e '.details.formulas.status=="skipped" and .details.formulas.reason=="draft"' "$CASE/stdout" >/dev/null ;;
+        build-only|invalid) ! grep -Eq '^CHECK |^BUILD |^RELEASE ' "$CALLS" ;;
+        *) one_result && jq -e '.details.formulas.reason=="pipeline_incomplete"' "$CASE/stdout" >/dev/null ;;
+    esac
 }
 
 test_upgrade_verification_local() {
@@ -2609,6 +2733,8 @@ test_isolated_source_plan_and_arguments() {
     fi
 }
 
+for mode in fresh resume frozen rejected interrupted; do run_test test_formulas_delivery "$mode"; done
+for mode in disabled draft plan build-failed release-failed build-only invalid; do run_test test_formulas_delivery_skipped "$mode"; done
 for mode in passed failed interrupted wrong-version large; do run_test test_upgrade_verification_local "$mode"; done
 for mode in passed platform all frozen resume interrupted; do run_test test_upgrade_verification_hosts "$mode"; done
 for mode in draft plan build-failed release-failed; do run_test test_upgrade_verification_skipped "$mode"; done
