@@ -1028,6 +1028,10 @@ def refuse_signed(label, arguments, expected):
 
 refuse_signed('offline-key-without-archive', ['--offline-pubkey', str(trusted_key)], 4)
 refuse_signed('missing-offline-key-argument', ['--offline', str(valid_archive), '--offline-pubkey'], 4)
+release_args = ['--version', '1.2.3', '--release-pubkey', str(trusted_key)]
+refuse_signed('signed-release-without-version', ['--release-pubkey', str(trusted_key)], 4)
+refuse_signed('signed-release-from-main', ['--version', 'main', '--release-pubkey', str(trusted_key)], 4)
+refuse_signed('signed-release-with-offline', [*release_args, '--offline', str(valid_archive)], 4)
 
 minisign = shutil.which('minisign')
 if minisign:
@@ -1054,9 +1058,75 @@ if minisign:
     shutil.copyfile(signature, str(alternate) + '.minisig')
     refuse_signed('changed-signed-offline-source',
                   ['--offline', str(alternate), '--offline-pubkey', str(trusted_key)], 7)
+
+    # Only replace HTTPS delivery. The public installer must select the
+    # exact URLs and verify the returned bytes with genuine Minisign.
+    release_url = ('https://github.com/Dicklesworthstone/doodlestein_self_releaser/'
+                   'releases/download/v1.2.3/doodlestein_self_releaser-v1.2.3.tar.gz')
+    oversized = root / 'oversized-proof'
+    oversized.write_bytes(b'x' * (1024 * 1024 + 8192))
+    for label, payload, proof, key, expected in (
+        ('valid', valid_archive, signature, trusted_key, 0),
+        ('changed', alternate, signature, trusted_key, 7),
+        ('wrong-key', valid_archive, signature, wrong_key, 7),
+        ('missing-proof', valid_archive, None, trusted_key, 8),
+        ('oversized-proof', valid_archive, oversized, trusted_key, 8),
+        ('missing-source', None, signature, trusted_key, 8),
+    ):
+        context = setup('signed-release-' + label, old_version='1.2.3')
+        case, selected, target, environment = context
+        if label == 'valid':
+            # An existing clean tag with the same version must still undergo
+            # authenticated acquisition when a release key was requested.
+            for args in (['init', str(selected)], ['-C', str(selected), 'add', '.'],
+                         ['-C', str(selected), 'commit', '-m', 'Existing unverified checkout'],
+                         ['-C', str(selected), 'tag', 'v1.2.3']):
+                run([real_git, *args], env=git_environment).check_returncode()
+        before, old_id = tree_snapshot(selected), identity(selected)
+        environment.update(DSR_TEST_RELEASE_URL=release_url, DSR_TEST_RELEASE=str(payload or ''),
+                           DSR_TEST_SIGNATURE=str(proof or ''))
+        (case / 'wrappers/curl').write_text('''#!/usr/bin/env bash
+set -eu
+url="${!#}"
+printf '%s\\n' "$url" >> "$DSR_FIXTURE_CASE/http.calls"
+case "$url" in
+  "$DSR_TEST_RELEASE_URL") input="$DSR_TEST_RELEASE" ;;
+  "$DSR_TEST_RELEASE_URL.minisig") input="$DSR_TEST_SIGNATURE" ;;
+  *) exit 22 ;;
+esac
+[[ -f "$input" ]] || exit 22
+cat -- "$input"
+''')
+        result = invoke(context, ['--version', '1.2.3', '--release-pubkey=' + str(key)])
+        calls = (case / 'http.calls').read_text().splitlines()
+        check(label + ' requests exact tagged release assets', calls == (
+              [release_url + '.minisig', release_url] if proof and proof != oversized else [release_url + '.minisig']))
+        check(label + ' avoids a fallback checkout', not (case / 'git.calls').exists())
+        check(label + ' reports signed transport or verification outcome', result.returncode == expected)
+        if proof == oversized:
+            retained = list(case.glob('.repo.install.*/source.minisig'))
+            check('unknown-length proof is bounded even with a curl ignoring its size flag',
+                  len(retained) == 1 and retained[0].stat().st_size <= 1024 * 1024 + 1)
+        if expected:
+            preserved('signed release ' + label, context, before, old_id, result)
+            check(label + ' does not inspect unauthenticated source', not list(case.glob('.repo.install.*/archive.members')))
+        else:
+            check('downloaded authenticated executable starts', run([str(target / 'dsr')]).stdout.strip() == 'new')
 else:
     print('SKIP: authentic offline signature cases require minisign', flush=True)
     refuse_signed('offline-verifier-unavailable', [*signed_args, str(trusted_key)], 3)
+
+historical = root / 'historical-source'
+source_tree(historical, version='0.2.3', split_platforms=False)
+context = setup('historical-release')
+result = invoke(context, ['--offline', str(archive(root / 'historical.tar.gz', historical)),
+                          '--version', 'v0.2.3'])
+check('a release predating the platforms split installs and starts',
+      result.returncode == 0 and run([str(context[2] / 'dsr'), '--version']).stdout.strip() == 'dsr version 0.2.3')
+
+if os.environ.get('DSR_ROOT_INSTALLER_SIGNED_ONLY') == '1':
+    print(f'Signed release installation: {checks - len(failures)}/{checks} checks passed', flush=True)
+    sys.exit(bool(failures))
 
 for label, fault, arguments in (
     ('metadata-deadline', 'stalled-metadata', []),
@@ -1121,14 +1191,6 @@ for label, missing, invalid in (
     before, old_id = tree_snapshot(context[1]), identity(context[1])
     result = invoke(context, ['--offline', str(bad_archive)])
     preserved(label, context, before, old_id, result)
-
-historical = root / 'historical-source'
-source_tree(historical, version='0.2.3', split_platforms=False)
-context = setup('historical-release')
-result = invoke(context, ['--offline', str(archive(root / 'historical.tar.gz', historical)),
-                          '--version', 'v0.2.3'])
-check('a release predating the platforms split installs and starts',
-      result.returncode == 0 and run([str(context[2] / 'dsr'), '--version']).stdout.strip() == 'dsr version 0.2.3')
 
 truncated = root / 'truncated.tar.gz'
 compressed = valid_archive.read_bytes()
@@ -1629,6 +1691,15 @@ trap cleanup EXIT
 # ============================================================================
 # Run All Tests
 # ============================================================================
+
+if [[ "${1:-}" == --signed-release-only ]]; then
+    for dependency in python3 git minisign; do
+        command -v "$dependency" >/dev/null || { echo "Signed release tests require $dependency" >&2; exit 3; }
+    done
+    export DSR_ROOT_INSTALLER_SIGNED_ONLY=1
+    test_root_installer_transactions
+    exit "$((TESTS_FAILED != 0))"
+fi
 
 echo "=== Installer Signatures + Cache/Offline Tests ==="
 echo ""

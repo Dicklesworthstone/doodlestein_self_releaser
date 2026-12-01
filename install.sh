@@ -22,6 +22,7 @@
 #   --no-configure     Skip AI agent skill installation
 #   --no-verify        Reserved for future checksum verification
 #   --offline TARBALL  Install from pre-downloaded repo tarball
+#   --release-pubkey FILE  Fetch and verify the signed archive for --version
 #   --repo-dir DIR     Clone repo to DIR (default: ~/.local/share/dsr/repo)
 #   --force            Reinstall even if same version exists
 #   --uninstall        Deactivate the selected launcher; retain source, skills and data
@@ -59,6 +60,7 @@ SYSTEM=0
 UNINSTALL=0
 OFFLINE_TARBALL=""
 OFFLINE_PUBKEY=""
+RELEASE_PUBKEY=""
 
 # Agent status tracking
 CLAUDE_STATUS=""
@@ -114,6 +116,8 @@ Options:
   --offline FILE     Install from pre-downloaded repo tarball
   --offline-pubkey FILE  Require FILE as the trusted Minisign public key for the
                          archive; read its detached signature from ARCHIVE.minisig
+  --release-pubkey FILE  Download the signed source archive and its signature
+                         for an explicit --version vX.Y.Z; verify using FILE
   --repo-dir DIR     Clone repo to DIR (default: ~/.local/share/dsr/repo)
   --force            Reinstall even if same version exists
   --uninstall        Deactivate the selected launcher; retain source, skills and data
@@ -173,15 +177,15 @@ while [ $# -gt 0 ]; do
     --no-configure)  NO_CONFIGURE=1; shift ;;
     --no-verify)     shift ;;  # reserved for future checksum verification
     --offline)       OFFLINE_TARBALL="$2"; shift 2 ;;
-    --offline-pubkey=*)
-      set -- --offline-pubkey "${1#*=}" "${@:2}"
+    --offline-pubkey=*|--release-pubkey=*)
+      set -- "${1%%=*}" "${1#*=}" "${@:2}"
       continue ;;
-    --offline-pubkey)
-      if [[ -z "${2:-}" || "$2" == --* || -n "$OFFLINE_PUBKEY" ]]; then
-        printf '%s\n' '--offline-pubkey requires one trusted public key file' >&2
+    --offline-pubkey|--release-pubkey)
+      if [[ -z "${2:-}" || "$2" == --* || -n "$OFFLINE_PUBKEY" || -n "$RELEASE_PUBKEY" ]]; then
+        printf '%s requires one trusted public key file\n' "$1" >&2
         exit 4
       fi
-      OFFLINE_PUBKEY="$2"
+      if [[ "$1" == --offline-pubkey ]]; then OFFLINE_PUBKEY="$2"; else RELEASE_PUBKEY="$2"; fi
       shift 2 ;;
     --force)         FORCE_INSTALL=1; shift ;;
     --uninstall)     UNINSTALL=1; shift ;;
@@ -584,7 +588,7 @@ check_existing_install() {
   # without acquisition. Repair and replacement must work even when the old
   # launcher cannot start.
   [[ "$FORCE_INSTALL" == 0 && "$VERSION_EXPLICIT" == 1 && "$VERSION" != main &&
-     -z "$OFFLINE_TARBALL" && -L "$installed" && -f "$installed" && -x "$installed" &&
+     -z "$OFFLINE_TARBALL" && -z "$RELEASE_PUBKEY" && -L "$installed" && -f "$installed" && -x "$installed" &&
      "$(readlink "$installed")" == "$REPO_DIR/dsr" ]] || return 0
   installed_matches_requested_tag || return 0
 
@@ -630,7 +634,7 @@ preflight_checks() {
   check_disk_space
   check_write_permissions
 
-  if [[ -z "$OFFLINE_TARBALL" ]]; then
+  if [[ -z "$OFFLINE_TARBALL" && -z "$RELEASE_PUBKEY" ]]; then
     check_network || return $?
   fi
 
@@ -926,42 +930,82 @@ validate_source_archive() {
   [[ -z "$duplicates" ]] || return 1
 }
 
+# The generated installers cap release payloads at 2 GiB and signatures at
+# 1 MiB. Bound the stream as well as Content-Length for older curl versions.
+download_signed_release_asset() {
+  local url="$1" destination="$2" maximum="$3" size status
+  local -a statuses
+  if request_curl --proto '=https' --proto-redir '=https' -fsSL --max-filesize "$maximum" "$url" |
+     head -c "$((maximum + 1))" > "$destination"; then
+    size=$(wc -c < "$destination") || return 8
+    if ((size > 0 && size <= maximum)); then return 0; fi
+  else
+    statuses=("${PIPESTATUS[@]}")
+    for status in "${statuses[@]}"; do
+      request_terminal_status "$status" && return "$status"
+    done
+    if [[ "${statuses[0]}" == 28 ]]; then return 124; fi
+  fi
+  err "Release asset download failed or exceeded $maximum bytes: ${url##*/}"
+  return 8
+}
+
 clone_or_update_repo() {
   ensure_repo_dir_available || return 1
   # Keep the candidate on the destination filesystem so activation/rollback
   # use directory renames, not recursive copies into the running installation.
   TMP=$(mktemp -d "$(dirname "$REPO_DIR")/.${REPO_DIR##*/}.install.XXXXXXXX") || return 1
   INSTALL_REPO_PREVIOUS="$TMP/previous-repo"
-  if [[ -n "$OFFLINE_TARBALL" ]]; then
-    if [[ ! -f "$OFFLINE_TARBALL" ]]; then
-      err "Offline file not found: $OFFLINE_TARBALL"
-      return 1
-    fi
-    # Freeze the supplied archive once. Listing and extraction must use the
-    # same bytes, and a failed extraction must never be retried over its debris.
-    cp -- "$OFFLINE_TARBALL" "$TMP/source.tar" || return 1
-    if [[ -n "$OFFLINE_PUBKEY" ]]; then
-      local signature="${OFFLINE_TARBALL}.minisig" verify_status=0
+  if [[ -n "$OFFLINE_TARBALL" || -n "$RELEASE_PUBKEY" ]]; then
+    local pubkey="${RELEASE_PUBKEY:-$OFFLINE_PUBKEY}" verify_status=0
+    if [[ -n "$pubkey" ]]; then
       command -v minisign >/dev/null 2>&1 || {
-        err "Signed offline installation requires minisign"; return 3;
+        err "Signed archive installation requires minisign"; return 3;
       }
-      if [[ ! -f "$OFFLINE_PUBKEY" || ! -f "$signature" ]]; then
-        err "Signed offline installation requires the trusted public key and $signature"
-        return 7
+      [[ -f "$pubkey" ]] && cp -- "$pubkey" "$TMP/trusted.pub" || {
+        err "Cannot read trusted public key: $pubkey"; return 7;
+      }
+    fi
+    if [[ -n "$RELEASE_PUBKEY" ]]; then
+      local tag="v${VERSION#v}" url download_status=0
+      url="https://github.com/${OWNER}/${REPO}/releases/download/$tag/${REPO}-$tag.tar.gz"
+      run_request "${DSR_INSTALLER_TIMEOUT:-30}" download_signed_release_asset \
+        "${url}.minisig" "$TMP/source.minisig" 1048576 || download_status=$?
+      if ((download_status == 0)); then
+        run_request "${DSR_INSTALLER_TIMEOUT:-30}" download_signed_release_asset \
+          "$url" "$TMP/source.tar" 2147483648 || download_status=$?
       fi
-      cp -- "$OFFLINE_PUBKEY" "$TMP/trusted.pub" || return 7
-      cp -- "$signature" "$TMP/source.minisig" || return 7
+      if ((download_status != 0)); then
+        request_terminal_status "$download_status" && return "$download_status"
+        err "Cannot download the signed release assets for $tag"
+        return 8
+      fi
+    else
+      if [[ ! -f "$OFFLINE_TARBALL" ]]; then
+        err "Offline file not found: $OFFLINE_TARBALL"
+        return 1
+      fi
+      cp -- "$OFFLINE_TARBALL" "$TMP/source.tar" || return 1
+      if [[ -n "$OFFLINE_PUBKEY" ]]; then
+        local signature="${OFFLINE_TARBALL}.minisig"
+        [[ -f "$signature" ]] && cp -- "$signature" "$TMP/source.minisig" || {
+          err "Signed offline installation requires $signature"; return 7;
+        }
+      fi
+    fi
+    # Verification, listing and extraction always consume the same staged bytes.
+    if [[ -n "$pubkey" ]]; then
       minisign -Vm "$TMP/source.tar" -p "$TMP/trusted.pub" -x "$TMP/source.minisig" \
         </dev/null >&2 || verify_status=$?
       if ((verify_status != 0)); then
         ((verify_status < 128)) || return "$verify_status"
-        err "Offline archive signature verification failed"
+        err "Source archive signature verification failed"
         return 7
       fi
-      ok "Verified the offline archive signature"
+      ok "Verified the source archive signature"
     fi
     if ! validate_source_archive "$TMP/source.tar"; then
-      err "Offline archive is incomplete or contains unsafe source entries"
+      err "Source archive is incomplete or contains unsafe source entries"
       return 1
     fi
     INSTALL_REPO_CANDIDATE="$TMP/candidate"
@@ -971,7 +1015,7 @@ clone_or_update_repo() {
       err "Failed to extract tarball; the previous installation is unchanged"
       return 1
     fi
-    ok "Staged offline source in $INSTALL_REPO_CANDIDATE"
+    ok "Staged source archive in $INSTALL_REPO_CANDIDATE"
     return 0
   fi
 
@@ -1296,7 +1340,7 @@ install_skill() {
 
   if [[ -f "$REPO_DIR/SKILL.md" ]]; then
     local_skill_path="$REPO_DIR/SKILL.md"
-  elif [[ -f "${script_dir}/SKILL.md" ]]; then
+  elif [[ -z "$RELEASE_PUBKEY" && -f "${script_dir}/SKILL.md" ]]; then
     local_skill_path="${script_dir}/SKILL.md"
   fi
 
@@ -1306,7 +1350,7 @@ install_skill() {
   fi
 
   # Secondary: download SKILL.md directly from repo
-  if [[ -z "$OFFLINE_TARBALL" ]]; then
+  if [[ -z "$OFFLINE_TARBALL" && -z "$RELEASE_PUBKEY" ]]; then
     http_request -fsSL "$skill_md_url" || status=$?
     request_terminal_status "$status" && return "$status"
     if ((status == 0)) && cp -- "$INSTALL_REQUEST_DIR/body" "$dest_dir/SKILL.md"; then
@@ -1317,7 +1361,7 @@ install_skill() {
 
   # Tertiary: download skill tarball from releases (requires TMP dir)
   local skill_url="https://github.com/${OWNER}/${REPO}/releases/latest/download/skill.tar.gz"
-  if [[ -z "$OFFLINE_TARBALL" && -n "$TMP" ]]; then
+  if [[ -z "$OFFLINE_TARBALL" && -z "$RELEASE_PUBKEY" && -n "$TMP" ]]; then
     status=0
     http_request -fsSL "$skill_url" || status=$?
     request_terminal_status "$status" && return "$status"
@@ -1585,6 +1629,12 @@ show_summary() {
 
 main() {
   validate_request_timeout || return $?
+  if [[ -n "$RELEASE_PUBKEY" ]] &&
+     { [[ -n "$OFFLINE_TARBALL" || "$UNINSTALL" == 1 ]] ||
+       [[ ! "$VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; }; then
+    err "--release-pubkey requires an explicit release --version and an online installation"
+    return 4
+  fi
   if [[ -n "$OFFLINE_PUBKEY" && ( -z "$OFFLINE_TARBALL" || "$UNINSTALL" == 1 ) ]]; then
     err "--offline-pubkey requires --offline FILE for an installation"
     return 4

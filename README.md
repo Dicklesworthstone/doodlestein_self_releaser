@@ -125,6 +125,20 @@ chmod +x dsr
 sudo ln -s "$(pwd)/dsr" /usr/local/bin/dsr
 ```
 
+### Install a signed release
+
+With a trusted copy of the current installer and an independently verified
+Minisign public key, install directly from the release assets:
+
+```bash
+bash ./install.sh --version v0.2.3 --release-pubkey /path/to/trusted/minisign.pub
+```
+
+The installer downloads the signature and source tarball for that tag over
+HTTPS, verifies the signature, and checks the version inside the archive
+before switching the launcher. Failure leaves the existing installation in
+place. Both downloads use the installer's per-request timeout.
+
 ### Install a signed source archive offline
 
 Use a trusted copy of `install.sh` whose help lists `--offline-pubkey`. Place the
