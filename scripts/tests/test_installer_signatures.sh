@@ -706,7 +706,7 @@ def check(label, condition):
 def run(command, **options):
     return subprocess.run(command, text=True, capture_output=True, timeout=25, **options)
 
-def source_tree(path, version='1.2.3', label='new', missing='', invalid=''):
+def source_tree(path, version='1.2.3', label='new', missing='', invalid='', split_platforms=True):
     (path / 'src').mkdir(parents=True)
     if missing != 'dsr':
         entry = '''#!/usr/bin/env bash
@@ -719,7 +719,7 @@ while [[ -L "$source_path" ]]; do
   [[ "$source_path" == /* ]] || source_path="$source_dir/$source_path"
 done
 source_dir=$(CDPATH='' cd -P -- "$(dirname "$source_path")" && pwd -P) || exit 1
-for module in guardrails logging config platforms current; do
+for module in guardrails logging config current; do
   source "$source_dir/src/$module.sh" || exit 1
 done
 if [[ "${1:-}" == --version ]]; then
@@ -741,8 +741,10 @@ else fixture_current; fi
         (path / 'dsr').write_text(entry)
         (path / 'dsr').chmod(0o755)
     for module in ('guardrails', 'logging', 'config', 'platforms'):
-        if missing != module:
+        if missing != module and (module != 'platforms' or split_platforms):
             (path / 'src' / (module + '.sh')).write_text('# explicit bootstrap fixture\n:\n')
+    if split_platforms and missing != 'config':
+        (path / 'src/config.sh').write_text('source "$source_dir/src/platforms.sh" || return 3\n')
     (path / 'src' / 'current.sh').write_text("fixture_current() { printf '%s\\n' '" + label + "'; }\n")
     if invalid == 'module':
         (path / 'src' / 'current.sh').write_text('if true; then\n')
@@ -1108,7 +1110,8 @@ if os.environ.get('DSR_ROOT_INSTALLER_REQUESTS_ONLY') == '1':
 
 for label, missing, invalid in (
     ('invalid-entry', '', 'entry'), ('missing-entry', 'dsr', ''),
-    ('missing-bootstrap', 'logging', ''), ('entry-syntax', '', 'syntax'),
+    ('missing-bootstrap', 'logging', ''), ('missing-required-platforms', 'platforms', ''),
+    ('entry-syntax', '', 'syntax'),
     ('module-syntax', '', 'module'),
 ):
     package = root / (label + '-source')
@@ -1118,6 +1121,14 @@ for label, missing, invalid in (
     before, old_id = tree_snapshot(context[1]), identity(context[1])
     result = invoke(context, ['--offline', str(bad_archive)])
     preserved(label, context, before, old_id, result)
+
+historical = root / 'historical-source'
+source_tree(historical, version='0.2.3', split_platforms=False)
+context = setup('historical-release')
+result = invoke(context, ['--offline', str(archive(root / 'historical.tar.gz', historical)),
+                          '--version', 'v0.2.3'])
+check('a release predating the platforms split installs and starts',
+      result.returncode == 0 and run([str(context[2] / 'dsr'), '--version']).stdout.strip() == 'dsr version 0.2.3')
 
 truncated = root / 'truncated.tar.gz'
 compressed = valid_archive.read_bytes()

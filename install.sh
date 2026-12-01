@@ -1016,9 +1016,14 @@ validate_repo() {
     err "Cloned repo is missing src/ module directory"
     return 1
   fi
-  # These modules are required before any command can run. In particular,
-  # config.sh imports platforms.sh even for --version and --help.
+  # The published v0.2.3 config predates the platforms split. Releases
+  # importing it at startup still need it even for --version and --help.
   for module in guardrails logging config platforms; do
+    if [[ "$module" == platforms ]]; then
+      local import_status=0
+      grep -Eq '^[[:space:]]*(source|\.)[[:space:]]+[^;]*/platforms\.sh' "$candidate/src/config.sh" || import_status=$?
+      case "$import_status" in 0) ;; 1) continue ;; *) return 1 ;; esac
+    fi
     if [[ ! -s "$candidate/src/$module.sh" || -L "$candidate/src/$module.sh" ]]; then
       err "Cloned repo is missing required bootstrap module: $module.sh"
       return 1
