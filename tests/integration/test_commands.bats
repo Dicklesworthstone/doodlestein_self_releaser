@@ -1364,6 +1364,7 @@ case "$1" in
         # or manufactured by the fixture.
         tool="$4"; shift 4
         version="" source="" output="" admission="" parallel_jobs=1 prerelease=false draft=false
+        formulas=false verify=false hosts="" platforms="" all_hosts=false
         while (($#)); do
             case "$1" in
                 --version) version="$2"; shift 2 ;;
@@ -1373,6 +1374,11 @@ case "$1" in
                 --jobs) parallel_jobs="$2"; shift 2 ;;
                 --prerelease) prerelease=true; shift ;;
                 --draft) draft=true; shift ;;
+                --update-formulas) formulas=true; shift ;;
+                --verify-upgrade) verify=true; shift ;;
+                --verify-upgrade-host) hosts="$2"; verify=true; shift 2 ;;
+                --verify-upgrade-platform) platforms="$2"; verify=true; shift 2 ;;
+                --verify-upgrade-all-hosts) all_hosts=true; verify=true; shift ;;
                 --isolate-source|--resume=*) shift ;;
                 *) exit 99 ;;
             esac
@@ -1380,16 +1386,59 @@ case "$1" in
         rc="${DSR_WATCH_FIXTURE_STATUS:-0}"
         receipt=$(jq -nc --arg tool "$tool" --arg version "$version" --arg sha "$source" \
             --arg output "$output" --arg run "$DSR_RUN_ID" --argjson admission "$admission" --argjson rc "$rc" \
-            --argjson parallel_jobs "$parallel_jobs" --argjson prerelease "$prerelease" --argjson draft "$draft" '
+            --argjson parallel_jobs "$parallel_jobs" --argjson prerelease "$prerelease" --argjson draft "$draft" \
+            --argjson formulas "$formulas" --argjson verify "$verify" --argjson all "$all_hosts" \
+            --arg hosts "$hosts" --arg platforms "$platforms" \
+            --arg formula_status "${DSR_WATCH_FIXTURE_FORMULAS_STATUS:-completed}" \
+            --arg upgrade_status "${DSR_WATCH_FIXTURE_UPGRADE_STATUS:-passed}" '
+            {update_formulas:$formulas,verify_upgrade:$verify,upgrade_all_hosts:$all,
+             upgrade_hosts:($hosts | split(",") | map(select(length > 0)) | unique),
+             upgrade_platforms:($platforms | split(",") | map(select(length > 0)) | unique)} as $post |
             {command:"fallback",status:(if $rc == 0 then "success" elif $rc == 1 then "partial" else "error" end),
              exit_code:$rc,details:{tool:$tool,repo:$admission.repo,version:$version,expected_sha:$sha,
                output_dir:$output,run_id:$run,build_only:false,watch_admission:$admission,parallel_jobs:$parallel_jobs,
                prerelease_requested:$prerelease,prerelease:$prerelease,draft_requested:$draft,
+               post_release_requested:$post,
                phase:(if $rc == 0 then "complete" else "build" end),
                phases:{release:(if $rc == 0 then "success" else "blocked" end)}}} |
             if .details.phases.release == "success" then .details.release =
                 {repo:$admission.repo,tag:$version,id:9,draft:$draft,prerelease:$prerelease}
-            else . end') || exit 99
+            else . end |
+            if $formulas then .details.formulas = (
+                {plan:{tool:$tool,managers:["homebrew","scoop"],package_name:$tool,
+                    homebrew_kind:"formula",homebrew_tap:"example/tap",scoop_bucket:"example/bucket"}} +
+                if $draft or $rc != 0 then
+                    {status:"skipped",reason:(if $draft then "draft" else "pipeline_incomplete" end)}
+                else {status:$formula_status,
+                    exit_code:(if $formula_status == "completed" then 0 elif $formula_status == "interrupted" then 5 else 1 end),
+                    release:{repo:$admission.repo,tag:$version,id:9,git_sha:$sha},
+                    recovery_command:"dsr release formulas fixture --push"}
+                end) else . end |
+            if $verify then .details.upgrade_verification = (
+                if $draft or $rc != 0 then
+                    {status:"skipped",reason:(if $draft then "draft" else "pipeline_incomplete" end)}
+                elif $formulas and $formula_status == "interrupted" then
+                    {status:"skipped",reason:"formula_delivery_interrupted"}
+                else
+                    {tool:$tool,expected_version:($version | ltrimstr("v")),status:$upgrade_status,
+                     verification_exit_code:(if $upgrade_status == "passed" then 0 elif $upgrade_status == "interrupted" then 5 else 1 end),
+                     dry_run:false,exit_code:(if $upgrade_status == "passed" then 0 else 1 end),
+                     found_asset:($upgrade_status == "passed"),latest_version:($version | ltrimstr("v"))} as $check |
+                    if ($post.upgrade_hosts | length) > 0 or ($post.upgrade_platforms | length) > 0 or $all then
+                        (if ($post.upgrade_hosts | length) > 0 then $post.upgrade_hosts
+                         else [range(0;([$post.upgrade_platforms | length,1] | max)) | "buildbox" + tostring] end) as $selected |
+                        {mode:"hosts",dry_run:false,status:$upgrade_status,
+                         verification_exit_code:$check.verification_exit_code,
+                         checks:[$selected | to_entries[] | .key as $index | .value as $host |
+                            ($post.upgrade_platforms[$index % ([$post.upgrade_platforms | length,1] | max)] // "linux/amd64") as $platform |
+                            $check + {host:$host,expected_platform:$platform,platform:$platform,
+                                      observed_hostname:($host + ".fixture")}]} |
+                        if $upgrade_status == "interrupted" then .checks |= .[:1] else . end |
+                        .summary = {passed:([.checks[] | select(.status == "passed")] | length),
+                            planned:0,failed:([.checks[] | select(.status == "failed" or .status == "error")] | length),
+                            skipped:0,interrupted:([.checks[] | select(.status == "interrupted")] | length)}
+                    else $check end
+                end) else . end') || exit 99
         case "${DSR_WATCH_FIXTURE_RECEIPT:-valid}" in
             empty) exit "$rc" ;;
             malformed) printf '{broken\n'; exit "$rc" ;;
@@ -1402,6 +1451,21 @@ case "$1" in
             wrong-run) receipt=$(jq '.details.run_id="another-run"' <<< "$receipt") ;;
             wrong-admission) receipt=$(jq '.details.watch_admission.run_attempt += 1' <<< "$receipt") ;;
             wrong-jobs) receipt=$(jq '.details.parallel_jobs += 1' <<< "$receipt") ;;
+            missing-post-release) receipt=$(jq 'del(.details.post_release_requested)' <<< "$receipt") ;;
+            wrong-post-release) receipt=$(jq '.details.post_release_requested.update_formulas |= not' <<< "$receipt") ;;
+            wrong-post-hosts) receipt=$(jq '.details.post_release_requested.upgrade_hosts = ["other"]' <<< "$receipt") ;;
+            wrong-post-platforms) receipt=$(jq '.details.post_release_requested.upgrade_platforms = ["windows/arm64"]' <<< "$receipt") ;;
+            wrong-post-all) receipt=$(jq '.details.post_release_requested.upgrade_all_hosts |= not' <<< "$receipt") ;;
+            missing-formulas) receipt=$(jq 'del(.details.formulas)' <<< "$receipt") ;;
+            missing-upgrade) receipt=$(jq 'del(.details.upgrade_verification)' <<< "$receipt") ;;
+            wrong-formula-release) receipt=$(jq '.details.formulas.release.id += 1' <<< "$receipt") ;;
+            wrong-upgrade-version) receipt=$(jq '.details.upgrade_verification.expected_version = "9.9.9"' <<< "$receipt") ;;
+            incomplete-upgrade) receipt=$(jq '.details.upgrade_verification |=
+                (.checks |= .[:1] | .summary.passed = 1)' <<< "$receipt") ;;
+            duplicate-upgrade) receipt=$(jq '.details.upgrade_verification |=
+                (.checks = [.checks[0],.checks[0]] | .summary.passed = 2)' <<< "$receipt") ;;
+            planned-upgrade) receipt=$(jq '.details.upgrade_verification.checks[0] |=
+                (.dry_run = true | .status = "planned")' <<< "$receipt") ;;
             missing-jobs) receipt=$(jq 'del(.details.parallel_jobs)' <<< "$receipt") ;;
             string-jobs) receipt=$(jq '.details.parallel_jobs |= tostring' <<< "$receipt") ;;
             wrong-prerelease) receipt=$(jq '.details.prerelease_requested |= not' <<< "$receipt") ;;
@@ -1582,10 +1646,10 @@ _watch_isolated_pipeline_fixture() {
 #!/usr/bin/env bash
 set -uo pipefail
 root="${DSR_ROUTING_TEST_ROOT:-$DSR_PROJECT_ROOT}"
-for module in config act_runner git_ops build_state signing sbom github; do
+for module in config act_runner git_ops build_state signing sbom github release_formulas upgrade_verify; do
     source "$root/src/$module.sh" || exit 3
 done
-source <(awk '/^(_release_file_size|_release_sha256|_release_require_publishable_artifacts|_release_sbom_policy|_check_configured_repos|_check_waiting_jobs|_watch_workflow_file|_watch_configured_repo_matches|_watch_validate_admission_json|_watch_admit_upstream|cmd_fallback)\(\) \{/{copy=1} copy{print} copy && /^\}/{copy=0}' "$root/dsr") || exit 3
+source <(awk '/^(_release_file_size|_release_sha256|_release_require_publishable_artifacts|_release_sbom_policy|_check_configured_repos|_check_waiting_jobs|_watch_workflow_file|_watch_configured_repo_matches|_watch_validate_admission_json|_watch_admit_upstream|_release_post_actions_request|cmd_fallback)\(\) \{/{copy=1} copy{print} copy && /^\}/{copy=0}' "$root/dsr") || exit 3
 JSON_MODE=true DRY_RUN=false
 log_info() { printf '%s\n' "$*" >&2; }
 log_warn() { log_info "$@"; }
@@ -1688,6 +1752,29 @@ cmd_release() {
     jq -nc --argjson prerelease "$prerelease" --argjson draft "$draft" '
         {command:"release",status:"success",exit_code:0,
          details:{repo:"Dicklesworthstone/ntm",tag:"v1.2.3",release_id:9,draft:$draft,prerelease:$prerelease}}'
+}
+# Formula publication is the external boundary. Keep the real coordinator,
+# frozen plan, release binding and advisory delivery handling above it.
+cmd_release_formulas() {
+    [[ -s "$TEST_TMPDIR/release.calls" ]] || return 99
+    printf 'formulas\n' >> "$TEST_TMPDIR/post-release.calls" || return 4
+    printf '%s\0' "$@" > "$TEST_TMPDIR/formulas.args" || return 4
+    local tool="$1" version="$2" repo="" release_id="" sha=""
+    shift 2
+    while (($#)); do
+        case "$1" in
+            --expected-repo) repo="$2"; shift 2 ;;
+            --expected-release-id) release_id="$2"; shift 2 ;;
+            --expected-sha) sha="$2"; shift 2 ;;
+            --package-name|--homebrew-kind|--homebrew-tap|--scoop-bucket) shift 2 ;;
+            --push|--skip-homebrew|--skip-scoop) shift ;;
+            *) return 99 ;;
+        esac
+    done
+    jq -nc --arg tool "$tool" --arg version "$version" --arg repo "$repo" \
+        --argjson id "$release_id" --arg sha "$sha" '
+        {command:"release-formulas",status:"success",exit_code:0,
+         details:{tool:$tool,repo:$repo,tag:$version,release_id:$id,git_sha:$sha,dry_run:false}}'
 }
 cmd_fallback "$@"
 EOF
@@ -2601,7 +2688,14 @@ PY
 _watch_refuse_completion_receipt() {
     local mode="$1" child_status="${2:-0}" check_json attempt directory
     local -a publication_args=()
-    case "${3:-}" in true) publication_args=(--prerelease) ;; draft) publication_args=(--draft) ;; esac
+    case "${3:-}" in
+        true) publication_args=(--prerelease) ;;
+        draft) publication_args=(--draft) ;;
+        post) publication_args=(--update-formulas --verify-upgrade) ;;
+        hosts) publication_args=(--verify-upgrade-host alpha,beta) ;;
+        platforms) publication_args=(--verify-upgrade-platform darwin/arm64,linux/amd64) ;;
+        allhosts) publication_args=(--verify-upgrade-all-hosts) ;;
+    esac
     harness_create_config
     _watch_configure_ntm
     check_json=$(_watch_run_json)
@@ -2920,6 +3014,8 @@ jq -nc --arg tool "$tool" --arg version "$version" --arg sha "$source" \
      details:{tool:$tool,repo:$admission.repo,version:$version,expected_sha:$sha,
        output_dir:$output,run_id:$run,build_only:false,watch_admission:$admission,parallel_jobs:$parallel_jobs,
        prerelease_requested:$prerelease,prerelease:$prerelease,draft_requested:false,
+       post_release_requested:{update_formulas:false,verify_upgrade:false,upgrade_all_hosts:false,
+           upgrade_hosts:[],upgrade_platforms:[]},
        phase:"build",phases:{release:"blocked"}}}' || exit 99
 exit 6
 EOF
@@ -4100,6 +4196,282 @@ EOF
     _watch_refuse_completion_receipt string-jobs
 }
 
+
+@test "watch post-release plans normalize explicit delivery and host selectors without launching workers" {
+    harness_create_config
+    _watch_configure_ntm
+    run --separate-stderr _routing_watch "$(_watch_run_json)" --dry-run \
+        --update-formulas --verify-upgrade-host=beta,alpha --verify-upgrade-host alpha \
+        --verify-upgrade-platform linux/amd64 --verify-upgrade-platform=darwin/arm64,linux/amd64
+    assert_equal 0 "$status"
+    jq -e '.details | .auto_fallback == false and .dry_run == true and
+        .post_release_requested == {update_formulas:true,verify_upgrade:true,upgrade_all_hosts:false,
+            upgrade_hosts:["alpha","beta"],upgrade_platforms:["darwin/arm64","linux/amd64"]}' <<< "$output"
+    [[ "$stderr" == *"--update-formulas --verify-upgrade --verify-upgrade-host alpha,beta --verify-upgrade-platform darwin/arm64,linux/amd64"* ]]
+    run --separate-stderr _routing_watch "$(_watch_run_json)" --dry-run --auto-fallback \
+        --update-formulas --verify-upgrade-all-hosts
+    assert_equal 0 "$status"
+    jq -e '.details.post_release_requested | .update_formulas and .verify_upgrade and .upgrade_all_hosts' <<< "$output"
+    [[ "$stderr" == *"--update-formulas --verify-upgrade --verify-upgrade-all-hosts"* ]]
+    [[ ! -e "$TEST_TMPDIR/fallback.args" && ! -e "$DSR_STATE_DIR/triggered.json" &&
+       ! -e "$DSR_STATE_DIR/watch.lock" && ! -e "$DSR_STATE_DIR/watch-attempts" ]]
+}
+
+@test "watch post-release rejects malformed and conflicting selectors before preflight" {
+    harness_create_config
+    _watch_configure_ntm
+    local option
+    for option in --verify-upgrade-host=alpha,,beta --verify-upgrade-host=--invalid \
+                  --verify-upgrade-platform=plan9/amd64 --verify-upgrade-platform=linux/amd64,; do
+        run _routing_watch "$(_watch_run_json)" --auto-fallback "$option"
+        assert_equal 4 "$status"
+    done
+    run _routing_watch "$(_watch_run_json)" --auto-fallback \
+        --verify-upgrade-all-hosts --verify-upgrade-host alpha
+    assert_equal 4 "$status"
+    [[ ! -e "$TEST_TMPDIR/watch-doctor.started" && ! -e "$TEST_TMPDIR/watch-check.started" &&
+       ! -e "$TEST_TMPDIR/fallback.starts" && ! -e "$DSR_STATE_DIR/triggered.json" ]]
+}
+
+@test "watch post-release reaches real fallback formula delivery and exact local updater verification" {
+    _watch_isolated_pipeline_fixture
+    yq -i '.formulas.managers = ["scoop"]' "$DSR_CONFIG_DIR/repos.d/ntm.yaml"
+    mock_command_script ntm '[[ "$*" == "upgrade --check" &&
+        -s "$TEST_TMPDIR/release.calls" && -s "$TEST_TMPDIR/formulas.args" ]] || exit 99
+        printf "upgrade\n" >> "$TEST_TMPDIR/post-release.calls"
+        printf "Latest version: v1.2.3\n"'
+    run _routing_watch "$(_watch_run_json "$DSR_WATCH_PINNED_SHA")" \
+        --auto-fallback --update-formulas --verify-upgrade
+    assert_equal 0 "$status"
+    _watch_completed
+    local attempt
+    attempt=$(jq -r '.attempts["12345"].attempt_id' "$DSR_STATE_DIR/triggered.json")
+    jq -e --arg sha "$DSR_WATCH_PINNED_SHA" '.exit_code == 0 and .details.post_release_requested ==
+        {update_formulas:true,verify_upgrade:true,upgrade_all_hosts:false,upgrade_hosts:[],upgrade_platforms:[]} and
+        .details.formulas.status == "completed" and .details.formulas.plan.managers == ["scoop"] and
+        .details.formulas.release == {repo:"Dicklesworthstone/ntm",tag:"v1.2.3",id:9,git_sha:$sha} and
+        .details.upgrade_verification.status == "passed" and
+        .details.upgrade_verification.latest_version == "1.2.3" and
+        .details.upgrade_verification.dry_run == false' "$DSR_STATE_DIR/watch-attempts/$attempt/result.json"
+    jq -e '.result_status == "valid"' "$DSR_STATE_DIR/watch-attempts/$attempt/completion.json"
+    assert_equal $'formulas\nupgrade' "$(cat "$TEST_TMPDIR/post-release.calls")"
+    jq -Rse 'split("\u0000") | index("--skip-homebrew") != null and
+        index("--expected-repo") != null and index("--expected-release-id") != null and index("--expected-sha") != null' \
+        "$TEST_TMPDIR/formulas.args"
+    run _routing_watch "$(_watch_run_json "$DSR_WATCH_PINNED_SHA")" \
+        --auto-fallback --update-formulas --verify-upgrade
+    assert_equal 0 "$status"
+    jq -e '.attempts["12345"] | .status == "succeeded" and .attempt == 1 and
+        .formulas.status == "completed" and .upgrade_verification.status == "passed"' "$DSR_STATE_DIR/triggered.json"
+    assert_equal 1 "$(wc -l < "$TEST_TMPDIR/release.calls" | tr -d ' ')"
+    assert_equal 2 "$(wc -l < "$TEST_TMPDIR/post-release.calls" | tr -d ' ')"
+}
+
+@test "watch post-release draft plans both hooks without delivering or probing unpublished assets" {
+    _watch_isolated_pipeline_fixture
+    yq -i '.formulas.managers = ["scoop"]' "$DSR_CONFIG_DIR/repos.d/ntm.yaml"
+    mock_command_script ntm 'printf "unexpected\n" >> "$TEST_TMPDIR/post-release.calls"; exit 99'
+    run _routing_watch "$(_watch_run_json "$DSR_WATCH_PINNED_SHA")" \
+        --auto-fallback --draft --update-formulas --verify-upgrade
+    assert_equal 0 "$status"
+    _watch_completed
+    run _routing_watch '{"details":{"throttled":[]}}'
+    assert_equal 0 "$status"
+    jq -e '.attempts["12345"] | .status == "succeeded" and .release.draft == true and
+        .post_release_requested.update_formulas and .post_release_requested.verify_upgrade and
+        .formulas.status == "skipped" and .formulas.reason == "draft" and
+        .upgrade_verification == {status:"skipped",reason:"draft"}' "$DSR_STATE_DIR/triggered.json"
+    [[ ! -e "$TEST_TMPDIR/post-release.calls" && ! -e "$TEST_TMPDIR/formulas.args" ]]
+}
+
+@test "watch post-release advisory failures preserve publication success and never repeat the release" {
+    harness_create_config
+    _watch_configure_ntm
+    DSR_WATCH_FIXTURE_FORMULAS_STATUS=failed DSR_WATCH_FIXTURE_UPGRADE_STATUS=failed \
+        run _routing_watch "$(_watch_run_json)" --auto-fallback --update-formulas --verify-upgrade
+    assert_equal 0 "$status"
+    _watch_completed
+    run _routing_watch "$(_watch_run_json)" --auto-fallback --update-formulas --verify-upgrade
+    assert_equal 0 "$status"
+    jq -e '.attempts["12345"] | .status == "succeeded" and .attempt == 1 and
+        .result_status == "valid" and .next_retry_at == null and .release.id == 9 and
+        .formulas.status == "failed" and .formulas.exit_code == 1 and
+        (.formulas.recovery_command | length > 0) and
+        .upgrade_verification.status == "failed" and .upgrade_verification.verification_exit_code == 1' \
+        "$DSR_STATE_DIR/triggered.json"
+    assert_equal 1 "$(wc -l < "$TEST_TMPDIR/fallback.starts" | tr -d ' ')"
+}
+
+@test "watch post-release interrupted formula delivery retains the skipped updater without retrying publication" {
+    harness_create_config
+    _watch_configure_ntm
+    DSR_WATCH_FIXTURE_FORMULAS_STATUS=interrupted \
+        run _routing_watch "$(_watch_run_json)" --auto-fallback --update-formulas --verify-upgrade
+    assert_equal 0 "$status"
+    _watch_completed
+    run _routing_watch "$(_watch_run_json)" --auto-fallback --update-formulas --verify-upgrade
+    assert_equal 0 "$status"
+    jq -e '.attempts["12345"] | .status == "succeeded" and .formulas.status == "interrupted" and
+        .upgrade_verification == {status:"skipped",reason:"formula_delivery_interrupted"}' "$DSR_STATE_DIR/triggered.json"
+    assert_equal 1 "$(wc -l < "$TEST_TMPDIR/fallback.starts" | tr -d ' ')"
+}
+
+@test "watch post-release binds normalized complete multi-host and platform results" {
+    harness_create_config
+    _watch_configure_ntm
+    run _routing_watch "$(_watch_run_json)" --auto-fallback --verify-upgrade-host=beta,alpha \
+        --verify-upgrade-host alpha --verify-upgrade-platform=linux/amd64,darwin/arm64
+    assert_equal 0 "$status"
+    _watch_completed
+    run _routing_watch '{"details":{"throttled":[]}}'
+    assert_equal 0 "$status"
+    jq -e '.attempts["12345"] | .status == "succeeded" and
+        .post_release_requested == {update_formulas:false,verify_upgrade:true,upgrade_all_hosts:false,
+            upgrade_hosts:["alpha","beta"],upgrade_platforms:["darwin/arm64","linux/amd64"]} and
+        .upgrade_verification.status == "passed" and .upgrade_verification.summary.passed == 2 and
+        (.upgrade_verification.checks | map(.host) | sort) == ["alpha","beta"] and
+        (.upgrade_verification.checks | map(.expected_platform) | sort) == ["darwin/arm64","linux/amd64"]' \
+        "$DSR_STATE_DIR/triggered.json"
+    jq -Rse 'split("\u0000") | index("--verify-upgrade") != null and
+        .[index("--verify-upgrade-host") + 1] == "alpha,beta" and
+        .[index("--verify-upgrade-platform") + 1] == "darwin/arm64,linux/amd64"' "$TEST_TMPDIR/fallback.args"
+}
+
+@test "watch post-release interrupted host verification preserves the completed publication" {
+    harness_create_config
+    _watch_configure_ntm
+    DSR_WATCH_FIXTURE_UPGRADE_STATUS=interrupted run _routing_watch "$(_watch_run_json)" \
+        --auto-fallback --verify-upgrade-host alpha,beta
+    assert_equal 0 "$status"
+    _watch_completed
+    run _routing_watch "$(_watch_run_json)" --auto-fallback --verify-upgrade-host alpha,beta
+    assert_equal 0 "$status"
+    jq -e '.attempts["12345"] | .status == "succeeded" and .attempt == 1 and
+        .upgrade_verification.status == "interrupted" and .upgrade_verification.summary.interrupted == 1' \
+        "$DSR_STATE_DIR/triggered.json"
+    assert_equal 1 "$(wc -l < "$TEST_TMPDIR/fallback.starts" | tr -d ' ')"
+}
+
+@test "watch post-release retains the policy for pending work and retryable failures across restarts" {
+    harness_create_config
+    _watch_configure_ntm
+    local observations status_first
+    observations=$(_watch_multiple_runs_json | jq '.details.throttled |= .[:2]')
+    DSR_WATCH_FIXTURE_WAIT="$TEST_TMPDIR/finish-child" DSR_WATCH_FIXTURE_STATUS=6 \
+        run _routing_watch "$observations" --auto-fallback --update-formulas \
+        --verify-upgrade-host=alpha,beta --max-concurrent 1 --retry-delay 1
+    status_first=$status
+    touch "$TEST_TMPDIR/finish-child"
+    assert_equal 0 "$status_first"
+    _watch_completed
+    run _routing_watch '{"details":{"throttled":[]}}' --retry-delay 1
+    assert_equal 0 "$status"
+    jq -e '.pending["12346"].post_release_requested == .attempts["12345"].post_release_requested and
+        .pending["12346"].post_release_requested.update_formulas and
+        .attempts["12345"].status == "failed"' "$DSR_STATE_DIR/triggered.json"
+    cp "$DSR_STATE_DIR/triggered.json" "$TEST_TMPDIR/post-release-journal.json"
+    sleep 1
+    run _routing_watch "$observations" --auto-fallback --retry-delay 1
+    assert_equal 0 "$status"
+    cmp "$TEST_TMPDIR/post-release-journal.json" "$DSR_STATE_DIR/triggered.json"
+    run _routing_watch "$observations" --auto-fallback --update-formulas --verify-upgrade-host gamma --retry-delay 1
+    assert_equal 0 "$status"
+    cmp "$TEST_TMPDIR/post-release-journal.json" "$DSR_STATE_DIR/triggered.json"
+    assert_equal 1 "$(wc -l < "$TEST_TMPDIR/fallback.starts" | tr -d ' ')"
+    run _routing_watch "$observations" --auto-fallback --update-formulas \
+        --verify-upgrade-host=beta,alpha --verify-upgrade-host alpha --retry-delay 1
+    assert_equal 0 "$status"
+    _watch_completed 12345
+    _watch_completed 12346
+    jq -e '.pending == {} and .attempts["12345"].attempt == 2 and .attempts["12346"].attempt == 1 and
+        all(.attempts[]; .post_release_requested.update_formulas and
+            .post_release_requested.upgrade_hosts == ["alpha","beta"])' "$DSR_STATE_DIR/triggered.json"
+    assert_equal 3 "$(wc -l < "$TEST_TMPDIR/fallback.starts" | tr -d ' ')"
+}
+
+@test "watch post-release legacy attempts cannot acquire new opt-ins during recovery" {
+    harness_create_config
+    _watch_configure_ntm
+    local check_json directory
+    check_json=$(_watch_run_json)
+    DSR_WATCH_FIXTURE_STATUS=6 run _routing_watch "$check_json" --auto-fallback --retry-delay 1
+    assert_equal 0 "$status"
+    _watch_completed
+    directory="$DSR_STATE_DIR/watch-attempts/$(jq -r '.attempts["12345"].attempt_id' "$DSR_STATE_DIR/triggered.json")"
+    # Model an old journal while retaining its original default-only evidence.
+    jq 'del(.attempts["12345"].post_release_requested)' "$DSR_STATE_DIR/triggered.json" > "$TEST_TMPDIR/legacy-journal.json"
+    mv "$TEST_TMPDIR/legacy-journal.json" "$DSR_STATE_DIR/triggered.json"
+    cp "$directory/result.json" "$TEST_TMPDIR/legacy-result.json"
+    cp "$directory/completion.json" "$TEST_TMPDIR/legacy-completion.json"
+    run _routing_watch '{"details":{"throttled":[]}}' --retry-delay 1
+    assert_equal 0 "$status"
+    cp "$DSR_STATE_DIR/triggered.json" "$TEST_TMPDIR/reconciled-journal.json"
+    sleep 1
+    run _routing_watch "$check_json" --auto-fallback --retry-delay 1 --update-formulas --verify-upgrade
+    assert_equal 0 "$status"
+    cmp "$TEST_TMPDIR/reconciled-journal.json" "$DSR_STATE_DIR/triggered.json"
+    assert_equal 1 "$(wc -l < "$TEST_TMPDIR/fallback.starts" | tr -d ' ')"
+    run _routing_watch "$check_json" --auto-fallback --retry-delay 1
+    assert_equal 0 "$status"
+    _watch_completed
+    jq -e '.attempts["12345"] | .attempt == 2 and
+        .post_release_requested == {update_formulas:false,verify_upgrade:false,upgrade_all_hosts:false,
+            upgrade_hosts:[],upgrade_platforms:[]}' "$DSR_STATE_DIR/triggered.json"
+    cmp "$TEST_TMPDIR/legacy-result.json" "$directory/result.json"
+    cmp "$TEST_TMPDIR/legacy-completion.json" "$directory/completion.json"
+}
+
+@test "watch post-release refuses a missing worker policy" {
+    _watch_refuse_completion_receipt missing-post-release 0 post
+}
+
+@test "watch post-release refuses an altered worker policy" {
+    _watch_refuse_completion_receipt wrong-post-release 0 post
+}
+
+@test "watch post-release refuses altered host selection in the worker result" {
+    _watch_refuse_completion_receipt wrong-post-hosts 0 hosts
+}
+
+@test "watch post-release refuses altered platform selection in the worker result" {
+    _watch_refuse_completion_receipt wrong-post-platforms 0 platforms
+}
+
+@test "watch post-release refuses altered all-host selection in the worker result" {
+    _watch_refuse_completion_receipt wrong-post-all 0 allhosts
+}
+
+@test "watch post-release requires the requested formula delivery report" {
+    _watch_refuse_completion_receipt missing-formulas 0 post
+}
+
+@test "watch post-release requires the requested upgrade verification report" {
+    _watch_refuse_completion_receipt missing-upgrade 0 post
+}
+
+@test "watch post-release refuses formula evidence for another release" {
+    _watch_refuse_completion_receipt wrong-formula-release 0 post
+}
+
+@test "watch post-release refuses updater evidence for another version" {
+    _watch_refuse_completion_receipt wrong-upgrade-version 0 post
+}
+
+@test "watch post-release refuses incomplete successful host verification" {
+    _watch_refuse_completion_receipt incomplete-upgrade 0 hosts
+}
+
+@test "watch post-release refuses incomplete successful platform verification" {
+    _watch_refuse_completion_receipt incomplete-upgrade 0 platforms
+}
+
+@test "watch post-release refuses duplicate successful host verification" {
+    _watch_refuse_completion_receipt duplicate-upgrade 0 hosts
+}
+
+@test "watch post-release refuses planned host checks represented as verified" {
+    _watch_refuse_completion_receipt planned-upgrade 0 hosts
+}
 
 @test "watch prerelease plans explicit publication without enabling workers or writing state" {
     harness_create_config

@@ -1715,6 +1715,8 @@ dsr watch --auto-fallback --max-concurrent 4    # Admit up to four fallback pipe
 dsr watch --auto-fallback --max-concurrent 2 --jobs 4  # Four target builds per release
 dsr watch --auto-fallback --prerelease         # Publish automatic fallbacks as prereleases
 dsr watch --auto-fallback --draft              # Stage verified releases for review
+dsr watch --auto-fallback --update-formulas    # Deliver Homebrew/Scoop updates after release
+dsr watch --auto-fallback --verify-upgrade-all-hosts  # Check updaters on configured hosts
 dsr watch --notify desktop                      # Desktop notifications
 dsr watch --daemon --auto-fallback               # Start an admitted background watcher
 dsr watch --status                              # Inspect the background watcher
@@ -1802,6 +1804,22 @@ choice across restarts. The watcher verifies the release ID, repository, tag and
 visibility in the fallback result before marking the attempt successful. To
 publish a reviewed ordinary draft, use the retained watcher artifact directory
 with `dsr release TOOL VERSION --artifacts DIR --resume --publish-draft`.
+
+Use `--update-formulas` to run the fallback pipeline's configured Homebrew and
+Scoop delivery after verified public publication. Use `--verify-upgrade` for the
+local updater check, or select configured hosts with `--verify-upgrade-host`,
+`--verify-upgrade-platform`, or `--verify-upgrade-all-hosts`. Host and platform
+options accept comma-separated selections and imply verification. These steps
+are opt-in; they do not enable automatic fallback on their own, and draft
+releases skip them.
+
+The watcher retains the requested delivery and verification policy with pending
+runs and started attempts. Restart with the same policy to recover retained
+work; a changed selection withholds the run without consuming another attempt.
+After publication, package-update and updater-check outcomes remain advisory
+and separate from release success. A failed downstream step does not cause the
+watcher to rebuild or republish a successful release. Use the fallback report's
+standalone recovery information to retry the affected step.
 
 `--max-concurrent` accepts 1–32. Target builds within each fallback remain serial
 unless `--parallel` / `-p`, `--parallel=N`, or `--jobs N` is selected. Bare

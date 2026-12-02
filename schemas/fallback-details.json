@@ -24,6 +24,41 @@
       "type": "boolean",
       "description": "Whether --prerelease explicitly requires prerelease publication"
     },
+    "post_release_requested": {
+      "type": "object",
+      "description": "Explicit post-publication policy shared with watch. Selector arrays are sorted and unique; host selectors imply upgrade verification. Advisory delivery failures preserve the successful publication outcome.",
+      "required": ["update_formulas", "verify_upgrade", "upgrade_all_hosts", "upgrade_hosts", "upgrade_platforms"],
+      "additionalProperties": false,
+      "properties": {
+        "update_formulas": { "type": "boolean" },
+        "verify_upgrade": { "type": "boolean" },
+        "upgrade_all_hosts": { "type": "boolean" },
+        "upgrade_hosts": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_-]*$" }
+        },
+        "upgrade_platforms": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "enum": ["linux/amd64", "linux/arm64", "linux/386", "linux/armv7", "darwin/amd64", "darwin/arm64", "windows/amd64", "windows/arm64", "windows/386", "freebsd/amd64"] }
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "upgrade_all_hosts": { "const": true } } },
+          "then": { "properties": { "upgrade_hosts": { "maxItems": 0 } } }
+        },
+        {
+          "if": { "properties": { "verify_upgrade": { "const": false } } },
+          "then": { "properties": {
+            "upgrade_all_hosts": { "const": false },
+            "upgrade_hosts": { "maxItems": 0 },
+            "upgrade_platforms": { "maxItems": 0 }
+          } }
+        }
+      ]
+    },
     "dispatch": {
       "type": "object",
       "description": "Configured downstream handoff after confirmed publication, including strict recovery. Delivery failure does not change the successful release outcome; the saved outbox supports independent recovery.",

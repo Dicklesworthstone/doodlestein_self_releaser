@@ -2155,6 +2155,57 @@ _check_print_result() {
 # WATCH SUBCOMMAND - Continuous Monitoring Daemon
 # ============================================================================
 
+# Bind optional post-publication work to its explicit CLI selection. This is
+# syntax-only: host recipes and package destinations remain the fallback
+# coordinator's responsibility, before it builds or publishes anything.
+_release_post_actions_request() {
+    local update_formulas="$1" verify_upgrade="$2" hosts="" platforms="" all_hosts=false value
+    shift 2
+    [[ "$update_formulas" == true || "$update_formulas" == false ]] || return 4
+    [[ "$verify_upgrade" == true || "$verify_upgrade" == false ]] || return 4
+    while (($#)); do
+        case "$1" in
+            --host|--platform)
+                [[ $# -ge 2 && -n "$2" && "$2" != -* && "$2" != ,* && "$2" != *, && "$2" != *,,* ]] || {
+                    log_error "Upgrade verification requires a nonempty comma-separated selector"
+                    return 4
+                }
+                value="$2"
+                if [[ "$1" == --host ]]; then hosts+="${hosts:+,}$value"
+                else platforms+="${platforms:+,}$value"; fi
+                verify_upgrade=true
+                shift 2 ;;
+            --all-hosts) all_hosts=true; verify_upgrade=true; shift ;;
+            *) log_error "Invalid post-release verification selector: $1"; return 4 ;;
+        esac
+    done
+    if [[ -n "$hosts" && "$all_hosts" == true ]]; then
+        log_error "--verify-upgrade-all-hosts cannot be combined with --verify-upgrade-host"
+        return 4
+    fi
+    jq -nce --argjson formulas "$update_formulas" --argjson verify "$verify_upgrade" \
+        --argjson all "$all_hosts" --arg hosts "$hosts" --arg platforms "$platforms" \
+        --arg pattern "$(dsr_platform_pattern)" '
+        {update_formulas:$formulas,verify_upgrade:$verify,upgrade_all_hosts:$all,
+         upgrade_hosts:($hosts | split(",") | map(select(length > 0)) | unique),
+         upgrade_platforms:($platforms | split(",") | map(select(length > 0)) | unique)} |
+        select(all(.upgrade_hosts[]; test("\\A[A-Za-z][A-Za-z0-9_-]*\\z")) and
+            all(.upgrade_platforms[]; (test("[[:cntrl:]]") | not) and test($pattern)))
+    ' || { log_error "Invalid upgrade verification host or platform selection"; return 4; }
+}
+
+# Values are admitted names/platforms without newlines. Emit one literal argv
+# element per line; callers capture the status before forming a Bash array.
+_release_post_actions_arguments() {
+    jq -r '
+        (if .update_formulas then "--update-formulas" else empty end),
+        (if .verify_upgrade then "--verify-upgrade" else empty end),
+        (if (.upgrade_hosts | length) > 0 then "--verify-upgrade-host",(.upgrade_hosts | join(",")) else empty end),
+        (if (.upgrade_platforms | length) > 0 then "--verify-upgrade-platform",(.upgrade_platforms | join(",")) else empty end),
+        (if .upgrade_all_hosts then "--verify-upgrade-all-hosts" else empty end)
+    ' <<< "$1"
+}
+
 # State file paths
 _WATCH_STATE_DIR="${DSR_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/dsr}"
 _WATCH_TRIGGERED_FILE="$_WATCH_STATE_DIR/triggered.json"
@@ -2172,6 +2223,7 @@ _WATCH_MAX_CONCURRENT=2
 _WATCH_PARALLEL_JOBS=1
 _WATCH_PRERELEASE=false
 _WATCH_DRAFT=false
+_WATCH_POST_RELEASE_REQUEST='{"update_formulas":false,"verify_upgrade":false,"upgrade_all_hosts":false,"upgrade_hosts":[],"upgrade_platforms":[]}'
 
 # Internal state
 _WATCH_RUNNING=false
@@ -2211,8 +2263,18 @@ _watch_load_triggered() {
         return 0
     fi
     [[ -f "$_WATCH_TRIGGERED_FILE" && ! -L "$_WATCH_TRIGGERED_FILE" ]] || return 4
-    jq -ces '
+    jq -ces --arg platform_pattern "$(dsr_platform_pattern)" '
         def integer: type == "number" and floor == .;
+        def post_release_request:
+            type == "object" and
+            keys == ["update_formulas","upgrade_all_hosts","upgrade_hosts","upgrade_platforms","verify_upgrade"] and
+            ([.update_formulas,.verify_upgrade,.upgrade_all_hosts] | all(.[]; type == "boolean")) and
+            (.upgrade_hosts | type == "array" and . == unique and
+                all(.[]; type == "string" and test("\\A[A-Za-z][A-Za-z0-9_-]*\\z"))) and
+            (.upgrade_platforms | type == "array" and . == unique and
+                all(.[]; type == "string" and (test("[[:cntrl:]]") | not) and test($platform_pattern))) and
+            ((.upgrade_all_hosts | not) or (.upgrade_hosts | length == 0)) and
+            (.verify_upgrade or (.upgrade_all_hosts == false and .upgrade_hosts == [] and .upgrade_platforms == []));
         def source_identity:
             (.tool | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9._-]*$")) and
             (.repo | type == "string" and test("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")) and
@@ -2237,6 +2299,7 @@ _watch_load_triggered() {
                     ((has("parallel_jobs") | not) or (.parallel_jobs | integer and . >= 1 and . <= 32)) and
                     ((has("prerelease_requested") | not) or (.prerelease_requested | type == "boolean")) and
                     ((has("draft_requested") | not) or (.draft_requested | type == "boolean")) and
+                    ((has("post_release_requested") | not) or (.post_release_requested | post_release_request)) and
                     (.resume_run_id | type == "string" and
                         (. == "" or test("^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")))
                 )
@@ -2246,10 +2309,11 @@ _watch_load_triggered() {
                     (.key | test("^[1-9][0-9]{0,15}$")) and
                     ($state.runs[.key] == null) and (($state.attempts // {})[.key] == null) and
                     (.value | type == "object" and
-                        ((keys - ["workflow_event","workflow_id","workflow_path","run_attempt","prerelease_requested","draft_requested"]) ==
+                        ((keys - ["workflow_event","workflow_id","workflow_path","run_attempt","prerelease_requested","draft_requested","post_release_requested"]) ==
                             ["head_sha","isolate_source","queued_epoch","repo","tool","version"]) and
                         ((has("prerelease_requested") | not) or (.prerelease_requested | type == "boolean")) and
                         ((has("draft_requested") | not) or (.draft_requested | type == "boolean")) and
+                        ((has("post_release_requested") | not) or (.post_release_requested | post_release_request)) and
                         ((has("workflow_event") | not) or (.workflow_event | type == "object")) and
                         ((has("workflow_path") | not) or (.workflow_path | type == "string")) and
                         ((has("workflow_id") | not) or (.workflow_id | integer and . >= 1 and . <= 9007199254740991)) and
@@ -2301,7 +2365,90 @@ _watch_fallback_result_evidence() (
     [[ -f "$path" && ! -L "$path" ]] || return 4
     before=$(_release_sha256 "$path") || return 4
     [[ "$before" =~ ^[0-9a-f]{64}$ ]] || return 4
-    facts=$(jq -ces --argjson identity "$identity" --argjson observed "$observed_exit" '
+    facts=$(jq -ces --argjson identity "$identity" --argjson observed "$observed_exit" \
+        --arg platform_pattern "$(dsr_platform_pattern)" '
+        def post_release_reports:
+            . as $details | $identity.post_release_requested as $request |
+            if $request == null or $observed != 0 then true else
+                (if $request.update_formulas then
+                    .formulas | type == "object" and .plan.tool == $identity.tool and
+                    (if $identity.draft_requested then .status == "skipped" and .reason == "draft"
+                     else
+                        (.status | IN("completed","partial","failed","interrupted")) and
+                        (.exit_code | type == "number" and floor == . and . >= 0 and . <= 255) and
+                        ((.status == "completed") == (.exit_code == 0)) and
+                        (if .release != null or .status == "completed" then
+                            .release == {repo:$identity.repo,tag:$identity.version,
+                                id:$details.release.id,git_sha:$identity.expected_sha}
+                         else true end)
+                     end)
+                 else .formulas == null end) and
+                (if $request.verify_upgrade then
+                    .upgrade_verification | type == "object" and
+                    (if $identity.draft_requested then .status == "skipped" and .reason == "draft"
+                     elif $request.update_formulas and $details.formulas.status == "interrupted" then
+                        .status == "skipped" and .reason == "formula_delivery_interrupted"
+                     else
+                        (.status | IN("passed","failed","error","interrupted")) and
+                        (.verification_exit_code | type == "number" and floor == . and . >= 0 and . <= 255) and
+                        (if .status == "passed" then .verification_exit_code == 0
+                         elif .status == "interrupted" then .verification_exit_code == 5
+                         elif .status == "failed" then .verification_exit_code == 1
+                         else true end) and
+                        (if $request.upgrade_all_hosts or ($request.upgrade_hosts | length) > 0 or
+                            ($request.upgrade_platforms | length) > 0 then
+                            .mode == "hosts" and
+                            (if .status == "error" then true else
+                                .checks as $checks |
+                                .dry_run == false and
+                                ($checks | type == "array" and length > 0 and
+                                    (map(.host) | length == (unique | length)) and
+                                    all(.[]; type == "object" and
+                                        .tool == $identity.tool and
+                                        .expected_version == ($identity.version | ltrimstr("v")) and
+                                        (.host | type == "string" and test("\\A[A-Za-z][A-Za-z0-9_-]*\\z")) and
+                                        (.expected_platform | type == "string" and
+                                            (test("[[:cntrl:]]") | not) and test($platform_pattern)) and
+                                        .dry_run == false and
+                                        (.verification_exit_code | type == "number" and floor == . and . >= 0 and . <= 255) and
+                                        (if .status == "passed" then
+                                            .verification_exit_code == 0 and .exit_code == 0 and
+                                            .found_asset == true and .latest_version == .expected_version and
+                                            .platform == .expected_platform and
+                                            (.observed_hostname | type == "string" and length > 0)
+                                         elif .status == "interrupted" then .verification_exit_code == 5
+                                         else (.status == "failed" or .status == "error") and
+                                            .verification_exit_code != 0 and .verification_exit_code != 5 end) and
+                                        (.host as $host | $request.upgrade_hosts == [] or
+                                            ($request.upgrade_hosts | index($host)) != null) and
+                                        (.expected_platform as $platform | $request.upgrade_platforms == [] or
+                                            ($request.upgrade_platforms | index($platform)) != null))) and
+                                .summary == {
+                                    passed:([$checks[] | select(.status == "passed")] | length),planned:0,
+                                    failed:([$checks[] | select(.status == "failed" or .status == "error")] | length),skipped:0,
+                                    interrupted:([$checks[] | select(.status == "interrupted")] | length)} and
+                                (if .status == "interrupted" then
+                                    .summary.interrupted == 1 and $checks[-1].status == "interrupted"
+                                 else
+                                    .summary.interrupted == 0 and
+                                    (if .status == "passed" then .summary.passed == ($checks | length)
+                                     else .summary.failed > 0 end) and
+                                    (if $request.upgrade_hosts != [] and $request.upgrade_platforms == []
+                                     then ($checks | map(.host) | sort) == $request.upgrade_hosts else true end) and
+                                    (if $request.upgrade_platforms != []
+                                     then ($checks | map(.expected_platform) | unique) == $request.upgrade_platforms else true end)
+                                 end)
+                             end)
+                         else .mode == null and
+                            (.status == "error" or (.tool == $identity.tool and
+                                .expected_version == ($identity.version | ltrimstr("v")) and
+                                .dry_run == false and
+                                (if .status == "passed" then .exit_code == 0 and .found_asset == true and
+                                    .latest_version == .expected_version else true end)))
+                         end)
+                     end)
+                 else .upgrade_verification == null end)
+            end;
         if length == 1 and (.[0] | type == "object" and
             .command == "fallback" and .exit_code == $observed and
             .status == (if $observed == 0 then "success" elif $observed == 1 then "partial" else "error" end) and
@@ -2309,7 +2456,12 @@ _watch_fallback_result_evidence() (
                 ({tool,repo,version,expected_sha,output_dir,run_id,watch_admission,build_only} +
                     (if ($identity | has("parallel_jobs")) then {parallel_jobs} else {} end) +
                     (if ($identity | has("prerelease_requested")) then {prerelease_requested} else {} end) +
-                    (if ($identity | has("draft_requested")) then {draft_requested} else {} end)) == $identity and
+                    (if ($identity | has("draft_requested")) then {draft_requested} else {} end) +
+                    (if ($identity | has("post_release_requested")) then {post_release_requested} else {} end)) == $identity and
+                (if ($identity | has("post_release_requested")) then true else
+                    (has("post_release_requested") | not) or .post_release_requested ==
+                        {update_formulas:false,verify_upgrade:false,upgrade_all_hosts:false,upgrade_hosts:[],upgrade_platforms:[]}
+                 end) and
                 (if ($identity | has("draft_requested")) then
                     if .phases.release == "success" then
                         .release as $r | $r.repo == $identity.repo and $r.tag == $identity.version and
@@ -2325,6 +2477,7 @@ _watch_fallback_result_evidence() (
                 (.phase | type == "string" and length > 0) and
                 (.phases | type == "object" and
                     (.release | IN("pending","blocked","failed","partial","success","skipped"))) and
+                post_release_reports and
                 (if $observed == 0 then .phase == "complete" and .phases.release == "success"
                  else .phase != "plan" and .phase != "complete" end)))
         then .[0].details | {publication_complete:(.phases.release == "success"),
@@ -2337,7 +2490,10 @@ _watch_fallback_result_evidence() (
                  (.error | IN("Release visibility or prerelease mode differs from the requested result",
                               "Published release differs from the original strict creation custody"))))} +
             (if ($identity | has("draft_requested")) and .phases.release == "success"
-             then {release:(.release | {repo,tag,id,draft,prerelease})} else {} end)
+             then {release:(.release | {repo,tag,id,draft,prerelease})} else {} end) +
+            (if ($identity | has("post_release_requested")) then
+                {formulas,upgrade_verification} | with_entries(select(.value != null))
+             else {} end)
         else error("fallback result does not match the scheduled invocation and observed exit") end
     ' "$path" 2>/dev/null) || return 4
     [[ -f "$path" && ! -L "$path" ]] || return 4
@@ -2371,7 +2527,8 @@ _watch_retry_result_verified() (
          watch_admission,build_only:false} +
          (if has("parallel_jobs") then {parallel_jobs} else {} end) +
          (if has("prerelease_requested") then {prerelease_requested} else {} end) +
-         (if has("draft_requested") then {draft_requested} else {} end)' <<< "$record") || return 1
+         (if has("draft_requested") then {draft_requested} else {} end) +
+         (if has("post_release_requested") then {post_release_requested} else {} end)' <<< "$record") || return 1
     evidence=$(_watch_fallback_result_evidence "$directory/result.json" "$identity" "$rc") || return 1
     [[ "$(jq -r .sha256 <<< "$evidence")" == "$(jq -r .result_sha256 <<< "$receipt")" ]] || return 1
     jq -e '.publication_complete == false and .publication_unconfirmed == false' <<< "$evidence" >/dev/null
@@ -2411,7 +2568,8 @@ _watch_reconcile_attempts() {
                  watch_admission,build_only:false} +
                  (if has("parallel_jobs") then {parallel_jobs} else {} end) +
                  (if has("prerelease_requested") then {prerelease_requested} else {} end) +
-                 (if has("draft_requested") then {draft_requested} else {} end)' <<< "$record") || return 4
+                 (if has("draft_requested") then {draft_requested} else {} end) +
+                 (if has("post_release_requested") then {post_release_requested} else {} end)' <<< "$record") || return 4
             result_valid=false
             result_evidence=""
             if jq -e '.result_status == "valid" and
@@ -2446,6 +2604,8 @@ _watch_reconcile_attempts() {
                     result_status:(if $valid then "valid" else "invalid" end),
                     next_retry_at:(if $outcome == "failed" then $receipt.finished_epoch + $delay else null end)}
                     + (if $valid and $evidence.release != null then {release:$evidence.release} else {} end)
+                    + (if $valid then $evidence | {formulas,upgrade_verification} |
+                        with_entries(select(.value != null)) else {} end)
                     + (if $outcome == "blocked" then
                         {error:$error}
                        else {} end))
@@ -2506,7 +2666,7 @@ _watch_run_attempt() (
     # The launcher acquired this descriptor before publishing the journal.
     # Keep it inherited by fallback and its descendants until they all exit.
     local attempt_fd="$9" isolate_source="${10}" watch_admission="${11}" parallel_jobs="${12}"
-    local prerelease="${13}" draft="${14}"
+    local prerelease="${13}" draft="${14}" post_release_requested="${15}"
     local rc=0 temporary finished
     local result_identity result_evidence result_status=invalid result_sha="" result_error=""
     # The worker must outlive --once without keeping the watcher mutex held.
@@ -2527,6 +2687,13 @@ _watch_run_attempt() (
     args+=(--output-dir "$output" --watch-admission "$watch_admission" --jobs "$parallel_jobs")
     $prerelease && args+=(--prerelease)
     $draft && args+=(--draft)
+    local post_arguments
+    local -a post_args=()
+    post_arguments=$(_release_post_actions_arguments "$post_release_requested") || return 4
+    if [[ -n "$post_arguments" ]]; then
+        mapfile -t post_args <<< "$post_arguments"
+        args+=("${post_args[@]}")
+    fi
     [[ -z "$resume" ]] || args+=("--resume=$resume")
     export DSR_RUN_ID="watch-$run_id-$attempt"
     # The worker reports the terminal event only after its completion receipt
@@ -2545,10 +2712,11 @@ _watch_run_attempt() (
     wait "$fallback_pid" || rc=$?
     result_identity=$(jq -nc --arg tool "$tool" --arg version "$version" --arg sha "$sha" \
         --arg output "$output" --arg run "$DSR_RUN_ID" --argjson admission "$watch_admission" \
-        --argjson parallel_jobs "$parallel_jobs" --argjson prerelease "$prerelease" --argjson draft "$draft" '
+        --argjson parallel_jobs "$parallel_jobs" --argjson prerelease "$prerelease" --argjson draft "$draft" \
+        --argjson post_release "$post_release_requested" '
         {tool:$tool,repo:$admission.repo,version:$version,expected_sha:$sha,output_dir:$output,
          run_id:$run,watch_admission:$admission,build_only:false,parallel_jobs:$parallel_jobs,
-         prerelease_requested:$prerelease,draft_requested:$draft}') || return 4
+         prerelease_requested:$prerelease,draft_requested:$draft,post_release_requested:$post_release}') || return 4
     if result_evidence=$(_watch_fallback_result_evidence "$directory/result.json" "$result_identity" "$rc"); then
         result_status=valid
         result_sha=$(jq -r .sha256 <<< "$result_evidence") || return 4
@@ -2604,6 +2772,7 @@ _watch_run_attempt() (
 _watch_launch_attempt() {
     local run_id="$1" tool="$2" repo="$3" version="$4" sha="$5" attempt="$6" resume="$7"
     local isolate_source="$8" watch_admission="$9" parallel_jobs="${10}" prerelease="${11}" draft="${12}"
+    local post_release_requested="${13}"
     local state launch_state directory now timestamp attempt_fd output="$_WATCH_STATE_DIR/watch-artifacts/$run_id"
     local fallback_log="$_WATCH_STATE_DIR/fallback-${run_id}.log" worker_pid launch_status=5
     if [[ -n "${DSR_WATCH_DAEMON_LIFETIME_FD:-}" ]]; then
@@ -2634,12 +2803,12 @@ _watch_launch_attempt() {
         --arg sha "$sha" --arg directory "${directory##*/}" --arg resume "$resume" --arg timestamp "$timestamp" \
         --argjson attempt "$attempt" --argjson now "$now" --argjson isolate_source "$isolate_source" \
         --argjson admission "$watch_admission" --argjson parallel_jobs "$parallel_jobs" \
-        --argjson prerelease "$prerelease" --argjson draft "$draft" '
+        --argjson prerelease "$prerelease" --argjson draft "$draft" --argjson post_release "$post_release_requested" '
         del(.pending[$id]) | .runs[$id] = $timestamp | .last_check = $timestamp |
         .attempts[$id] = {attempt:$attempt,attempt_id:$directory,tool:$tool,repo:$repo,version:$version,
             head_sha:$sha,status:"starting",started_epoch:$now,next_retry_at:null,resume_run_id:$resume,
             isolate_source:$isolate_source,watch_admission:$admission,parallel_jobs:$parallel_jobs,
-            prerelease_requested:$prerelease,draft_requested:$draft}
+            prerelease_requested:$prerelease,draft_requested:$draft,post_release_requested:$post_release}
     ' <<< "$state") || ! _watch_save_triggered "$launch_state"; then
         exec {attempt_fd}>&-
         return 4
@@ -2658,7 +2827,7 @@ _watch_launch_attempt() {
         # subshell; otherwise that waiting supervisor would retain the mutex.
         _watch_release_lock
         _watch_daemon_close_channels
-        _watch_run_attempt "$run_id" "$attempt" "$directory" "$tool" "$version" "$sha" "$output" "$resume" "$attempt_fd" "$isolate_source" "$watch_admission" "$parallel_jobs" "$prerelease" "$draft"
+        _watch_run_attempt "$run_id" "$attempt" "$directory" "$tool" "$version" "$sha" "$output" "$resume" "$attempt_fd" "$isolate_source" "$watch_admission" "$parallel_jobs" "$prerelease" "$draft" "$post_release_requested"
     ) >> "$fallback_log" 2>&1 &
     worker_pid=$!
     exec {attempt_fd}>&-
@@ -3347,6 +3516,13 @@ _watch_iteration() {
             fallback_args=(--version "$ref")
             $_WATCH_PRERELEASE && fallback_args+=(--prerelease)
             $_WATCH_DRAFT && fallback_args+=(--draft)
+            local post_arguments
+            local -a post_args=()
+            post_arguments=$(_release_post_actions_arguments "$_WATCH_POST_RELEASE_REQUEST") || return 4
+            if [[ -n "$post_arguments" ]]; then
+                mapfile -t post_args <<< "$post_arguments"
+                fallback_args+=("${post_args[@]}")
+            fi
         fi
 
         if ! $auto_fallback; then
@@ -3381,6 +3557,12 @@ _watch_iteration() {
                 '(.draft_requested // false) == $requested' <<< "$bound_record" >/dev/null; then
             log_warn "Run $run_id retains a different draft selection; repeat the original watch options or recover manually"
             continue
+        elif [[ "$bound_record" != null ]] && ! jq -e --argjson requested "$_WATCH_POST_RELEASE_REQUEST" '
+                (if has("post_release_requested") then .post_release_requested else
+                    {update_formulas:false,verify_upgrade:false,upgrade_all_hosts:false,upgrade_hosts:[],upgrade_platforms:[]}
+                 end) == $requested' <<< "$bound_record" >/dev/null; then
+            log_warn "Run $run_id retains a different post-release selection; repeat the original watch options or recover manually"
+            continue
         elif ! workflow_event=$(_act_workflow_event_plan_json "$tool_name" "$ref"); then
             log_warn "Run $run_id has invalid workflow replay configuration; automatic fallback withheld"
             continue
@@ -3410,11 +3592,13 @@ _watch_iteration() {
             if ! $dry_run && [[ "$record" == null && "$pending_record" == null ]]; then
                 state=$(jq -c --arg id "$run_id" --arg tool "$tool_name" --arg repo "$repo" \
                     --arg version "$ref" --arg sha "$sha" --argjson now "$now" --slurpfile admission /dev/fd/3 \
-                    --argjson prerelease "$_WATCH_PRERELEASE" --argjson draft "$_WATCH_DRAFT" '
+                    --argjson prerelease "$_WATCH_PRERELEASE" --argjson draft "$_WATCH_DRAFT" \
+                    --argjson post_release "$_WATCH_POST_RELEASE_REQUEST" '
                     .pending[$id] = {tool:$tool,repo:$repo,version:$version,head_sha:$sha,
                         isolate_source:true,queued_epoch:$now,workflow_event:$admission[0].workflow_event,
                         workflow_id:$admission[0].workflow_id,workflow_path:$admission[0].workflow_path,
-                        run_attempt:$admission[0].run_attempt,prerelease_requested:$prerelease,draft_requested:$draft}' \
+                        run_attempt:$admission[0].run_attempt,prerelease_requested:$prerelease,draft_requested:$draft,
+                        post_release_requested:$post_release}' \
                         <<< "$state" 3<<< "$watch_admission") || return 4
                 _watch_save_triggered "$state" || return 4
             fi
@@ -3443,7 +3627,7 @@ _watch_iteration() {
                 fi
             fi
             log_info "Starting fallback for $tool_name (run $run_id, attempt $attempt)..."
-            _watch_launch_attempt "$run_id" "$tool_name" "$repo" "$ref" "$sha" "$attempt" "$resume" "$isolate_source" "$watch_admission" "$_WATCH_PARALLEL_JOBS" "$_WATCH_PRERELEASE" "$_WATCH_DRAFT" || return $?
+            _watch_launch_attempt "$run_id" "$tool_name" "$repo" "$ref" "$sha" "$attempt" "$resume" "$isolate_source" "$watch_admission" "$_WATCH_PARALLEL_JOBS" "$_WATCH_PRERELEASE" "$_WATCH_DRAFT" "$_WATCH_POST_RELEASE_REQUEST" || return $?
             state=$(_watch_load_triggered) || return 4
             triggered_count=$((triggered_count + 1))
             active_count=$((active_count + 1))
@@ -3562,6 +3746,8 @@ _watch_command() {
     local _WATCH_TOOLS_JSON='[]' _WATCH_SCOPE_ERROR=""
     local _WATCH_CONFIRM_POLLS=1 _WATCH_CONFIRMING_COUNT=0 _WATCH_PREVIEW_SAMPLES=""
     local _WATCH_PARALLEL_JOBS=1 _WATCH_PRERELEASE=false _WATCH_DRAFT=false
+    local _WATCH_POST_RELEASE_REQUEST="" update_formulas=false verify_upgrade=false
+    local -a upgrade_host_args=()
     local interval=$_WATCH_DEFAULT_INTERVAL
     local daemon_mode=false
     local daemon_worker=false control_mode="" original_args=("$@")
@@ -3603,6 +3789,27 @@ _watch_command() {
                 _WATCH_DRAFT=true
                 shift
                 ;;
+            --update-formulas) update_formulas=true; shift ;;
+            --verify-upgrade) verify_upgrade=true; shift ;;
+            --verify-upgrade-host|--verify-upgrade-platform)
+                [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || {
+                    log_error "$1 requires a value"; return 4;
+                }
+                verify_upgrade=true
+                upgrade_host_args+=("--${1#--verify-upgrade-}" "$2")
+                shift 2 ;;
+            --verify-upgrade-host=*|--verify-upgrade-platform=*)
+                [[ -n "${1#*=}" && "${1#*=}" != -* ]] || {
+                    log_error "${1%%=*} requires a value"; return 4;
+                }
+                verify_upgrade=true
+                local upgrade_selector="${1%%=*}"
+                upgrade_host_args+=("--${upgrade_selector#--verify-upgrade-}" "${1#*=}")
+                shift ;;
+            --verify-upgrade-all-hosts)
+                verify_upgrade=true
+                upgrade_host_args+=(--all-hosts)
+                shift ;;
             --parallel|-p)
                 _WATCH_PARALLEL_JOBS="${DSR_BUILD_PARALLELISM:-2}"
                 shift
@@ -3668,6 +3875,11 @@ OPTIONS:
     --prerelease           Require prerelease publication for automatic fallbacks
     --tool <name>          Monitor and recover only this configured tool (repeatable)
     --draft                Keep verified automatic releases as drafts for review
+    --update-formulas      Push configured Homebrew/Scoop updates after publication
+    --verify-upgrade       Run the local updater check after public publication
+    --verify-upgrade-host <names>       Check selected configured hosts (comma-separated)
+    --verify-upgrade-platform <targets> Check hosts for selected platforms
+    --verify-upgrade-all-hosts          Check every enabled configured host
     --max-attempts <N>     Maximum fallback attempts per run (1-10, default: 3)
     --retry-delay <sec>    Initial retry cooldown (1-3600, default: 60)
     --max-concurrent <N>   Active watcher fallbacks at once (1-32, default: 2)
@@ -3707,6 +3919,13 @@ BEHAVIOR:
       suffixes do not select it. Report-only and dry-run modes start no workers
     - Deferred runs and retries retain their original --draft and --prerelease
       choices. Repeat them after restart, or recover the release manually
+    - Post-release formula and updater selections are also retained; changed
+      selections cannot adopt a waiting release or retry an earlier attempt
+    - Host/platform selectors imply --verify-upgrade; explicit hosts conflict
+      with --verify-upgrade-all-hosts. Repeated selections form one unique set
+    - Post-release actions are opt-in and drafts skip them. Advisory failures
+      retain successful publication, their reports and standalone recovery;
+      they never authorize rebuilding or republishing a successful release
     - Never replays successful, interrupted, or unknown-outcome attempts
     - --once uses the same lock and recovery state as continuous mode
     - Uses jittered intervals to avoid thundering herd
@@ -3791,6 +4010,8 @@ EOF
         log_error "Parallel job count must be an integer from 1 through 32"
         return 4
     fi
+    _WATCH_POST_RELEASE_REQUEST=$(_release_post_actions_request "$update_formulas" "$verify_upgrade" \
+        ${upgrade_host_args[@]+"${upgrade_host_args[@]}"}) || return $?
 
     local bad_method
     if ! bad_method=$(notify_validate_methods "$notify_methods"); then
@@ -3901,6 +4122,7 @@ EOF
                 --argjson parallel_jobs "$_WATCH_PARALLEL_JOBS" \
                 --argjson prerelease "$_WATCH_PRERELEASE" \
                 --argjson draft "$_WATCH_DRAFT" \
+                --argjson post_release "$_WATCH_POST_RELEASE_REQUEST" \
                 --argjson deferred "$_WATCH_DEFERRED_COUNT" --rawfile conflicts /dev/fd/3 '
                 (if length == 1 and (.[0] == null or (.[0] | type == "object"))
                  then .[0] else error("exactly one watcher state required") end) as $state |
@@ -3911,6 +4133,7 @@ EOF
                         select(.status == "starting" or .status == "running")] | length)}
                  else {mode:$mode, iterations:$iterations, triggered_state:$state} end) +
                 {parallel_jobs:$parallel_jobs,prerelease_requested:$prerelease,draft_requested:$draft,
+                 post_release_requested:$post_release,
                  selected_tools:$selected_tools,confirm_polls:$confirm_polls,awaiting_confirmation:$confirming,
                  output_conflicts:($conflicts | split("\n") | map(select(length > 0)))} |
                 if $error == "" then . else . + {error:$error} end' <<< "$state" 3<<< "$_WATCH_OUTPUT_CONFLICTS"); then
@@ -15549,6 +15772,7 @@ cmd_fallback() {
     local verify_upgrade=false verify_upgrade_hosts=false upgrade_plan=null upgrade_report=null
     local fallback_dispatch=null
     local update_formulas=false formulas_plan=null formulas_report=null
+    local post_release_requested
     local -a upgrade_host_args=()
 
     while [[ $# -gt 0 ]]; do
@@ -15767,6 +15991,8 @@ EOF
         log_error "--resume requires a build run UUID"
         return 4
     fi
+    post_release_requested=$(_release_post_actions_request "$update_formulas" "$verify_upgrade" \
+        ${upgrade_host_args[@]+"${upgrade_host_args[@]}"}) || return $?
 
     local start_time run_id
     start_time=$(date +%s)
@@ -15966,6 +16192,7 @@ EOF
                 --argjson parallel_jobs "$parallel_jobs" \
                 --argjson prerelease "$prerelease" --argjson prerelease_requested "$prerelease_requested" \
                 --argjson keep_draft "$keep_draft" --argjson confirmed_release "$confirmed_release" \
+                --argjson post_release "$post_release_requested" \
                 --arg resume_run_id "$resume_run_id" \
                 --argjson duration "$(($(date +%s) - start_time))" \
                 --argjson rc "$rc" --argjson now_ms "$(_fallback_now_ms)" \
@@ -15998,7 +16225,7 @@ EOF
                   build_only:$build_only,skip_checks:$skip_checks,resume:$resume,
                   parallel_jobs:$parallel_jobs,workflow_event:$workflow_event[0],
                   prerelease:$prerelease,prerelease_requested:$prerelease_requested,
-                  resume_run_id:$resume_run_id,draft_requested:$keep_draft}
+                  resume_run_id:$resume_run_id,draft_requested:$keep_draft,post_release_requested:$post_release}
                 + (if $confirmed_release == null then {} else {release:$confirmed_release} end)
                 + (if $unconfirmed then {publication_unconfirmed:true} else {} end)
                 + (if $trigger == "" then {} else {trigger: $trigger} end)

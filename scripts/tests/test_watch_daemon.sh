@@ -192,11 +192,17 @@ if command == "fallback":
     def option(name): return args[args.index(name) + 1]
     admission = json.loads(option("--watch-admission"))
     prerelease, draft, version = "--prerelease" in args, "--draft" in args, option("--version")
+    post_release = {"update_formulas": "--update-formulas" in args,
+        "verify_upgrade": "--verify-upgrade" in args,
+        "upgrade_all_hosts": "--verify-upgrade-all-hosts" in args,
+        "upgrade_hosts": sorted(set(option("--verify-upgrade-host").split(","))) if "--verify-upgrade-host" in args else [],
+        "upgrade_platforms": sorted(set(option("--verify-upgrade-platform").split(","))) if "--verify-upgrade-platform" in args else []}
     details = {"tool": tool, "repo": admission["repo"], "version": version,
         "expected_sha": option("--expected-sha"), "output_dir": option("--output-dir"),
         "run_id": os.environ["DSR_RUN_ID"], "build_only": False, "watch_admission": admission,
         "parallel_jobs": int(option("--jobs")), "prerelease_requested": prerelease, "prerelease": prerelease,
-        "draft_requested": draft, "phase": "complete", "phases": {"release": "success"},
+        "draft_requested": draft, "post_release_requested": post_release,
+        "phase": "complete", "phases": {"release": "success"},
         "release": {"repo": admission["repo"], "tag": version, "id": 9, "draft": draft, "prerelease": prerelease}}
     print(json.dumps({"command": "fallback", "status": "success", "exit_code": 0, "details": details}), flush=True)
     (case / "fallback.finished").write_text("completed\n"); raise SystemExit(0)
@@ -320,7 +326,8 @@ try:
     active = new_case("lifecycle")
     forwarded = ["--interval", "10", "--tool", "ntm", "--tool", "rch", "--confirm-polls", "2",
                  "--jobs", "3", "--max-attempts", "4", "--retry-delay", "7", "--max-concurrent", "1",
-                 "--prerelease", "--draft", "--notify", "none"]
+                 "--prerelease", "--draft", "--update-formulas", "--verify-upgrade",
+                 "--verify-upgrade-all-hosts", "--verify-upgrade-platform", "linux/amd64", "--notify", "none"]
     start = call(active, "--daemon", *forwarded)
     details = envelope("daemon launch", start, 0)
     if start["rc"] != 0:

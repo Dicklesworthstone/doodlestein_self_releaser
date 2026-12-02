@@ -36,7 +36,7 @@ source "$ROOT/src/release_formulas.sh"
 COMMAND_FILE="${DSR_TEST_COMMAND_FILE:-$ROOT/dsr}"
 HELPERS_FILE="${DSR_TEST_HELPERS_FILE:-$COMMAND_FILE}"
 # shellcheck source=/dev/null
-source <(awk '/^(_release_file_size|_release_sha256|_release_require_publishable_artifacts|_release_sbom_policy|_check_configured_repos|_check_waiting_jobs|_watch_workflow_file|_watch_configured_repo_matches|_watch_validate_admission_json|_watch_admit_upstream)\(\) \{/{copy=1} copy{print} copy && /^\}/{copy=0}' "$HELPERS_FILE")
+source <(awk '/^(_release_file_size|_release_sha256|_release_require_publishable_artifacts|_release_sbom_policy|_check_configured_repos|_check_waiting_jobs|_watch_workflow_file|_watch_configured_repo_matches|_watch_validate_admission_json|_watch_admit_upstream|_release_post_actions_request)\(\) \{/{copy=1} copy{print} copy && /^\}/{copy=0}' "$HELPERS_FILE")
 # shellcheck source=/dev/null
 source <(awk '/^cmd_fallback\(\) \{/{copy=1} copy{print} copy && /^\}/{exit}' "$COMMAND_FILE")
 TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/dsr-fallback-tests.XXXXXXXX") || exit 1
@@ -1311,7 +1311,7 @@ export SCRIPT_DIR="$PARTIAL_PROJECT" JSON_MODE=true DRY_RUN=false VERBOSE=false 
 declare -A _DSR_LOADED_MODULES=([packaging]=1 [artifact_naming]=1 [sbom]=1 [signing]=1)
 # Load exact public definitions, as the native artifact integration suite does.
 # No replacement cmd_build, fallback, state updater, collector or resume planner.
-source <(awk '/^(_dsr_require|cmd_build|cmd_fallback|_release_file_size|_release_sha256|_release_require_publishable_artifacts|_release_sbom_policy)\(\) \{/{copy=1} copy{print} copy && /^\}/{copy=0}' "$PARTIAL_COMMAND") || exit 1
+source <(awk '/^(_dsr_require|cmd_build|cmd_fallback|_release_post_actions_request|_release_file_size|_release_sha256|_release_require_publishable_artifacts|_release_sbom_policy)\(\) \{/{copy=1} copy{print} copy && /^\}/{copy=0}' "$PARTIAL_COMMAND") || exit 1
 source <(awk '/^json_envelope\(\) \{/{copy=1} copy{print} copy && /^# ====/{exit}' "$PARTIAL_COMMAND") || exit 1
 selector_acquire_slot() { printf 'SLOT %s\n' "$*" >> "$PARTIAL_CASE/boundaries"; }
 selector_release_slot() { :; }

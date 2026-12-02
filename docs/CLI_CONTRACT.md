@@ -558,6 +558,9 @@ Continuous monitoring daemon.
 ```bash
 dsr watch [--interval <seconds>] [--auto-fallback] [--draft] [--prerelease] [--notify <method>]
           [--max-concurrent <N>] [--parallel[=N] | --jobs <N>] [--daemon]
+          [--update-formulas] [--verify-upgrade]
+          [--verify-upgrade-host <names> | --verify-upgrade-all-hosts]
+          [--verify-upgrade-platform <targets>]
 dsr watch --status
 dsr watch --stop
 ```
@@ -568,6 +571,11 @@ dsr watch --stop
 | `--auto-fallback` | false | Auto-trigger fallback on throttle |
 | `--draft` | false | Stage verified releases for review and retain that visibility on retry |
 | `--prerelease` | false | Publish automatic fallbacks as prereleases; retain that choice across retries |
+| `--update-formulas` | false | Deliver configured Homebrew/Scoop updates after verified public publication |
+| `--verify-upgrade` | false | Run the local updater check after verified public publication |
+| `--verify-upgrade-host <names>` | none | Select configured hosts, comma-separated; implies verification |
+| `--verify-upgrade-platform <targets>` | none | Select configured platforms, comma-separated; implies verification |
+| `--verify-upgrade-all-hosts` | false | Select every enabled configured host; implies verification |
 | `--max-attempts` | 3 | Maximum attempts per observed run, from 1 through 10 |
 | `--retry-delay` | 60 | Initial retry cooldown in seconds, from 1 through 3600 |
 | `--max-concurrent` | 2 | Active watcher fallback pipelines, from 1 through 32 |
@@ -655,6 +663,28 @@ with different visibility leaves the candidate and its attempts intact.
 For newly started attempts, a successful release phase must report a positive
 release ID, the scheduled repository and tag, and the selected visibility.
 The reconciled attempt exposes this verified identity in its `release` object.
+
+Post-publication flags use the existing fallback pipeline's package delivery
+and upgrade verification. They do not imply `--auto-fallback`. Report-only and
+dry-run invocations expose the selected policy without starting these steps.
+Host/platform selectors use the same semantics as fallback, and selecting
+hosts implies `--verify-upgrade`. Requested steps run only after confirmed
+public publication; drafts retain the request but skip execution.
+
+Pending candidates and attempts retain a normalized `post_release_requested`
+object containing `update_formulas`, `verify_upgrade`, `upgrade_hosts`,
+`upgrade_platforms`, and `upgrade_all_hosts`. Selector ordering and repetition
+do not change this identity. An older record without the object retains the
+historical all-disabled policy. A restart with a different policy leaves the
+candidate and its retry budget unchanged. The worker forwards the retained
+selection to fallback, and completion must report the same policy before the
+watcher admits its result.
+
+Formula delivery and upgrade verification remain advisory after a successful
+release. Their separate reports preserve failures, interruptions and recovery
+information without authorizing a publication retry. A successful publication
+with a failed optional step is still a completed watcher release; retry the
+affected step using the standalone command retained in its fallback report.
 
 When a never-started run's artifact path already exists, the watcher leaves
 that path untouched and can admit other runs in the same poll. A one-shot
