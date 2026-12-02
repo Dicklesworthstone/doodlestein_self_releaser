@@ -1500,7 +1500,8 @@ function Invoke-DsrToolchainDownload {
         $official = $metadata -or ($uri.Host -ceq 'go.dev' -and -not $uri.Query -and
             $uri.AbsolutePath -cmatch '^/dl/go[1-9][0-9]*\.[0-9]+(?:\.[0-9]+)?\.windows-(amd64|arm64|386)\.zip$')
     } elseif ($Language -ceq 'bun') {
-        $metadata = $Url -ceq 'https://api.github.com/repos/oven-sh/bun/releases/latest'
+        $metadata = $Url -ceq 'https://api.github.com/repos/oven-sh/bun/releases/latest' -or
+            $Url -cmatch '^https://api\.github\.com/repos/oven-sh/bun/releases\?per_page=100&page=([1-9]|10)$'
         $official = $metadata -or ($uri.Host -ceq 'github.com' -and -not $uri.Query -and
             $uri.AbsolutePath -cmatch '^/oven-sh/bun/releases/download/bun-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)/(SHASUMS256\.txt|bun-windows-(x64(?:-baseline)?|aarch64)\.zip)$')
     } elseif ($Language -ceq 'rust') {
@@ -1789,6 +1790,127 @@ function Test-DsrBunEngineRange {
     return $true
 }
 
+function Get-DsrBunRangeEndpoint {
+    param([string]$Value)
+    $components = [int[]]@(0, 0, 0)
+    $specified = 0
+    foreach ($part in $Value.Split('.')) {
+        if ($part -cin @('x', 'X', '*')) { break }
+        $components[$specified] = [int]$part
+        $specified++
+    }
+    $lower = [version]::new($components[0], $components[1], $components[2])
+    $upper = if ($specified -eq 1) { [version]::new($components[0] + 1, 0, 0) }
+        elseif ($specified -eq 2) { [version]::new($components[0], $components[1] + 1, 0) }
+        else { $null }
+    return @{ lower = $lower; upper = $upper; specified = $specified }
+}
+
+function Test-DsrBunVersionRange {
+    param([string]$Version, [string]$Range)
+    if (-not (Test-DsrBunReleaseVersion $Version) -or -not (Test-DsrBunEngineRange $Range)) {
+        Stop-DsrInstall 'Invalid released Bun version or stable numeric engine range' 4
+    }
+    if (-not $Range) { return $true }
+    $candidate = [version]$Version
+    # This bounded stable-version matcher can select a compiler before Bun
+    # exists. The downloaded compiler still checks its own semver predicate
+    # before any project dependencies or source are executed.
+    foreach ($clause in ($Range.Trim() -split '\s*\|\|\s*')) {
+        if ($clause.Contains(' - ', [StringComparison]::Ordinal)) {
+            $bounds = $clause -split ' - '
+            $minimum = Get-DsrBunRangeEndpoint $bounds[0]
+            $maximum = Get-DsrBunRangeEndpoint $bounds[1]
+            if ($candidate -ge $minimum.lower -and
+                (($maximum.specified -eq 3 -and $candidate -le $maximum.lower) -or
+                 ($maximum.specified -lt 3 -and $candidate -lt $maximum.upper))) { return $true }
+            continue
+        }
+        $satisfied = $true
+        foreach ($term in ($clause -split ' +')) {
+            $selection = [regex]::Match($term, '^(<=|>=|<|>|=|~|\^)?(.*)$')
+            $operator = $selection.Groups[1].Value
+            $endpoint = Get-DsrBunRangeEndpoint $selection.Groups[2].Value
+            $count = $endpoint.specified
+            $lower = $endpoint.lower
+            $upper = $endpoint.upper
+            $matchesTerm = switch ($operator) {
+                '<' { $count -gt 0 -and $candidate -lt $lower }
+                '>' { if ($count -eq 3) { $candidate -gt $lower } else { $count -gt 0 -and $candidate -ge $upper } }
+                '<=' { if ($count -eq 3) { $candidate -le $lower } else { $count -eq 0 -or $candidate -lt $upper } }
+                '>=' { $count -eq 0 -or $candidate -ge $lower }
+                '~' {
+                    if ($count -eq 0) { $true } else {
+                        if ($count -gt 1) { $upper = [version]::new($lower.Major, $lower.Minor + 1, 0) }
+                        $candidate -ge $lower -and $candidate -lt $upper
+                    }
+                }
+                '^' {
+                    if ($count -eq 0) { $true } else {
+                        $upper = if ($lower.Major -gt 0 -or $count -eq 1) { [version]::new($lower.Major + 1, 0, 0) }
+                            elseif ($lower.Minor -gt 0 -or $count -eq 2) { [version]::new(0, $lower.Minor + 1, 0) }
+                            else { [version]::new(0, 0, $lower.Build + 1) }
+                        $candidate -ge $lower -and $candidate -lt $upper
+                    }
+                }
+                default {
+                    if ($count -eq 3) { $candidate -eq $lower }
+                    else { $count -eq 0 -or ($candidate -ge $lower -and $candidate -lt $upper) }
+                }
+            }
+            if (-not $matchesTerm) { $satisfied = $false; break }
+        }
+        if ($satisfied) { return $true }
+    }
+    return $false
+}
+
+function Select-DsrBunCompatibleRelease {
+    param([string]$Engine, [string]$Directory, [int]$Timeout)
+    if (-not $Engine -or -not (Test-DsrBunEngineRange $Engine)) {
+        Stop-DsrInstall 'Compatible Bun selection requires a stable numeric engines.bun range' 4
+    }
+    $versions = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $selected = ''
+    $selectedVersion = $null
+    for ($page = 1; $page -le 10; $page++) {
+        $metadata = [IO.Path]::Combine($Directory, ('bun-releases-' + $page + '.json'))
+        $url = 'https://api.github.com/repos/oven-sh/bun/releases?per_page=100&page=' + $page
+        Invoke-DsrToolchainDownload 'bun' $url $metadata 8388608 $Timeout
+        $releases = ConvertFrom-DsrJson (Read-DsrTextFile $metadata)
+        if ($releases -isnot [array] -or $releases.Count -gt 100) {
+            Stop-DsrInstall 'Official Bun releases must be a bounded release inventory' 7
+        }
+        foreach ($release in $releases) {
+            if ($release -isnot [Collections.IDictionary] -or -not $release.Contains('tag_name') -or
+                $release.tag_name -isnot [string] -or $release.tag_name.Length -lt 1 -or $release.tag_name.Length -gt 256 -or
+                $release.tag_name -match '[\x00-\x1f\x7f]' -or
+                -not $release.Contains('draft') -or $release.draft -isnot [bool] -or
+                -not $release.Contains('prerelease') -or $release.prerelease -isnot [bool]) {
+                Stop-DsrInstall 'Malformed official Bun release metadata' 7
+            }
+            if ($release.draft -or $release.prerelease -or
+                -not $release.tag_name.StartsWith('bun-v', [StringComparison]::Ordinal)) { continue }
+            $version = $release.tag_name.Substring(5)
+            if (-not (Test-DsrBunReleaseVersion $version)) { continue }
+            if (-not $versions.Add($version)) { Stop-DsrInstall 'Duplicate official Bun release version' 7 }
+            $numeric = [version]$version
+            if ((Test-DsrBunVersionRange $version $Engine) -and
+                ($null -eq $selectedVersion -or $numeric -gt $selectedVersion)) {
+                $selected = $version
+                $selectedVersion = $numeric
+            }
+        }
+        # GitHub orders releases by creation, not numeric compiler version.
+        # Finish the bounded inventory before accepting its greatest match.
+        if ($releases.Count -lt 100) {
+            if (-not $selected) { Stop-DsrInstall 'No published stable Bun release satisfies engines.bun; commit a compatible packageManager bun@X.Y.Z pin' 7 }
+            return $selected
+        }
+    }
+    Stop-DsrInstall 'Bun release inventory did not finish within 10 pages; commit an exact compatible packageManager bun@X.Y.Z pin' 7
+}
+
 function Get-DsrBunBootstrapRequirement {
     param([string]$Source, [string]$DependencyRoot, [string[]]$Files)
     $manifest = Get-DsrPlainPath ([IO.Path]::Combine($DependencyRoot, 'package.json')) -File
@@ -1882,7 +2004,9 @@ function Select-DsrBunSourceCompiler {
     }
     $private = New-DsrPrivateDirectory ([IO.Path]::Combine($Work, 'toolchain'))
     $version = $Requirement.requested_version
-    if (-not $version) {
+    if (-not $version -and $Requirement.engine) {
+        $version = Select-DsrBunCompatibleRelease $Requirement.engine $private $Timeout
+    } elseif (-not $version) {
         $metadata = [IO.Path]::Combine($private, 'bun-release.json')
         Invoke-DsrToolchainDownload 'bun' 'https://api.github.com/repos/oven-sh/bun/releases/latest' $metadata 8388608 $Timeout
         $release = ConvertFrom-DsrJson (Read-DsrTextFile $metadata)

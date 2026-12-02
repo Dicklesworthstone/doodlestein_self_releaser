@@ -201,6 +201,15 @@ if [[ "$url" == *github.com* && "${ACQUISITION_FAILURE_STAGE:-}" != '' ]]; then
     fi
 fi
 case "$url" in
+    'https://api.github.com/repos/oven-sh/bun/releases?per_page=100&page=1')
+        [[ -n "${BUN_BOOTSTRAP_FIXTURES:-}" ]] || exit 22
+        cp "$BUN_BOOTSTRAP_FIXTURES/releases.json" "$dest"
+        ;;
+    https://github.com/oven-sh/bun/releases/download/bun-v*)
+        [[ -n "${BUN_BOOTSTRAP_FIXTURES:-}" &&
+           "$url" == "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_BOOTSTRAP_VERSION:-}/"* ]] || exit 22
+        cp "$BUN_BOOTSTRAP_FIXTURES/${url##*/}" "$dest"
+        ;;
     'https://go.dev/dl/?mode=json&include=all')
         [[ "${BOOTSTRAP_MODE:-good}" != unavailable ]] || exit 22
         [[ "${BOOTSTRAP_MODE:-good}" != timeout ]] || sleep 20
@@ -620,6 +629,7 @@ YAML
     cat > "$TEMP/bin/bun" <<'BUN'
 #!/usr/bin/env bash
 printf 'bun %s\n' "$*" >> "$CALLS"
+[[ "${INSTALLED_BUN_MODE:-}" != unavailable ]] || exit 127
 exec "$BUN_REAL" "$@"
 BUN
     chmod +x "$TEMP/bin/bun" || return 1
@@ -680,6 +690,62 @@ BUN
             fi
         fi
     done
+    # A fresh machine with an upper-bound engines range must install the
+    # newest compatible release, even when the latest Bun is too new. Only
+    # existing-compiler availability and HTTP delivery are boundary fixtures;
+    # the private archive, compiler, workspace and executable family are real.
+    if [[ "$(uname -s)/$(uname -m)" == Linux/x86_64 ]] && getconf GNU_LIBC_VERSION >/dev/null 2>&1 &&
+       command -v zip >/dev/null && command -v unzip >/dev/null; then
+        local archive_root="$TEMP/bun-distribution" archive_hash compiler_hash
+        local next_major=$((${version%%.*} + 1))
+        export BUN_BOOTSTRAP_FIXTURES="$archive_root" BUN_BOOTSTRAP_VERSION="$version"
+        mkdir -p "$archive_root/bun-linux-x64-baseline" || return 1
+        bun_compiler_hash() {
+            local digest
+            digest=$(sha256sum < "$BUN_REAL" 2>/dev/null || shasum -a 256 < "$BUN_REAL") || return 1
+            printf '%s\n' "${digest%% *}"
+        }
+        compiler_hash=$(bun_compiler_hash) || return 1
+        cp "$BUN_REAL" "$archive_root/bun-linux-x64-baseline/bun" || return 1
+        (cd "$archive_root" && zip -q -r bun-linux-x64-baseline.zip bun-linux-x64-baseline) || return 1
+        archive_hash=$(_isb_sha256 "$archive_root/bun-linux-x64-baseline.zip") || return 1
+        printf '%s  bun-linux-x64-baseline.zip\n' "$archive_hash" > "$archive_root/SHASUMS256.txt" || return 1
+        jq -nc --arg version "$version" --arg latest "$next_major.0.0" '
+            [$latest,$version] | map({tag_name:("bun-v" + .),draft:false,prerelease:false})
+        ' > "$archive_root/releases.json" || return 1
+        jq --arg range ">=0.0.0 <=$version" '.packageManager=null | .engines.bun=$range' \
+            "$source/package.json" > "$TEMP/bun-manifest.json" || return 1
+        cp "$TEMP/bun-manifest.json" "$source/package.json" || return 1
+        (cd "$source" && "$BUN_REAL" install --lockfile-only) > "$TEMP/bun-bootstrap-lock.log" 2>&1 || return 1
+        "$GIT_REAL" -C "$source" add . || return 1
+        "$GIT_REAL" -C "$source" commit -qm 'Source range excludes the latest compiler' || return 1
+        pin=$("$GIT_REAL" -C "$source" rev-parse HEAD) || return 1
+        "$GIT_REAL" -C "$source" tag v2.0.0 || return 1
+        export INSTALLED_BUN_MODE=unavailable
+        run_case bun-compatible-bootstrap discovery-fail --from-source --version v2.0.0 \
+            --install-toolchain --yes --source-timeout 60
+        check 'bounded range bootstraps through the public generated installer' equal "$status" 0
+        check 'private compatible compiler builds the complete pinned primary' workspace_binary_runs \
+            "$CASE/install/app" app:pinned-bun-requirements
+        check 'private compatible compiler builds the complete pinned companion' workspace_binary_runs \
+            "$CASE/install/helper" helper:pinned-bun-requirements
+        check 'source receipt binds the actual compatible private compiler and archive' jq -e \
+            --arg version "$version" --arg hash "$archive_hash" --arg pin "$pin" '
+                .source.source_commit == $pin and .source.toolchain.version == $version and
+                .source.toolchain.distribution_sha256 == $hash and
+                [.binaries[].name] == ["app","helper"]
+            ' "$CASE/out.json"
+        check 'compatible primary installation retains exact output bytes' workspace_binary_receipt app
+        check 'compatible companion installation retains exact output bytes' workspace_binary_receipt helper
+        check 'compiler selection requests the bounded official release inventory' grep -Fxq \
+            'curl https://api.github.com/repos/oven-sh/bun/releases?per_page=100&page=1' "$CALLS"
+        check 'upper-bound compiler selection never requests latest' bash -c \
+            '! grep -q "/releases/latest" "$1"' _ "$CALLS"
+        check 'private compiler provisioning preserves the existing installation' equal \
+            "$compiler_hash" "$(bun_compiler_hash)"
+    else
+        printf 'SKIP: genuine compatible Bun bootstrap needs GNU/Linux x86_64, zip and unzip\n'
+    fi
     printf 'Generated Bun requirements: %s passed, %s failed\n' "$passed" "$failed"
     [[ "$failed" == 0 ]]
 )

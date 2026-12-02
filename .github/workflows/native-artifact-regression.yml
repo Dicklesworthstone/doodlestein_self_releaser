@@ -78,6 +78,76 @@ concurrency:
   group: native-artifact-integration-main
   cancel-in-progress: false
 jobs:
+  bun-compiler-selection:
+    if: github.repository == 'Dicklesworthstone/doodlestein_self_releaser' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      DOTNET_PROCESSOR_COUNT: '1'
+      POWERSHELL_TELEMETRY_OPTOUT: '1'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare genuine Bun and PowerShell compatibility evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/dsr-bun-selection-bin" "$RUNNER_TEMP/bun-compiler-evidence"
+          git rev-parse HEAD > "$RUNNER_TEMP/bun-compiler-evidence/head.txt"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends jq golang-go python3 shellcheck zip unzip
+          GOBIN="$RUNNER_TEMP/dsr-bun-selection-bin" go install github.com/mikefarah/yq/v4@v4.47.1
+          archive="$RUNNER_TEMP/bun-v1.4.4-selection-linux-x64-baseline.zip"
+          curl --proto '=https' --tlsv1.2 --fail --location --retry 3 \
+            --user-agent 'doodlestein_self_releaser-agent (+https://github.com/Dicklesworthstone/doodlestein_self_releaser)' \
+            --output "$archive" \
+            https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-linux-x64-baseline.zip
+          printf '%s  %s\n' e0446eb55995772eb9894bebae9a6be368d985a8b9271ee124486f9946eedd76 "$archive" | sha256sum --check --strict
+          unzip -j "$archive" bun-linux-x64-baseline/bun -d "$RUNNER_TEMP/dsr-bun-selection-bin"
+          test "$("$RUNNER_TEMP/dsr-bun-selection-bin/bun" --version)" = 1.4.4
+          echo "$RUNNER_TEMP/dsr-bun-selection-bin" >> "$GITHUB_PATH"
+          if ! command -v pwsh >/dev/null || ! pwsh -NoLogo -NoProfile -Command 'if ($PSVersionTable.PSVersion -lt [version]"7.4") { exit 1 }'; then
+            archive="$RUNNER_TEMP/powershell-7.5.2-selection-linux-x64.tar.gz"
+            curl --proto '=https' --tlsv1.2 --fail --location --retry 3 \
+              --user-agent 'doodlestein_self_releaser-agent (+https://github.com/Dicklesworthstone/doodlestein_self_releaser)' \
+              --output "$archive" \
+              https://github.com/PowerShell/PowerShell/releases/download/v7.5.2/powershell-7.5.2-linux-x64.tar.gz
+            printf '%s  %s\n' 8fa9584f6f95d29ca1466c4397ac39c371373d6581c12dfae9ebd53c06d77664 "$archive" | sha256sum --check --strict
+            mkdir -p "$RUNNER_TEMP/dsr-bun-selection-powershell"
+            tar -xzf "$archive" -C "$RUNNER_TEMP/dsr-bun-selection-powershell"
+            chmod +x "$RUNNER_TEMP/dsr-bun-selection-powershell/pwsh"
+            echo "$RUNNER_TEMP/dsr-bun-selection-powershell" >> "$GITHUB_PATH"
+          fi
+      - name: Validate compatible compiler selection and generated Windows bootstrap
+        shell: bash
+        run: |
+          set -euo pipefail
+          for dependency in bun pwsh go git python3 jq yq shellcheck tar zip unzip; do command -v "$dependency"; done
+          for script in src/toolchain_detect.sh scripts/tests/test_toolchain_detect.sh scripts/tests/test_generated_installer_source.sh scripts/tests/test_install_source_windows.sh; do
+            bash -n "$script"
+          done
+          shellcheck -S warning src/toolchain_detect.sh scripts/tests/test_toolchain_detect.sh scripts/tests/test_generated_installer_source.sh scripts/tests/test_install_source_windows.sh
+          pwsh -NoLogo -NoProfile -NonInteractive -Command '$tokens = $null; $errors = $null; $null = [Management.Automation.Language.Parser]::ParseFile((Resolve-Path "src/install_source_windows.ps1"), [ref]$tokens, [ref]$errors); if ($errors.Count) { $errors | Format-List; exit 1 }'
+          status=0
+          timeout 120 bash scripts/tests/test_toolchain_detect.sh --bun-compatibility-only \
+            2>&1 | tee "$RUNNER_TEMP/bun-compiler-evidence/unix-bun-compatibility.log" || status=1
+          timeout 120 bash scripts/tests/test_generated_installer_source.sh --bun-requirements-only \
+            2>&1 | tee "$RUNNER_TEMP/bun-compiler-evidence/generated-unix-bun-compatibility.log" || status=1
+          timeout 120 bash scripts/tests/test_install_source_windows.sh --bun-release-selection-only \
+            2>&1 | tee "$RUNNER_TEMP/bun-compiler-evidence/windows-bun-compatibility.log" || status=1
+          timeout 120 bash scripts/tests/test_install_source_windows.sh --bun-bootstrap-only \
+            2>&1 | tee "$RUNNER_TEMP/bun-compiler-evidence/windows-bun-bootstrap.log" || status=1
+          test -z "$(git status --porcelain)" || status=1
+          exit "$status"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: bun-compiler-compatibility-evidence
+          path: ${{ runner.temp }}/bun-compiler-evidence
+          retention-days: 7
+          if-no-files-found: error
   native-artifacts:
     if: github.repository == 'Dicklesworthstone/doodlestein_self_releaser' && github.ref == 'refs/heads/main'
     strategy:

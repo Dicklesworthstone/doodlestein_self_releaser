@@ -875,7 +875,8 @@ Every Bun and TypeScript source build reads the committed dependency root's
 member, this is the bounded root selected by the existing manifest/lockfile
 rules; the selected member's source entries remain unchanged. An exact
 `packageManager: "bun@X.Y.Z"` wins, followed by an exact `engines.bun` version.
-Otherwise, provisioning selects the latest published stable official release.
+Otherwise, a declared engine range selects the newest compatible stable official
+release. With no engine requirement, provisioning uses the latest stable release.
 An installed Bun is reused only when it matches any exact pin and satisfies
 the declared engine range. An exact older pin can select a private older
 compiler without changing the installed one when `-InstallToolchain` is
@@ -891,9 +892,19 @@ Examples include `1.2.3`, `^1.2.3`, `>=1.2.0 <2.0.0`, `1.2.x` and
 are rejected before downloads. The compiler checks admitted ranges through
 `Bun.semver.satisfies` using a fixed program and an environment value, without
 interpolating manifest text into executable code. A compiler without that
-predicate cannot validate an engine requirement. If the selected stable release
-does not satisfy the range, commit an exact compatible `packageManager` pin;
-the installer does not silently relax the requirement or scan older releases.
+predicate cannot validate an engine requirement. Ranged provisioning reads the
+official release inventory before downloading a compiler, excludes drafts and
+prereleases, and compares numeric versions rather than trusting release order.
+For example, `>=1.2.0 <1.3.0` can select the newest released 1.2 patch even when
+the latest release is 1.4. The selected compiler must still pass its own semantic
+range check after checksum verification.
+
+Release discovery is bounded to ten pages of 100 records and 8 MiB per page.
+Malformed metadata, duplicate stable versions, incomplete inventory, an
+interrupted request, and a range with no compatible stable release stop
+provisioning before archive acquisition. The requirement is never relaxed. When an inventory exceeds that
+bound, commit an exact compatible `packageManager` pin to select it directly
+without release-list discovery.
 
 Provisioning downloads the official release's `SHASUMS256.txt`, then the
 selected Windows ZIP. Windows x64 prefers `bun-windows-x64-baseline.zip` when
@@ -1544,7 +1555,7 @@ Compiler selection comes from the selected source tree:
 |----------|-----------|
 | Go | Requirements come from the nearest committed `go.work` within the fetched checkout, or the selected module's `go.mod` when no workspace applies. The higher of a numeric `toolchain` preference and the mandatory `go` version selects the compiler. An omitted `go` directive means 1.18 for `go.work` and 1.16 for `go.mod`, following Go's defaults. An exact patch stays exact, while `X.Y` selects the newest stable patch in that minor. Unsupported or unavailable requirements fail. |
 | Rust | The nearest committed toolchain file inside the pinned checkout selects the compiler; legacy `rust-toolchain` takes precedence over `rust-toolchain.toml` in the same directory. Without one, private installation selects stable. The selected executable providers' declared `rust-version`, including workspace inheritance, sets the minimum supported version. Ambient parent files are not adopted as project requirements. |
-| Bun / TypeScript | An exact numeric `packageManager: bun@X.Y.Z` is honored; otherwise an exact numeric `engines.bun` can pin the version. Unpinned recipes use the latest stable Bun release and must satisfy any declared engine range. Unsupported pins or incompatible ranges fail. |
+| Bun / TypeScript | An exact numeric `packageManager: bun@X.Y.Z` is honored; otherwise an exact numeric `engines.bun` can pin the version. A declared range selects the newest compatible stable official release from a bounded inventory; recipes without an engine requirement use the latest stable release. Unsupported pins, incomplete discovery and unsatisfied ranges fail. |
 
 Every Go source build probes an existing compiler
 with automatic Go toolchain downloads disabled, outside any ambient workspace
@@ -1585,7 +1596,11 @@ to nine digits. `engines.bun` is limited to 1,024 characters and `packageManager
 to 256. Unsupported or malformed requirements return configuration exit 4
 before any compiler probe or distribution request. This validation is needed
 because Bun can treat malformed ranges as unconstrained wildcards. Bun's own
-predicate still checks semantic compatibility after syntax admission.
+predicate still checks semantic compatibility after syntax admission. Private
+provisioning uses the same bounded compatible-release discovery described above
+for Windows: exact pins bypass discovery, while ranged requirements can select
+an older stable compiler without changing the installed Bun. A compiler is
+activated only after the existing checksum, version and semantic range checks.
 
 The generated-installer regression uses a real Bun compiler and pinned Git
 workspace, installs both executable family members, and verifies that rejected

@@ -435,7 +435,7 @@ elif [[ " $* " == *' --go-tags-only '* ]]; then
     dependencies=(pwsh git go minisign python3 jq yq)
 elif [[ " $* " == *' --go-bootstrap-only '* ]]; then
     dependencies=(pwsh git go python3 jq yq)
-elif [[ " $* " == *' --bun-bootstrap-only '* ]]; then
+elif [[ " $* " == *' --bun-bootstrap-only '* || " $* " == *' --bun-release-selection-only '* ]]; then
     dependencies=(pwsh git go bun python3 jq yq)
 elif [[ " $* " == *' --rust-bootstrap-only '* ]]; then
     dependencies=(pwsh git go cargo rustc python3 jq yq)
@@ -476,6 +476,7 @@ arguments.add_argument("--go-tags-only", action="store_true", help="Run generate
 arguments.add_argument("--go-modules-only", action="store_true", help="Run ordinary Go module source-custody and vendoring controls")
 arguments.add_argument("--go-bootstrap-only", action="store_true", help="Run explicit private Go compiler acquisition and source activation controls")
 arguments.add_argument("--bun-bootstrap-only", action="store_true", help="Run private Bun acquisition, committed version selection and genuine TypeScript family controls")
+arguments.add_argument("--bun-release-selection-only", action="store_true", help="Check compatible stable Bun selection against the real semver oracle and bounded official release inventories")
 arguments.add_argument("--rust-bootstrap-only", action="store_true", help="Run private Rustup acquisition, source compiler requirements and complete-family activation controls")
 arguments.add_argument("--submodules-only", action="store_true", help="Run recursive pinned Git submodule source installation controls")
 arguments.add_argument("--submodule-baseline-project", type=Path, help="Frozen checkout before Windows source submodule support")
@@ -577,7 +578,7 @@ required(["git", "-C", upstream, "add", "."], "git-add-v2")
 required(["git", "-C", upstream, "commit", "--quiet", "-m", "Advance source HEAD"], "git-commit-v2")
 second_commit = required(["git", "-C", upstream, "rev-parse", "HEAD"], "git-pin-v2")
 public_key = ''
-if not options.go_bootstrap_only and not options.bun_bootstrap_only and not options.rust_bootstrap_only:
+if not options.go_bootstrap_only and not options.bun_bootstrap_only and not options.bun_release_selection_only and not options.rust_bootstrap_only:
     required(["minisign", "-G", "-W", "-p", root / "key.pub", "-s", root / "key.sec"], "keygen")
     public_key = (root / "key.pub").read_text().splitlines()[-1]
 
@@ -1070,6 +1071,19 @@ if ($fixture.Contains('bootstrap_controls')) {
                 'compiler' { $value = Select-DsrGoSourceCompiler $probe.installed $probe.requirement $probe.platform $probe.work $probe.logs 10 -InstallToolchain }
                 'bun-requirement' { $value = Get-DsrBunBootstrapRequirement $probe.source $probe.dependency_root $probe.files }
                 'bun-range' { $value = Test-DsrBunEngineRange $probe.range }
+                'bun-range-oracle' {
+                    $mismatches = @(foreach ($entry in $probe.cases) {
+                        if ((Test-DsrBunVersionRange $entry.version $entry.range) -ne $entry.expected) { $entry }
+                    })
+                    $value = @{ checked = @($probe.cases).Count; mismatches = $mismatches }
+                }
+                'bun-release-select' {
+                    $previousFixturePath = $script:FixturePath
+                    try {
+                        $script:FixturePath = [string]$probe.case_path
+                        $value = Select-DsrBunCompatibleRelease $probe.range $probe.directory 1
+                    } finally { $script:FixturePath = $previousFixturePath }
+                }
                 'bun-engine' { $value = Test-DsrBunCompilerEngine $probe.executable $probe.range $probe.directory $probe.log 10 @{ NODE_OPTIONS = $null; BUN_OPTIONS = $null } }
                 'bun-distribution' { $value = Select-DsrBunBootstrapDistribution (Read-DsrTextFile $probe.checksums) $probe.version $probe.platform }
                 'bun-archive' { $value = Expand-DsrToolchainArchive $probe.archive $probe.destination 10 $probe.sha256 $probe.size $probe.archive_root 'bun.exe' }
@@ -1191,6 +1205,114 @@ def calls(fixture):
 def no_http(fixture):
     path = Path(fixture["requests"])
     return not path.exists() or not path.read_bytes()
+
+
+def test_bun_release_selection():
+    # The production selector and HTTP client are loaded from a newly
+    # generated standalone installer. Only delivery of official metadata is
+    # adapted; the independent compatibility oracle is the actual Bun binary.
+    config('bun-selection', language='typescript', source_subdir='.', source_entry='',
+           targets=['windows/amd64'], workspace_binaries_by_target={})
+    generated, selected_runtime, _ = generate('bun-selection', 'bun-selection-generation')
+    check('public generator embeds compatible Bun release selection', generated.returncode == 0,
+          generated.stderr.decode(errors='replace'))
+    if generated.returncode:
+        return
+    ranges = ['*', '>*', '>=*', '<*', '<=*', '^*', '~*', '1', '1.2', '1.2.x', '=1.x',
+              '>1.x', '>=1.x', '<1.x', '<=1.x', '>1.2', '<=1.2', '^0', '^0.0', '^0.x',
+              '^0.0.x', '^0.0.1', '^0.1.0', '^1.2.0', '~1', '~1.2', '~1.2.3', '1 - 2',
+              '1.2 - 2.3', '1.2.3 - 2.3.4', '>=1.2.0 <1.3.0', '>1.2.3 <=2.3.4',
+              '  ^0.1 || >=2.3.4  ', '2.x || <0.1']
+    versions = ['0.0.0', '0.0.1', '0.0.2', '0.1.0', '0.2.0', '1.0.0', '1.2.0',
+                '1.2.3', '1.3.0', '2.0.0', '2.3.4', '2.4.0', '3.0.0']
+    oracle_program = ('const ranges = ' + json.dumps(ranges) + '; const versions = ' + json.dumps(versions) +
+        '; console.log(JSON.stringify(ranges.flatMap(range => versions.map(version => '
+        '({range,version,expected:Bun.semver.satisfies(version,range)})))));')
+    oracle = json.loads(required([shutil.which('bun'), '--eval', oracle_program], 'bun-release-range-oracle',
+                                 extra={'NODE_OPTIONS': '', 'BUN_OPTIONS': ''}))
+    probes = [dict(name='range-oracle', kind='bun-range-oracle', cases=oracle)]
+    expected = {}
+    fixtures = {}
+    api = 'https://api.github.com/repos/oven-sh/bun/releases?per_page=100&page='
+
+    def release(version, **changes):
+        value = dict(tag_name='bun-v' + version, draft=False, prerelease=False)
+        value.update(changes)
+        return value
+
+    def selection(name, pages, engine='>=1.2.0 <1.3.0', code=0, selected=None,
+                  requests=None, **changes):
+        directory = root / ('bun-release-' + name)
+        directory.mkdir(mode=0o700)
+        downloads = {}
+        for index, page in enumerate(pages, 1):
+            path = directory / ('served-page-' + str(index) + '.json')
+            path.write_text(json.dumps(page))
+            downloads[api + str(index)] = str(path)
+        fixture = dict(downloads=downloads, requests=str(directory / 'requests.jsonl'))
+        fixture.update(changes)
+        case_path = directory / 'delivery.json'
+        case_path.write_text(json.dumps(fixture))
+        probes.append(dict(name=name, kind='bun-release-select', case_path=str(case_path),
+                           range=engine, directory=str(directory)))
+        expected[name] = (code, selected)
+        fixtures[name] = (fixture, len(pages) if requests is None else requests)
+
+    unordered = [release('2.0.0'), release('1.2.8'), release('1.10.0'), release('1.2.10'),
+                 release('99.0.0', draft=True), release('100.0.0', prerelease=True),
+                 release('101.0.0-canary'), release('', tag_name='canary')]
+    selection('numeric-maximum', [unordered], selected='1.2.10')
+    selection('unrestricted-stable', [unordered], engine='*', selected='2.0.0')
+    selection('empty-inventory', [[]], code=7)
+    selection('no-compatible-release', [[release('2.0.0')]], code=7)
+    selection('object-instead-of-array', [release('1.2.10')], code=7)
+    selection('malformed-stability', [[release('1.2.10', prerelease='false')]], code=7)
+    selection('missing-stability', [[dict(tag_name='bun-v1.2.10', draft=False)]], code=7)
+    selection('empty-tag', [[release('1.2.10', tag_name='')]], code=7)
+    selection('duplicate-release', [[release('1.2.10'), release('1.2.10')]], code=7)
+    selection('oversized-page', [[release('1.2.' + str(index)) for index in range(101)]], code=7)
+    page = [release('1.2.' + str(index)) for index in range(100)]
+    selection('later-page-maximum', [page, [release('1.2.101'), release('1.2.100')]], selected='1.2.101')
+    selection('empty-terminal-page', [page, []], selected='1.2.99')
+    selection('duplicate-later-page', [page, [release('1.2.3')]], code=7)
+    selection('malformed-later-page', [page, [dict(tag_name='bun-v1.2.101')]], code=7)
+    full = [[release('1.' + str(index) + '.' + str(patch)) for patch in range(100)] for index in range(10)]
+    selection('full-inventory-bound', full, engine='1.x', code=7)
+    selection('cancelled-later-page', [page], code=5, requests=2,
+              transport_failures={api + '2': 'cancel'})
+    selection('failed-later-page', [page], code=8, requests=2, statuses={api + '2': 503})
+    selection('redirected-later-page', [page], code=8, requests=2,
+              redirects={api + '2': 'https://example.invalid/releases'})
+    selection('invalid-range-before-http', [], engine='not-a-range', code=4, requests=0)
+    result, rows, _ = invoke('bun-release-selection-controls', selected_runtime=selected_runtime,
+        bootstrap_controls=probes, http_client_fixture=True,
+        extra={'DSR_GH_TOKEN': 'must-not-reach-bun-release-discovery'})
+    observed = {row['name']: row for row in rows} if isinstance(rows, list) else {}
+    check('all compatible-release controls complete through the generated runtime',
+          result.returncode == 0 and len(observed) == len(probes), result.stderr.decode(errors='replace'))
+    answer = observed.get('range-oracle', {})
+    check('stable numeric matcher agrees with 442 actual Bun semver decisions',
+          len(oracle) == 442 and answer.get('exit_code') == 0 and
+          answer.get('value', {}).get('checked') == 442 and answer.get('value', {}).get('mismatches') == [],
+          str(answer))
+    for name, (code, selected) in expected.items():
+        answer = observed.get(name, {})
+        check('Bun release selection ' + name,
+              answer.get('exit_code') == code and (code != 0 or answer.get('value') == selected), str(answer))
+        fixture, count = fixtures[name]
+        request_path = Path(fixture['requests'])
+        requests = [json.loads(line) for line in request_path.read_text().splitlines()] if request_path.exists() else []
+        check('Bun release selection bounds anonymous metadata requests: ' + name,
+              len(requests) == count and
+              [row['url'] for row in requests] == [api + str(index) for index in range(1, count + 1)] and
+              all(not row['authorization_sha256'] and row['method'] == 'GET' and
+                  row['user_agent'].startswith('doodlestein_self_releaser') for row in requests))
+
+
+if options.bun_release_selection_only:
+    test_bun_release_selection()
+    print(f"Windows Bun compatible-release tests: {passed} passed, {failed} failed", flush=True)
+    raise SystemExit(1 if failed else 0)
 
 
 def test_go_tags():
@@ -1992,7 +2114,15 @@ def test_bun_bootstrap():
                          'b' * 64 + '  bun-windows-aarch64.zip\n')
     metadata = root / 'bun-bootstrap-latest.json'
     metadata.write_text(json.dumps({'tag_name': 'bun-v' + version, 'draft': False, 'prerelease': False}))
-    downloads = {metadata_url: str(metadata), checksum_url: str(checksums), cdn: str(archive)}
+    list_url = 'https://api.github.com/repos/oven-sh/bun/releases?per_page=100&page=1'
+    future_version = str(int(version.split('.')[0]) + 1) + '.0.0'
+    releases = root / 'bun-bootstrap-releases.json'
+    releases.write_text(json.dumps([
+        {'tag_name': 'bun-v' + future_version, 'draft': False, 'prerelease': False},
+        {'tag_name': 'bun-v' + version, 'draft': False, 'prerelease': False}]))
+    incompatible_latest = root / 'bun-bootstrap-incompatible-latest.json'
+    incompatible_latest.write_text(json.dumps({'tag_name': 'bun-v' + future_version, 'draft': False, 'prerelease': False}))
+    downloads = {metadata_url: str(metadata), list_url: str(releases), checksum_url: str(checksums), cdn: str(archive)}
     adapter = dict(http_client_fixture=True, bun_bootstrap_host=bun, bun_bootstrap_host_cache=str(host_cache),
                    downloads=downloads, redirects={official: cdn}, assert_parent_environment=True)
     manifest_value = {'private': True, 'workspaces': ['apps/*'], 'packageManager': 'bun@' + version,
@@ -2032,6 +2162,15 @@ def test_bun_bootstrap():
         required(['git', '-C', repository, 'add', '.'], label + '-add')
         required(['git', '-C', repository, 'commit', '--quiet', '-m', label], label + '-commit')
         required(['git', '-C', repository, 'tag', tag], label + '-tag')
+    range_manifest = copy.deepcopy(manifest_value)
+    range_manifest.pop('packageManager')
+    range_manifest['engines']['bun'] = '>=' + version + ' <' + future_version
+    range_manifest_text = json.dumps(range_manifest) + '\n'
+    (repository / 'project/package.json').write_text(range_manifest_text)
+    required(['git', '-C', repository, 'add', '.'], 'bun-compatible-range-add')
+    required(['git', '-C', repository, 'commit', '--quiet', '-m', 'Compatible compiler range without an exact pin'], 'bun-compatible-range-commit')
+    range_commit = required(['git', '-C', repository, 'rev-parse', 'HEAD'], 'bun-compatible-range-pin')
+    required(['git', '-C', repository, 'tag', 'bun-compatible-range'], 'bun-compatible-range-tag')
     config('bun-bootstrap', language='typescript', local_path=str(repository), source_subdir='project/apps/cli',
            source_entry='', targets=['windows/amd64'], workspace_binaries_by_target={})
     generated, bun_runtime, _ = generate('bun-bootstrap', 'bun-bootstrap-generation')
@@ -2127,6 +2266,8 @@ def test_bun_bootstrap():
     for name, installed, requirement_value, code in [
             ('reuse-installed', bun, {'path': 'project/package.json', 'sha256': 'a' * 64, 'requested_version': version, 'engine': '^1.0.0'}, 0),
             ('latest-stable-private', '', {'path': 'project/package.json', 'sha256': 'a' * 64, 'requested_version': '', 'engine': '^1.0.0'}, 0),
+            ('exact-private', '', {'path': 'project/package.json', 'sha256': 'a' * 64, 'requested_version': version, 'engine': '^1.0.0'}, 0),
+            ('unconstrained-latest-private', '', {'path': 'project/package.json', 'sha256': 'a' * 64, 'requested_version': '', 'engine': ''}, 0),
             ('latest-does-not-match', '', {'path': 'project/package.json', 'sha256': 'a' * 64, 'requested_version': '', 'engine': '>=99.0.0'}, 7)]:
         work = root / ('bun-bootstrap-compiler-' + name)
         (work / 'logs').mkdir(parents=True, mode=0o700)
@@ -2166,7 +2307,7 @@ def test_bun_bootstrap():
         row['bun_environment']['NODE_OPTIONS'] is None and row['bun_environment']['BUN_OPTIONS'] is None and
         row['bun_bootstrap_environment']['DSR_INSTALLER_BUN_ENGINE'] and 'process.env.DSR_INSTALLER_BUN_ENGINE' in row['arguments'][1]
         for row in engine_calls))
-    check('incompatible latest stable fails with an actionable exact-pin request',
+    check('an inventory without a compatible stable release fails with an actionable exact-pin request',
           'packageManager bun@X.Y.Z' in str(observed.get('latest-does-not-match', {}).get('value', '')))
 
     installed, value, fixture = invoke('bun-installed-without-consent', selected_runtime=bun_runtime,
@@ -2204,11 +2345,15 @@ def test_bun_bootstrap():
                   for row in calls(fixture)) and not any(
                   '/toolchain/' in row['executable'].replace('\\', '/') for row in calls(fixture)))
 
+    range_downloads = dict(downloads)
+    range_downloads[metadata_url] = str(incompatible_latest)
+    range_adapter = dict(adapter, downloads=range_downloads)
     built, value, fixture = invoke('bun-bootstrap-family', selected_runtime=bun_runtime,
-        parameters={'InstallToolchain': True}, repository_url=repository.as_uri(), bun_bootstrap_missing=True, **adapter,
+        parameters={'InstallToolchain': True, 'SourceRef': 'refs/tags/bun-compatible-range'},
+        repository_url=repository.as_uri(), bun_bootstrap_missing=True, **range_adapter,
         extra={'DSR_GH_TOKEN': 'private-bun-fixture-token', 'NODE_OPTIONS': '--require=must-not-run',
                'BUN_OPTIONS': '--preload=must-not-run', 'BUN_INSTALL': str(root / 'ambient-bun-home')})
-    check('missing Bun plus explicit consent reaches genuine TypeScript workspace family activation', built.returncode == 0,
+    check('missing Bun with a compatible range below latest reaches genuine TypeScript workspace family activation', built.returncode == 0,
           built.stderr.decode(errors='replace'))
     if built.returncode == 0:
         evidence = value['source'].get('toolchain', {})
@@ -2219,8 +2364,13 @@ def test_bun_bootstrap():
               evidence.get('sha256') == digest(archive) and evidence.get('checksums_sha256') == digest(checksums) and
               evidence.get('executable_sha256') == digest(pe) and evidence.get('size_bytes') == archive.stat().st_size and
               evidence.get('requirements', {}).get('path') == 'project/package.json' and
-              evidence.get('requirements', {}).get('sha256') == hashlib.sha256(source_files['project/package.json'].encode()).hexdigest() and
-              value['source']['source_commit'] == source_commit and value['source']['signed_release'] is False)
+              evidence.get('requirements', {}).get('sha256') == hashlib.sha256(range_manifest_text.encode()).hexdigest() and
+              evidence.get('requirements', {}).get('requested_version') == '' and
+              evidence.get('requirements', {}).get('engine') == range_manifest['engines']['bun'] and
+              value['source']['source_commit'] == range_commit and value['source']['signed_release'] is False)
+        range_requests = [json.loads(line)['url'] for line in Path(fixture['requests']).read_text().splitlines()]
+        check('range bootstrap selects the compatible release before any compiler acquisition',
+              range_requests == [list_url, checksum_url, official, cdn] and metadata_url not in range_requests)
         check('bootstrapped genuine Bun produces both distinct Windows PE outputs and byte-bound receipts',
               {row['name'] for row in value['binaries']} == {'app.exe', 'helper.exe'} and
               len({row['sha256'] for row in value['binaries']}) == 2 and all(

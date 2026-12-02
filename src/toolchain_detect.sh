@@ -930,12 +930,101 @@ _tc_bun_check_engine() {
         'if (!Bun.semver.satisfies(Bun.version, process.env.DSR_BOOTSTRAP_BUN_RANGE)) process.exit(1)'
 }
 
+# Resolve the already-admitted stable numeric range without requiring Bun to
+# be installed. Numeric triples keep release ordering independent of GitHub's
+# publication order. Partial versions, X ranges, caret/tilde bounds and hyphen
+# ranges follow npm's range expansion; the downloaded compiler independently
+# checks the original expression with Bun.semver before activation.
+# https://github.com/npm/node-semver#advanced-range-syntax
+_tc_bun_select_version() {
+    local engine="$1" inventory="$2"
+    jq -ers --arg engine "$engine" '
+        def parts: split(".") | map(select(test("^[0-9]+$")) | tonumber);
+        def floor_version($p): ($p + [0,0,0])[:3];
+        def next_version($p):
+            if ($p | length) == 0 then null
+            else ($p[:-1] + [($p[-1] + 1)] + [0,0,0])[:3] end;
+        def term($version; $text):
+            ($text | capture("^(?<op>[<>]=?|[=~^])?(?<value>.+)$")) as $term |
+            ($term.op // "") as $op | ($term.value | parts) as $parts |
+            ($parts | length) as $length | floor_version($parts) as $low |
+            next_version($parts) as $next |
+            if $op == ">=" then $version >= $low
+            elif $op == ">" then
+                if $length == 0 then false
+                elif $length < 3 then $version >= $next else $version > $low end
+            elif $op == "<" then $version < $low
+            elif $op == "<=" then
+                if $length == 0 then true
+                elif $length < 3 then $version < $next else $version <= $low end
+            elif $op == "~" then
+                $version >= $low and ($length == 0 or
+                    $version < next_version($parts[:2]))
+            elif $op == "^" then
+                $version >= $low and ($length == 0 or $version <
+                    (if $parts[0] > 0 or $length == 1 then next_version($parts[:1])
+                     elif $parts[1] > 0 or $length == 2 then next_version($parts[:2])
+                     else next_version($parts) end))
+            else
+                $version >= $low and (if $length == 0 then true
+                    elif $length == 3 then $version == $low else $version < $next end)
+            end;
+        def satisfies($version; $range):
+            if $range == "" then true else
+                any($range | split("||")[] | gsub("^\\s+|\\s+$"; "");
+                    if contains(" - ") then
+                        split(" - ") | (.[0] | parts) as $low | (.[1] | parts) as $high |
+                        $version >= floor_version($low) and
+                        (if ($high | length) == 3 then $version <= $high
+                         else $version < next_version($high) end)
+                    else all(split(" ")[] | select(length > 0); term($version; .)) end)
+            end;
+        if any(.[]; type != "string" or
+            (test("^(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})$") | not)) or
+            length > 1000 or length != (unique | length)
+        then error("invalid or repeated stable Bun release") else . end |
+        map(select(satisfies((. | parts); $engine))) |
+        if length == 0 then error("no compatible stable Bun release")
+        else max_by(parts) end
+    ' "$inventory" || return 7
+}
+
+# An upper-bound engines.bun range can intentionally exclude the current
+# latest release. Inspect a bounded complete inventory instead of downloading
+# an incompatible compiler and abandoning an otherwise installable project.
+# A truncated or changing inventory cannot claim a newest compatible version:
+# reject duplicate stable tags and require a terminal page within the cap.
+_tc_bun_release_version() {
+    local engine="$1" root="$2" page file count inventory="$2/release-versions.jsonl"
+    (set -C; : > "$inventory") || return 1
+    for ((page=1; page<=10; page++)); do
+        file="$root/releases-$page.json"
+        _tc_bootstrap_fetch "https://api.github.com/repos/oven-sh/bun/releases?per_page=100&page=$page" \
+            "$file" 8388608 || return $?
+        count=$(jq -ers '
+            if length == 1 and (.[0] | type == "array" and length <= 100 and all(.[];
+                type == "object" and (.tag_name | type == "string" and length > 0 and length <= 256 and
+                    (test("[[:cntrl:]]") | not)) and
+                (.draft | type == "boolean") and (.prerelease | type == "boolean")))
+            then .[0] | length else error("invalid Bun release inventory") end
+        ' "$file") || return 7
+        jq -r '.[] | select(.draft == false and .prerelease == false) | .tag_name |
+            select(test("^bun-v(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})$")) |
+            ltrimstr("bun-v") | @json' "$file" >> "$inventory" || return 7
+        ((count == 100)) || { _tc_bun_select_version "$engine" "$inventory"; return $?; }
+    done
+    _tc_log_error 'Bun release inventory did not finish within 10 pages; pin an exact packageManager version'
+    return 7
+}
+
 _tc_bootstrap_bun() {
     local tree="$1" root="$2" platform="$3" version engine requirements target libc checksums expected actual member candidate
     requirements=$(_tc_bun_requirements "$tree") || return $?
     version=$(jq -r '.version' <<< "$requirements") || return 4
     engine=$(jq -r '.engine' <<< "$requirements") || return 4
-    if [[ -z "$version" ]]; then
+    if [[ -z "$version" && -n "$engine" ]]; then
+        version=$(_tc_bun_release_version "$engine" "$root") || return $?
+    elif [[ -z "$version" ]]; then
         _tc_bootstrap_fetch 'https://api.github.com/repos/oven-sh/bun/releases/latest' "$root/release.json" 8388608 || return $?
         version=$(jq -ers 'if length == 1 and (.[0].tag_name|type == "string" and test("^bun-v[0-9]+\\.[0-9]+\\.[0-9]+$"))
             then .[0].tag_name|ltrimstr("bun-v") else error("invalid Bun release identity") end' "$root/release.json") || return 7

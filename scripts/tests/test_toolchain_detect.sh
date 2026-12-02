@@ -734,6 +734,7 @@ bootstrap_fixture() {
   BOOT_CASE=$(mktemp -d "$TEMP_DIR/bootstrap.XXXXXXXX") || return 1
   export BOOT_CASE BOOT_ROOT="$BOOT_CASE/output" BOOT_CALLS="$BOOT_CASE/calls"
   export BOOT_PLATFORM=linux/amd64 BOOT_LIBC=gnu BOOT_GO_VERSION=1.22.2
+  export BOOT_BUN_VERSION=1.2.3 BOOT_BUN_ENGINE='^1.2.0'
   mkdir -p "$BOOT_CASE/tree" "$BOOT_CASE/go/bin" "$BOOT_CASE/rust" "$BOOT_CASE/bun-linux-x64-baseline"
   printf 'module example.invalid/bootstrap\ngo 1.22\n' > "$BOOT_CASE/tree/go.mod"
   printf '{"packageManager":"bun@1.2.3","engines":{"bun":"^1.2.0"}}\n' > "$BOOT_CASE/tree/package.json"
@@ -808,8 +809,8 @@ RUSTC
 printf 'bun %s\n' "$*" >> "$BOOT_CALLS"
 touch "$BOOT_CASE/executed"
 case "$1" in
-    --version) printf '1.2.3\n' ;;
-    --eval) [[ "${DSR_BOOTSTRAP_BUN_RANGE:-}" == '^1.2.0' && "${BOOT_ENGINE_FAIL:-false}" != true ]] ;;
+    --version) printf '%s\n' "$BOOT_BUN_VERSION" ;;
+    --eval) [[ "${DSR_BOOTSTRAP_BUN_RANGE:-}" == "$BOOT_BUN_ENGINE" && "${BOOT_ENGINE_FAIL:-false}" != true ]] ;;
     *) exit 76 ;;
 esac
 BUN
@@ -837,8 +838,11 @@ BUN
       https://go.dev/dl/go"$BOOT_GO_VERSION".*.tar.gz) cp "$BOOT_CASE/go.tar.gz" "$output" ;;
       https://static.rust-lang.org/rustup/dist/*/rustup-init.sha256) cp "$BOOT_CASE/rustup-init.sha256" "$output" ;;
       https://static.rust-lang.org/rustup/dist/*/rustup-init) cp "$BOOT_CASE/rustup-init" "$output" ;;
-      https://github.com/oven-sh/bun/releases/download/bun-v1.2.3/SHASUMS256.txt) cp "$BOOT_CASE/SHASUMS256.txt" "$output" ;;
-      https://github.com/oven-sh/bun/releases/download/bun-v1.2.3/bun-linux-x64-baseline.zip) cp "$BOOT_CASE/bun.zip" "$output" ;;
+      'https://api.github.com/repos/oven-sh/bun/releases/latest') cp "$BOOT_CASE/release.json" "$output" ;;
+      'https://api.github.com/repos/oven-sh/bun/releases?per_page=100&page='*)
+        cp "$BOOT_CASE/releases-${url##*=}.json" "$output" ;;
+      https://github.com/oven-sh/bun/releases/download/bun-v"$BOOT_BUN_VERSION"/SHASUMS256.txt) cp "$BOOT_CASE/SHASUMS256.txt" "$output" ;;
+      https://github.com/oven-sh/bun/releases/download/bun-v"$BOOT_BUN_VERSION"/bun-linux-x64-baseline.zip) cp "$BOOT_CASE/bun.zip" "$output" ;;
       *) return 22 ;;
     esac
   }
@@ -1707,6 +1711,154 @@ test_bootstrap_bun_supported_requirements() (
   jq -e '.version == "" and .engine == ""' <<< "$requirements" >/dev/null
 )
 
+# Only distribution HTTP and compiler execution use the existing explicit
+# bootstrap fixture. Selection, pagination, inventory admission, checksums,
+# ZIP extraction and receipt publication all exercise production code.
+test_bootstrap_bun_release_selection() (
+  local mode="$1" expected=0 pages=1 page count
+  bootstrap_fixture || return 1
+  export BOOT_BUN_ENGINE='>=1.2.0 <1.3.0'
+  jq -nc --arg engine "$BOOT_BUN_ENGINE" '{engines:{bun:$engine}}' > "$BOOT_CASE/tree/package.json" || return 1
+  jq -nc '["1.2.2","2.0.0","1.2.3","1.2.1"] |
+    map({tag_name:("bun-v" + .),draft:false,prerelease:false}) +
+    [{tag_name:"bun-v1.2.99",draft:true,prerelease:false},
+     {tag_name:"bun-v1.2.98",draft:false,prerelease:true},
+     {tag_name:"canary",draft:false,prerelease:true}]' > "$BOOT_CASE/releases-1.json" || return 1
+  case "$mode" in
+    compatible) ;;
+    paginated|duplicate-pages|transport-page)
+      pages=2
+      jq -nc '[range(0;99) | {tag_name:("bun-v0.0." + tostring),draft:false,prerelease:false}] +
+        [{tag_name:"bun-v1.2.2",draft:false,prerelease:false}]' > "$BOOT_CASE/releases-1.json" || return 1
+      if [[ "$mode" == duplicate-pages ]]; then
+        expected=7
+        printf '%s\n' '[{"tag_name":"bun-v1.2.2","draft":false,"prerelease":false}]' > "$BOOT_CASE/releases-2.json"
+      elif [[ "$mode" == transport-page ]]; then
+        expected=8
+      else
+        printf '%s\n' '[{"tag_name":"bun-v1.2.3","draft":false,"prerelease":false}]' > "$BOOT_CASE/releases-2.json"
+      fi
+      ;;
+    unsatisfied)
+      expected=7
+      printf '%s\n' '{"engines":{"bun":">=9.0.0"}}' > "$BOOT_CASE/tree/package.json" ;;
+    duplicate)
+      expected=7
+      printf '%s\n' '[{"tag_name":"bun-v1.2.3","draft":false,"prerelease":false},
+        {"tag_name":"bun-v1.2.3","draft":false,"prerelease":false}]' > "$BOOT_CASE/releases-1.json" ;;
+    malformed)
+      expected=7; printf '%s\n' '{"tag_name":"bun-v1.2.3"}' > "$BOOT_CASE/releases-1.json" ;;
+    record)
+      expected=7
+      printf '%s\n' '[{"tag_name":"bun-v1.2.3","draft":"false","prerelease":false}]' > "$BOOT_CASE/releases-1.json" ;;
+    multiple)
+      expected=7; printf '%s\n' '[]' >> "$BOOT_CASE/releases-1.json" ;;
+    oversized)
+      expected=7
+      jq -nc '[range(0;101) | {tag_name:("bun-v1.2." + tostring),draft:false,prerelease:false}]' \
+        > "$BOOT_CASE/releases-1.json" || return 1 ;;
+    capped)
+      expected=7; pages=10
+      for ((page=1; page<=10; page++)); do
+        jq -nc --argjson page "$page" '[range(0;100) |
+          {tag_name:("bun-v2." + ($page | tostring) + "." + tostring),draft:false,prerelease:false}]' \
+          > "$BOOT_CASE/releases-$page.json" || return 1
+      done ;;
+    latest)
+      pages=0
+      printf '%s\n' '{}' > "$BOOT_CASE/tree/package.json"
+      printf '%s\n' '{"tag_name":"bun-v1.2.3"}' > "$BOOT_CASE/release.json" ;;
+    *) return 1 ;;
+  esac
+  bootstrap_run bun
+  [[ "$BOOT_STATUS" == "$expected" ]] || {
+    printf 'Bun release-selection %s returned %s, expected %s; evidence: %s\n' \
+      "$mode" "$BOOT_STATUS" "$expected" "$BOOT_CASE" >&2
+    return 1
+  }
+  count=$(grep -cF '/releases?per_page=100&page=' "$BOOT_CASE/requests" || true)
+  [[ "$count" == "$pages" ]] || return 1
+  if ((expected == 0)); then
+    jq -e '.version == "1.2.3" and .language == "bun" and
+      .distribution_url == "https://github.com/oven-sh/bun/releases/download/bun-v1.2.3/bun-linux-x64-baseline.zip"' \
+      "$BOOT_CASE/result.json" >/dev/null &&
+      cmp -s "$BOOT_CASE/result.json" "$BOOT_CASE/output/receipt.json" &&
+      [[ -e "$BOOT_CASE/executed" ]] || return 1
+  else
+    [[ ! -e "$BOOT_CASE/executed" && ! -e "$BOOT_CASE/output/receipt.json" && ! -s "$BOOT_CASE/result.json" ]] &&
+      ! grep -q '/download/' "$BOOT_CASE/requests" || return 1
+  fi
+  [[ "$mode" == latest ]] || ! grep -q '/releases/latest' "$BOOT_CASE/requests"
+)
+
+# Independent semantic oracle: ask the genuine Bun runtime, then test each
+# stable candidate through the compiler-free selector. This catches partial
+# comparator/caret/hyphen edge behavior that a matching implementation-shaped
+# expectation table would miss. No network or downloaded compiler is needed.
+test_bootstrap_bun_range_oracle() (
+  local work version range expected selected status checks=0
+  command -v bun >/dev/null 2>&1 || return 1
+  work=$(mktemp -d "$TEMP_DIR/bun-range-oracle.XXXXXXXX") || return 1
+  bun --eval '
+    const ranges = ["*", ">*", ">=*", "<*", "<=*", "^*", "~*",
+      "1", "1.2", "1.2.x", "=1.x", ">1.x", ">=1.x", "<1.x", "<=1.x",
+      ">1.2", "<=1.2", "^0", "^0.0", "^0.x", "^0.0.x", "^0.0.1", "^0.1.0",
+      "^1.2.0", "~1", "~1.2", "~1.2.3", "1 - 2", "1.2 - 2.3", "1.2.3 - 2.3.4",
+      ">=1.2.0 <1.3.0", ">1.2.3 <=2.3.4", "  ^0.1 || >=2.3.4  ", "2.x || <0.1"];
+    const versions = ["0.0.0", "0.0.1", "0.0.2", "0.1.0", "0.2.0", "1.0.0",
+      "1.2.0", "1.2.3", "1.3.0", "2.0.0", "2.3.4", "2.4.0", "3.0.0"];
+    for (const range of ranges) for (const version of versions)
+      console.log([version, range, Bun.semver.satisfies(version, range)].join("\t"));
+  ' > "$work/oracle.tsv" || return 1
+  while IFS=$'\t' read -r version range expected; do
+    printf '"%s"\n' "$version" > "$work/inventory.jsonl" || return 1
+    status=0
+    selected=$(_tc_bun_select_version "$range" "$work/inventory.jsonl" 2> "$work/selector.log") || status=$?
+    if [[ "$expected" == true ]]; then
+      [[ "$status" == 0 && "$selected" == "$version" ]] || {
+        printf 'Range oracle refused %s in %s; evidence: %s\n' "$version" "$range" "$work" >&2; return 1;
+      }
+    else
+      [[ "$status" == 7 && -z "$selected" ]] || {
+        printf 'Range oracle admitted %s outside %s; evidence: %s\n' "$version" "$range" "$work" >&2; return 1;
+      }
+    fi
+    checks=$((checks + 1))
+  done < "$work/oracle.tsv"
+  [[ "$checks" == 442 ]]
+)
+
+# The network fixture delivers an actual installed Bun distribution. Verify
+# that a constrained fresh bootstrap both selects it over a newer incompatible
+# release and produces a compiler that builds/runs a real native executable.
+test_bootstrap_bun_real_release() (
+  local actual_bun version major binary
+  actual_bun=$(type -P bun) || return 1
+  version=$("$actual_bun" --version) || return 1
+  [[ "$version" =~ ^([0-9]+)\.[0-9]+\.[0-9]+$ ]] || return 1
+  major="${BASH_REMATCH[1]}"
+  bootstrap_fixture || return 1
+  export BOOT_BUN_VERSION="$version" BOOT_BUN_ENGINE=">=0.0.0 <=$version"
+  cp "$actual_bun" "$BOOT_CASE/bun-linux-x64-baseline/bun" || return 1
+  (cd "$BOOT_CASE" && zip -q -r bun.zip bun-linux-x64-baseline) || return 1
+  printf '%s  bun-linux-x64-baseline.zip\n' "$(_tc_bootstrap_sha256 "$BOOT_CASE/bun.zip")" \
+    > "$BOOT_CASE/SHASUMS256.txt" || return 1
+  jq -nc --arg version "$version" --arg later "$((major + 1)).0.0" \
+    '[$later,$version] | map({tag_name:("bun-v" + .),draft:false,prerelease:false})' \
+    > "$BOOT_CASE/releases-1.json" || return 1
+  jq -nc --arg engine "$BOOT_BUN_ENGINE" '{engines:{bun:$engine}}' > "$BOOT_CASE/tree/package.json" || return 1
+  bootstrap_run bun
+  [[ "$BOOT_STATUS" == 0 ]] || return 1
+  binary="$BOOT_CASE/output/bun/bin/bun"
+  [[ "$("$binary" --version)" == "$version" ]] || return 1
+  jq -e --arg version "$version" --arg hash "$(_tc_bootstrap_sha256 "$BOOT_CASE/bun.zip")" \
+    '.version == $version and .distribution_sha256 == $hash' "$BOOT_CASE/result.json" >/dev/null || return 1
+  printf 'console.log("compatible-private-bun");\n' > "$BOOT_CASE/tree/main.ts" || return 1
+  (cd "$BOOT_CASE/tree" && "$binary" build --compile --outfile "$BOOT_CASE/app" main.ts) \
+    > "$BOOT_CASE/compile.log" 2>&1 || return 1
+  [[ "$("$BOOT_CASE/app")" == compatible-private-bun ]]
+)
+
 # Exercise the bounded compiler selection used by Bun and TypeScript installers.
 # The private distribution and HTTP transport come from bootstrap_fixture.
 test_bootstrap_bun_installed() (
@@ -1764,6 +1916,44 @@ BUN
   esac
 )
 
+run_bun_bootstrap_tests() {
+  run_test "bootstrap_bun_pinned" test_bootstrap_bun_pinned
+  run_test "bootstrap_bun_bad_hash" test_bootstrap_bun_bad_hash
+  run_test "bootstrap_bun_incompatible_engine" test_bootstrap_bun_incompatible_engine
+  run_test "bootstrap_bun_supported_requirements" test_bootstrap_bun_supported_requirements
+  local requirement
+  for requirement in word operator reversed-operator empty-clause blank control prerelease leading-zero \
+      oversized-number engines-type range-type manager-type long-range long-manager; do
+    run_test "bootstrap_bun_invalid_$requirement" test_bootstrap_bun_invalid_requirement "$requirement"
+  done
+  run_test "bootstrap_bun_installed_compatible" test_bootstrap_bun_installed compatible bun
+  run_test "bootstrap_bun_installed_wrong_pin" test_bootstrap_bun_installed wrong-pin bun
+  run_test "bootstrap_bun_installed_wrong_range" test_bootstrap_bun_installed wrong-range typescript
+  run_test "bootstrap_bun_installed_invalid_pin" test_bootstrap_bun_installed invalid bun
+  run_test "bootstrap_bun_installed_invalid_range" test_bootstrap_bun_installed invalid-range typescript
+  run_test "bootstrap_bun_installed_interrupted" test_bootstrap_bun_installed interrupted bun
+  run_test "bootstrap_bun_installed_timeout" test_bootstrap_bun_installed timeout bun
+  run_test "bootstrap_bun_installed_no_consent" test_bootstrap_bun_installed no-consent bun
+  run_test "bootstrap_bun_installed_no_consent_wrong_pin" test_bootstrap_bun_installed no-consent-wrong-pin bun
+  run_test "bootstrap_bun_installed_no_consent_wrong_range" test_bootstrap_bun_installed no-consent-wrong-range typescript
+  run_test "bootstrap_bun_installed_no_consent_invalid_pin" test_bootstrap_bun_installed no-consent-invalid bun
+  run_test "bootstrap_bun_installed_no_consent_invalid_range" test_bootstrap_bun_installed no-consent-invalid-range typescript
+  local mode
+  for mode in compatible paginated unsatisfied duplicate duplicate-pages malformed record multiple oversized capped transport-page latest; do
+    run_test "bootstrap_bun_release_$mode" test_bootstrap_bun_release_selection "$mode"
+  done
+  if command -v bun >/dev/null 2>&1 && bun --version >/dev/null 2>&1; then
+    run_test "bootstrap_bun_range_oracle" test_bootstrap_bun_range_oracle
+    if [[ "$(uname -s)/$(uname -m)" == Linux/x86_64 ]]; then
+      run_test "bootstrap_bun_real_release" test_bootstrap_bun_real_release
+    else
+      echo "  SKIP: real Bun distribution fixture needs Linux x86_64; range oracle still runs"
+    fi
+  else
+    echo "  SKIP: independent Bun range oracle and real compiler bootstrap require Bun"
+  fi
+}
+
 # ============================================================================
 # Main Test Runner
 # ============================================================================
@@ -1778,6 +1968,19 @@ main() {
     run_rust_bootstrap_tests
     teardown
     printf 'Rust bootstrap: %s passed, %s failed\n' "$TESTS_PASSED" "$TESTS_FAILED"
+    [[ "$TESTS_FAILED" == 0 ]]
+    exit $?
+  fi
+
+  if [[ "${1:-}" == --bun-compatibility-only ]]; then
+    command -v bun >/dev/null 2>&1 && bun --version >/dev/null 2>&1 || {
+      printf 'SKIP: Bun compatibility qualification requires a real Bun compiler\n' >&2
+      teardown
+      exit 3
+    }
+    run_bun_bootstrap_tests
+    teardown
+    printf 'Bun bootstrap: %s passed, %s failed\n' "$TESTS_PASSED" "$TESTS_FAILED"
     [[ "$TESTS_FAILED" == 0 ]]
     exit $?
   fi
@@ -1923,27 +2126,7 @@ main() {
   run_test "bootstrap_existing_directory_refused" test_bootstrap_existing_directory_refused
   run_test "bootstrap_unsupported_host" test_bootstrap_unsupported_host
   run_rust_bootstrap_tests
-  run_test "bootstrap_bun_pinned" test_bootstrap_bun_pinned
-  run_test "bootstrap_bun_bad_hash" test_bootstrap_bun_bad_hash
-  run_test "bootstrap_bun_incompatible_engine" test_bootstrap_bun_incompatible_engine
-  run_test "bootstrap_bun_supported_requirements" test_bootstrap_bun_supported_requirements
-  local requirement
-  for requirement in word operator reversed-operator empty-clause blank control prerelease leading-zero \
-      oversized-number engines-type range-type manager-type long-range long-manager; do
-    run_test "bootstrap_bun_invalid_$requirement" test_bootstrap_bun_invalid_requirement "$requirement"
-  done
-  run_test "bootstrap_bun_installed_compatible" test_bootstrap_bun_installed compatible bun
-  run_test "bootstrap_bun_installed_wrong_pin" test_bootstrap_bun_installed wrong-pin bun
-  run_test "bootstrap_bun_installed_wrong_range" test_bootstrap_bun_installed wrong-range typescript
-  run_test "bootstrap_bun_installed_invalid_pin" test_bootstrap_bun_installed invalid bun
-  run_test "bootstrap_bun_installed_invalid_range" test_bootstrap_bun_installed invalid-range typescript
-  run_test "bootstrap_bun_installed_interrupted" test_bootstrap_bun_installed interrupted bun
-  run_test "bootstrap_bun_installed_timeout" test_bootstrap_bun_installed timeout bun
-  run_test "bootstrap_bun_installed_no_consent" test_bootstrap_bun_installed no-consent bun
-  run_test "bootstrap_bun_installed_no_consent_wrong_pin" test_bootstrap_bun_installed no-consent-wrong-pin bun
-  run_test "bootstrap_bun_installed_no_consent_wrong_range" test_bootstrap_bun_installed no-consent-wrong-range typescript
-  run_test "bootstrap_bun_installed_no_consent_invalid_pin" test_bootstrap_bun_installed no-consent-invalid bun
-  run_test "bootstrap_bun_installed_no_consent_invalid_range" test_bootstrap_bun_installed no-consent-invalid-range typescript
+  run_bun_bootstrap_tests
 
   teardown
 
