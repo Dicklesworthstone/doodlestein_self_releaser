@@ -1292,14 +1292,25 @@ recorded in publication and recovery receipts.
 ```bash
 dsr release source-only example 1.2.3 --notes-file release-notes.md --no-dispatch
 dsr release source-only example --tag example-v1.2.3 --notes-file release-notes.md --no-dispatch
+# Or notify explicitly selected downstream repositories after publication:
+dsr release source-only example 1.2.3 --notes-file release-notes.md --dispatch \
+  --dispatch-event source_release --dispatch-repos owner/installers,owner/docs
 ```
+
+Every invocation requires exactly one `--dispatch` or `--no-dispatch`.
+`--dispatch-event` and `--dispatch-repos` require `--dispatch`; omitted values
+use the existing environment and global dispatch configuration. DSR validates
+and freezes the event and complete destination set before publication. Keep
+the source-only recipe limited to the fields above; downstream configuration
+does not add build fields or a dispatch section to that recipe.
 
 This mode requires a clean checkout whose HEAD and local tag match the remote
 tag. It creates and verifies its own draft before publishing, verifies an empty
 asset inventory, and retains a separate publication receipt. Existing releases,
 legacy registry entries for the same tool, and build configuration are refused.
 Use `--draft` to retain the verified draft, or global `--dry-run` to inspect the
-admission result without creating a release. Source-only configuration cannot
+admission result without creating a release, recovery receipt or dispatch outbox.
+Retained drafts never send dispatch requests. Source-only configuration cannot
 be used by the normal binary publication command.
 
 Use exactly one positional version or `--tag`. The explicit tag form preserves
@@ -1331,6 +1342,23 @@ configuration and prerelease selection, and exactly zero release assets.
 Receipt paths are printed before remote mutation and returned as
 `details.receipt` on JSON success. Ordinary `--resume` remains a binary
 publication option and is refused in source-only mode.
+
+With `--dispatch`, downstream delivery starts after all publication checks
+and the private success receipt have completed. The durable outbox binds the
+exact public release ID, tag, source commit and private creation lineage;
+delivery and recovery recheck that the release remains public with zero assets.
+The JSON result adds `details.dispatch`, including delivery status, per-repository
+results and `outbox_file` when one exists. HTTP 204 means GitHub accepted the
+event; it does not establish that the receiver's workflow completed.
+
+A delivery failure keeps the publication successful and preserves its receipt.
+Retry an existing outbox with `dsr release dispatch --outbox /absolute/path`.
+An uncertain response requires checking the receiver before opting into
+`--retry-uncertain`. You can also resume the publication receipt with the same
+explicit dispatch selection: accepted destinations are not sent again, and
+changed events or destinations conflict with the saved plan instead of starting
+a second delivery. Without configured destinations, `--dispatch` reports a
+skipped delivery and a warning.
 
 If strict binary creation succeeded but its controller stopped before
 publication, use the original private `dsr-api-response.*` POST response.

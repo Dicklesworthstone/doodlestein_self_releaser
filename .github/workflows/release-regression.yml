@@ -91,6 +91,7 @@ on:
       - tests/unit/test_version_detect.bats
       - scripts/tests/test_fallback_pipeline.sh
       - scripts/tests/test_release_strict_draft_recovery.sh
+      - scripts/tests/test_release_source_only.sh
       - schemas/fallback-details.json
       - tests/integration/test_commands.bats
       - .github/workflows/release-regression.yml
@@ -201,6 +202,13 @@ jobs:
           - {route: finalize-post, scenario: hosts}
           - {route: finalize-post, scenario: dispatch_stop}
           - {route: finalize-post, scenario: cancelled}
+          - {route: source-only, scenario: delivery, cases: "delivery recovery"}
+          - {route: source-only, scenario: draft-tag, cases: "draft tag"}
+          - {route: source-only, scenario: preflight, cases: "preflight offline binary"}
+          - {route: source-only, scenario: transport, cases: "transport-rejected transport-uncertain transport-cancelled"}
+          - {route: source-only, scenario: metadata, cases: "guard-body guard-target guard-tag"}
+          - {route: source-only, scenario: inventory, cases: "guard-embedded guard-inventory"}
+          - {route: source-only, scenario: custody, cases: "guard-receipt guard-retry"}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -224,12 +232,28 @@ jobs:
           DSR_TEST_STRICT_FINALIZE_DISPATCH_CASE: ${{ matrix.scenario }}
           DSR_TEST_STRICT_FINALIZE_POST_ONLY: ${{ matrix.route == 'finalize-post' && '1' || '0' }}
           DSR_TEST_STRICT_FINALIZE_POST_CASE: ${{ matrix.scenario }}
+          DSR_TEST_SOURCE_ONLY_DISPATCH_ONLY: ${{ matrix.route == 'source-only' && '1' || '0' }}
+          DSR_TEST_SOURCE_ONLY_DISPATCH_CASES: ${{ matrix.cases }}
         run: |
           set -euo pipefail
           bash -n dsr
-          bash -n scripts/tests/test_release_strict_draft_recovery.sh
-          shellcheck -S warning scripts/tests/test_release_strict_draft_recovery.sh
-          timeout 120 bash scripts/tests/test_release_strict_draft_recovery.sh 2>&1 | tee "$RUNNER_TEMP/fallback-dispatch-evidence/result.log"
+          if [[ "$DSR_TEST_SOURCE_ONLY_DISPATCH_ONLY" == 1 ]]; then
+            bash -n scripts/tests/test_release_source_only.sh
+            shellcheck -S warning scripts/tests/test_release_source_only.sh
+            read -r -a source_cases <<< "$DSR_TEST_SOURCE_ONLY_DISPATCH_CASES"
+            test "${#source_cases[@]}" -gt 0
+            status=0
+            for scenario in "${source_cases[@]}"; do
+              DSR_TEST_SOURCE_ONLY_DISPATCH_CASE="$scenario" \
+                timeout 120 bash scripts/tests/test_release_source_only.sh \
+                2>&1 | tee "$RUNNER_TEMP/fallback-dispatch-evidence/$scenario.log" || status=1
+            done
+            test "$status" -eq 0
+          else
+            bash -n scripts/tests/test_release_strict_draft_recovery.sh
+            shellcheck -S warning scripts/tests/test_release_strict_draft_recovery.sh
+            timeout 120 bash scripts/tests/test_release_strict_draft_recovery.sh 2>&1 | tee "$RUNNER_TEMP/fallback-dispatch-evidence/result.log"
+          fi
           test -z "$(git status --porcelain)"
       - name: Retain fallback handoff validation evidence
         if: always()

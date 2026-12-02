@@ -2885,9 +2885,22 @@ fingerprint bound to publication and recovery receipts.
 ```bash
 dsr release source-only <tool> <version> --notes-file <file> --no-dispatch
 dsr release source-only <tool> --tag <exact-tag> --notes-file <file> --no-dispatch
+dsr release source-only <tool> <version> --notes-file <file> --dispatch \
+  --dispatch-event source_release --dispatch-repos owner/installers,owner/docs
 dsr release source-only <tool> <version> --notes-file <file> --no-dispatch \
   --resume-receipt /absolute/path/to/receipt --publish-draft
 ```
+
+Choose exactly one explicit `--dispatch` or `--no-dispatch`. Duplicate or
+conflicting choices are refused. `--dispatch-event` and `--dispatch-repos`
+each accept one nonempty argument and require `--dispatch`. Event and repository
+selection follows CLI, environment and global configuration precedence; the
+narrow source-only recipe schema is unchanged. The selected event, destination
+syntax and dispatch retry settings are validated before any publication
+mutation. Destinations are normalized and deduplicated, then the selected
+event and complete set are held for this invocation. Later configuration
+changes cannot redirect delivery. Explicit dispatch with no configured targets
+reports a skipped delivery and warning, matching binary finalization.
 
 Choose exactly one version or explicit tag. `--tag` preserves a single Git ref
 component starting with a letter or digit and containing only letters, digits,
@@ -2900,8 +2913,12 @@ New releases are created as private, uniquely marked drafts. DSR verifies
 their metadata, source identity and empty inventory before publication and
 again after publication. `--draft` keeps a verified draft private. Global
 `--dry-run` performs admission and recovery checks without a POST, PATCH or
-new receipt. Binary artifact, ordinary `--resume`, upgrade and dispatch
-options remain unsupported; `--no-dispatch` is required.
+new receipt or dispatch outbox. With `--dispatch`, a public-release preview
+reports `details.dispatch.status: "planned"` and `reason: "dry_run"`; a draft
+reports `status: "skipped"` and `reason: "draft"`. An empty destination set
+reports `status: "skipped"` and `reason: "no_destinations"`. Neither previews
+nor retained drafts send downstream requests. Binary artifact, ordinary
+`--resume` and upgrade-verification options remain unsupported.
 
 `--resume-receipt` accepts a private pending or successful receipt from
 `$DSR_STATE_DIR/source-only`. It requires the original creation nonce, inputs,
@@ -2926,6 +2943,33 @@ Human output prints the recovery receipt path before remote mutation.
 Successful JSON reports `details.receipt`, `release_id`, `tag`, `git_sha`,
 `draft`, `asset_count: 0`, `requested_draft`, `publication_requested`, and the
 predecessor receipt information. Retain these private receipts between attempts.
+
+When dispatch is selected, DSR first completes every publication gate and
+durably saves the success receipt. It holds the exact receipt identity and
+digest, checks its private predecessor chain, then binds the outbox to the
+earliest matching ID-bound receipt. An unchanged resume therefore reuses the
+same delivery identity even though it writes a new publication receipt. Exact
+crate and workspace tags remain intact. The delivery guard checks the bound
+receipt, the exact public release ID and source commit, the original metadata
+and a zero-asset inventory before every request, including outbox recovery.
+
+`details.dispatch` reports `status`, `exit_code`, the frozen `event` and `repos`,
+`outbox_file` and per-destination `results`. A valid delivery report is
+`completed` or `failed`; a retained draft or empty destination set is `skipped`.
+HTTP 204 confirms event acceptance, not downstream workflow completion.
+`--no-dispatch` preserves the existing publication result without adding a
+dispatch report.
+
+Delivery failure is advisory: the public release stays public, the command
+retains its successful publication result and the publication receipt is not
+rewritten. Recover an existing outbox with
+`dsr release dispatch --outbox /absolute/path/to/outbox.json`. Uncertain sends
+require explicit `--retry-uncertain` after checking the receiver. If handoff
+failed before an outbox existed, retry through `--resume-receipt` with the same
+explicit dispatch selection. Repeating that selection never resends accepted
+destinations; changing its event or destination set conflicts with the existing
+release-bound outbox. Draft promotion can opt into dispatch with `--dispatch`
+alongside `--resume-receipt` and `--publish-draft`.
 
 ---
 

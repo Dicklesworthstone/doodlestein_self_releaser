@@ -7472,7 +7472,7 @@ _dispatch_source_receipt() {
             (.status | IN("pending","success")) and (.repo | ascii_downcase) == ($repo | ascii_downcase) and
             .release_id == $id and .tag == $tag and .git_sha == $sha and .asset_count == 0 and
             (.notes_sha256 | digest) and (.config_sha256 | digest) and
-            ((.registry_sha256 // "absent") | . == "absent" or digest) and
+            (.registry_sha256 == null or .registry_sha256 == "absent" or (.registry_sha256 | digest)) and
             (.url == null or .url == $url) and
             (if .status == "success" then (.draft | type == "boolean") else true end) and
             (.metadata | type == "object" and
@@ -7481,8 +7481,9 @@ _dispatch_source_receipt() {
                 .name == ($tag + " (source only)") and (.prerelease | type == "boolean") and
                 (.body | type == "string" and
                     test("\\n\\n<!-- dsr-source-only-create:[0-9a-f]{64} -->\\z"))) and
-            ((.resumed_from // "") | type == "string" and (test("[[:cntrl:]]") | not)) and
-            (if (.resumed_from // "") == "" then (.resumed_receipt_sha256 // "") == ""
+            (.resumed_from == null or (.resumed_from | type == "string" and (test("[[:cntrl:]]") | not))) and
+            (if .resumed_from == null or .resumed_from == "" then
+                .resumed_receipt_sha256 == null or .resumed_receipt_sha256 == ""
              else (.resumed_from | startswith("/")) and (.resumed_receipt_sha256 | digest) end))
     ' <<< "$observed"
 }
@@ -7514,7 +7515,7 @@ _dispatch_source_custody() {
         observed=$(_dispatch_source_receipt "$proof" "$source_repo" "$release_id" "$tag" "$sha" "$url") || return 4
         record=$(jq -c .record <<< "$observed") || return 4
         identity=$(jq -Sc '{publication_mode,repo:(.repo | ascii_downcase),metadata,
-            notes_sha256,config_sha256,registry_sha256:(.registry_sha256 // "absent")}' <<< "$record") || return 4
+            notes_sha256,config_sha256,registry_sha256:(if .registry_sha256 == null then "absent" else .registry_sha256 end)}' <<< "$record") || return 4
         if [[ -z "$held_identity" ]]; then held_identity="$identity"
         elif [[ "$identity" != "$held_identity" ]]; then
             log_error "Source-only recovery custody changed its publication inputs"; return 4
@@ -7531,7 +7532,7 @@ _dispatch_source_custody() {
             jq -e --slurpfile identity /dev/fd/3 '
                 .record as $record | $record.status == "pending" and
                 ($record | {publication_mode,repo:(.repo | ascii_downcase),metadata,
-                    notes_sha256,config_sha256,registry_sha256:(.registry_sha256 // "absent")}) == $identity[0]
+                    notes_sha256,config_sha256,registry_sha256:(if .registry_sha256 == null then "absent" else .registry_sha256 end)}) == $identity[0]
             ' 3<<< "$held_identity" <<< "$parent_observed" >/dev/null || return 4
             printf '%s\n' "$proof"; return 0
         fi
@@ -10579,15 +10580,20 @@ _release_finalize_execute_locked() {
 
 _release_finalize_dispatch() {
     local dispatch_tool="$1" dispatch_version="$2" dispatch_tag="$3" dispatch_repo="$4"
-    local verified_plan="$5" verified_release="$6"
+    local verified_plan="$5" verified_release="$6" dispatch_source="${9:-null}"
     local dispatch_cfg dispatch_enabled=false dispatch_event="" dispatch_repos=""
     local dispatch_exit=0 dispatch_status=skipped dispatch_outbox="" dispatch_result="" dispatch_results='[]'
     local dispatch_sha dispatch_assets dispatch_id dispatch_url
-    # The operator chose --dispatch explicitly. Destination and event fields
-    # retain the release command's CLI/environment/tool/global precedence.
-    dispatch_cfg=$(_dispatch_load_config "$dispatch_tool" true "${7:-}" "${8:-}") || dispatch_exit=$?
-    if [[ $dispatch_exit -eq 0 ]]; then
-        IFS=$'\t' read -r dispatch_enabled dispatch_event dispatch_repos <<< "$dispatch_cfg"
+    # Source-only callers already froze this selection before publication.
+    # An empty frozen destination list must not inherit later configuration.
+    if [[ "$dispatch_source" != null ]]; then
+        dispatch_enabled=true; dispatch_event="${7:-}"; dispatch_repos="${8:-}"
+    else
+        # Binary callers retain the existing CLI/environment/tool/global precedence.
+        dispatch_cfg=$(_dispatch_load_config "$dispatch_tool" true "${7:-}" "${8:-}") || dispatch_exit=$?
+        if [[ $dispatch_exit -eq 0 ]]; then
+            IFS=$'\t' read -r dispatch_enabled dispatch_event dispatch_repos <<< "$dispatch_cfg"
+        fi
     fi
     if [[ $dispatch_exit -eq 0 ]] && _dispatch_is_true "$dispatch_enabled"; then
         if [[ -n "$dispatch_repos" ]]; then
@@ -10597,7 +10603,7 @@ _release_finalize_dispatch() {
             dispatch_url=$(jq -er '.html_url' <<< "$verified_release") || return 4
             dispatch_result=$(_dispatch_send_all "$dispatch_tool" "$dispatch_version" "$dispatch_tag" "$dispatch_repo" \
                 "$dispatch_sha" "$dispatch_url" "$dispatch_event" "$dispatch_repos" \
-                "$dispatch_id" false "$dispatch_assets") || dispatch_exit=$?
+                "$dispatch_id" false "$dispatch_assets" "$dispatch_source") || dispatch_exit=$?
             if jq -es --argjson rc "$dispatch_exit" '
                 length == 1 and (.[0] | type == "object" and .exit_code == $rc and
                     (.results | type == "array") and (.outbox_file | type == "string"))
@@ -10760,7 +10766,8 @@ finally:
 }
 
 cmd_release_source_only() {
-    local tool="" version="" exact_tag="" notes="" no_dispatch=false draft=false prerelease=false
+    local tool="" version="" exact_tag="" notes="" draft=false prerelease=false
+    local dispatch_choice="" dispatch_event="" dispatch_repos="" dispatch_report=null
     local resume_receipt="" saved_receipt="" saved_sha="" saved_fingerprint="" resume_release_id=""
     local draft_explicit=false publish_draft=false requested_draft=false publication_requested=true
     local observed_draft=true publication_attempted=false operation_status=0
@@ -10775,14 +10782,29 @@ cmd_release_source_only() {
             --resume-receipt)
                 [[ $# -ge 2 && "$2" == /* ]] || return 4
                 resume_receipt="$2"; shift 2 ;;
-            --no-dispatch) no_dispatch=true; shift ;;
+            --dispatch|--no-dispatch)
+                [[ -z "$dispatch_choice" ]] || {
+                    log_error "Choose exactly one --dispatch or --no-dispatch"
+                    return 4
+                }
+                dispatch_choice="$1"; shift ;;
+            --dispatch-event|--dispatch-repos)
+                [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || return 4
+                if [[ "$1" == --dispatch-event ]]; then
+                    [[ -z "$dispatch_event" ]] || return 4
+                    dispatch_event="$2"
+                else
+                    [[ -z "$dispatch_repos" ]] || return 4
+                    dispatch_repos="$2"
+                fi
+                shift 2 ;;
             --draft) draft=true; draft_explicit=true; shift ;;
             --publish-draft) publish_draft=true; shift ;;
             --prerelease) prerelease=true; shift ;;
             --help|-h)
                 cat <<'EOF'
-dsr release source-only <tool> <version> --notes-file <file> --no-dispatch
-dsr release source-only <tool> --tag <exact-tag> --notes-file <file> --no-dispatch
+dsr release source-only <tool> <version> --notes-file <file> (--dispatch|--no-dispatch)
+dsr release source-only <tool> --tag <exact-tag> --notes-file <file> (--dispatch|--no-dispatch)
 
 Publishes an installer/source-only GitHub Release with exactly zero assets.
 Requires publication_mode: source-only in repos.d, a clean exact tagged checkout,
@@ -10793,7 +10815,12 @@ Plain resume preserves saved draft intent and verifies an already-public release
 without publishing again. Add --publish-draft to explicitly promote a retained
 draft; it requires --resume-receipt and cannot be combined with --draft.
 Use --tag instead of a version for a single-component crate or workspace tag.
-Binary artifact, resume, upgrade-verification, and dispatch options are refused.
+Choose exactly one --dispatch or --no-dispatch. --dispatch-event and
+--dispatch-repos require --dispatch and override global dispatch configuration.
+Dispatch runs only after a public release and its private success receipt have
+been verified. Drafts and dry-runs never create an outbox or send requests.
+Delivery failures are advisory; retry the retained outbox with release dispatch.
+Binary artifact, ordinary --resume and upgrade-verification options are refused.
 EOF
                 return 0 ;;
             -*) log_error "Unsupported source-only option: $1"; return 4 ;;
@@ -10806,10 +10833,14 @@ EOF
         esac
     done
     [[ "$tool" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ &&
-       -s "$notes" && ! -L "$notes" && "$no_dispatch" == true ]] || {
-        log_error "Source-only publication requires a tool, regular reviewed notes and --no-dispatch"
+       -s "$notes" && ! -L "$notes" && -n "$dispatch_choice" ]] || {
+        log_error "Source-only publication requires a tool, regular reviewed notes and exactly one --dispatch or --no-dispatch"
         return 4
     }
+    if [[ "$dispatch_choice" != --dispatch && ( -n "$dispatch_event" || -n "$dispatch_repos" ) ]]; then
+        log_error "--dispatch-event and --dispatch-repos require --dispatch"
+        return 4
+    fi
     [[ ( -n "$version" && -z "$exact_tag" ) ||
        ( -z "$version" && -n "$exact_tag" ) ]] || {
         log_error "Source-only publication requires exactly one version or --tag"
@@ -10861,6 +10892,27 @@ EOF
     path=$(jq -r '.local_path' <<< "$config") || return 4
     [[ "$repo" == */* ]] || repo="Dicklesworthstone/$repo"
     [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || return 4
+    # Freeze downstream selection before any release mutation. The narrow
+    # source-only recipe stays unchanged; CLI/environment/global dispatch
+    # configuration supplies the event and destinations. No outbox is created.
+    if [[ "$dispatch_choice" == --dispatch ]]; then
+        local dispatch_cfg="" dispatch_enabled="" dispatch_selected=""
+        _dsr_require dispatch || return $?
+        dispatch_cfg=$(_dispatch_load_config "$tool" true "$dispatch_event" "$dispatch_repos") || return $?
+        IFS=$'\t' read -r dispatch_enabled dispatch_event dispatch_repos <<< "$dispatch_cfg"
+        [[ "$dispatch_enabled" == true ]] || return 4
+        _dp_repo "$repo" >/dev/null || return 4
+        _dp_config || return $?
+        _dp_body "$dispatch_event" '{}' >/dev/null || return $?
+        if [[ -n "$dispatch_repos" ]]; then
+            dispatch_repos=$(jq -rn --arg repos "$dispatch_repos" '
+                $repos | split(",") |
+                map(if contains("/") then . else "Dicklesworthstone/" + . end) | join(",")
+            ') || return 4
+            dispatch_selected=$(_dp_repos "$dispatch_repos") || return $?
+            dispatch_repos=$(jq -rn --arg repos "$dispatch_selected" '$repos | split("\n") | join(",")') || return 4
+        fi
+    fi
     if [[ -n "$exact_tag" ]]; then
         tag="$exact_tag"
         [[ "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || return 4
@@ -10979,6 +11031,16 @@ EOF
         resume_release_id="$release_id"
     fi
     body=$(jq -r '.body' <<< "$expected") || return 4
+    if [[ "$dispatch_choice" == --dispatch ]]; then
+        dispatch_report=$(jq -nc --arg event "$dispatch_event" --arg repos "$dispatch_repos" \
+            --argjson draft "$draft" --argjson preview "$DRY_RUN" '
+            {status:(if $preview and ($draft | not) and $repos != "" then "planned" else "skipped" end),
+             exit_code:0,event:$event,repos:(if $repos == "" then [] else ($repos | split(",")) end),
+             outbox_file:null,results:[],
+             reason:(if $draft then "draft" elif $repos == "" then "no_destinations"
+                     elif $preview then "dry_run" else "not_started" end)}
+        ') || return 4
+    fi
     if $DRY_RUN; then
         if [[ "$observed_draft" == false ]]; then
             log_info "Would verify public source-only release $repo $tag ($release_id) with zero assets"
@@ -10987,7 +11049,11 @@ EOF
         else
             log_info "Would publish exact source $sha as $repo $tag with zero assets"
         fi
-        $JSON_MODE && json_envelope "release source-only" "success" 0 "$expected"
+        $JSON_MODE && json_envelope "release source-only" "success" 0 \
+            "$(jq --slurpfile dispatch /dev/fd/3 '
+                if ($dispatch | length) != 1 then error("Expected one downstream dispatch report")
+                else . + (if $dispatch[0] == null then {} else {dispatch:$dispatch[0]} end) end
+            ' 3<<< "$dispatch_report" <<< "$expected")"
         return 0
     fi
     mkdir -p "$receipt_dir" || return 7
@@ -11111,8 +11177,8 @@ EOF
          draft:$release.draft,url:$release.html_url,status:"success"}
         else error("invalid source-only completion metadata") end
     ' 3<<< "$expected" 4<<< "$release") || return 7
-    if ! _source_release_save_receipt "$receipt" "$receipt_dir" "$tool" "$tag" \
-        "$receipt_fingerprint" "$receipt_record" >/dev/null; then
+    if ! receipt_fingerprint=$(_source_release_save_receipt "$receipt" "$receipt_dir" "$tool" "$tag" \
+        "$receipt_fingerprint" "$receipt_record"); then
         if $publication_attempted; then
             _source_release_restore_draft "$repo" "$release_id" "$expected" || {
                 _release_contract_report_interruption "$?" "release source-only" restore "$repo" "$tag" && return 5
@@ -11120,9 +11186,58 @@ EOF
         fi
         return 7
     fi
+    # Publication is complete and its exact private success bytes are durable.
+    # Downstream delivery is advisory from this point: never restore this
+    # public release to draft or rewrite its publication receipt on failure.
+    if [[ "$dispatch_choice" == --dispatch && "$draft" == false ]]; then
+        if [[ -z "$dispatch_repos" ]]; then
+            log_warn "Dispatch enabled but no target repos configured"
+        else
+            local dispatch_proof=null dispatch_plan="" dispatch_result="" dispatch_url="" dispatch_code=0
+            dispatch_url=$(jq -er '.html_url' <<< "$release") || dispatch_code=4
+            if ((dispatch_code == 0)); then
+                dispatch_proof=$(_dispatch_source_custody "$receipt" "$repo" "$release_id" \
+                    "$tag" "$sha" "$dispatch_url" "$tool" "$receipt_fingerprint") || dispatch_code=$?
+            fi
+            if ((dispatch_code == 0)); then
+                _source_release_resume_receipt_matches "$receipt" "$receipt_dir" "$tool" "$tag" \
+                    "$receipt_fingerprint" || dispatch_code=7
+            fi
+            if ((dispatch_code == 0)); then
+                dispatch_plan=$(jq -nc --arg sha "$sha" '{git_sha:$sha,assets:[]}') || dispatch_code=4
+            fi
+            if ((dispatch_code == 0)); then
+                dispatch_result=$(_release_finalize_dispatch "$tool" "$version" "$tag" "$repo" \
+                    "$dispatch_plan" "$release" "$dispatch_event" "$dispatch_repos" "$dispatch_proof") || dispatch_code=$?
+            fi
+            if ((dispatch_code == 0)); then
+                dispatch_report=$(jq -ces '
+                    select(length == 1) | .[0] |
+                    select(type == "object" and (.status | IN("completed","failed","skipped")) and
+                        (.exit_code | type == "number" and floor == . and . >= 0 and . <= 255) and
+                        (.results | type == "array") and
+                        (.outbox_file == null or (.outbox_file | type == "string")))
+                ' <<< "$dispatch_result") || dispatch_code=4
+            fi
+            if ((dispatch_code != 0)); then
+                _gh_operation_interrupted "$dispatch_code" && dispatch_code=5
+                dispatch_report=$(jq -nc --argjson code "$dispatch_code" --arg event "$dispatch_event" \
+                    --arg repos "$dispatch_repos" '
+                    {status:"failed",exit_code:$code,event:$event,repos:($repos | split(",")),
+                     outbox_file:null,results:[],error:"Could not verify source-only dispatch handoff"}
+                ') || return 4
+                log_warn "Release publication succeeded; source-only dispatch handoff failed (exit $dispatch_code)"
+                log_info "Retain the publication receipt to retry: $receipt"
+            fi
+        fi
+    fi
     log_info "Verified source-only release $repo $tag; receipt: $receipt"
     $JSON_MODE && json_envelope "release source-only" "success" 0 \
-        "$(jq --arg receipt "$receipt" '. + {receipt:$receipt}' <<< "$receipt_record")"
+        "$(jq --arg receipt "$receipt" --slurpfile dispatch /dev/fd/3 '
+            if ($dispatch | length) != 1 then error("Expected one downstream dispatch report")
+            else . + {receipt:$receipt} +
+                (if $dispatch[0] == null then {} else {dispatch:$dispatch[0]} end) end
+        ' 3<<< "$dispatch_report" <<< "$receipt_record")"
     return 0
 }
 
