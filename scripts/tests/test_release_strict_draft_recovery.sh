@@ -172,6 +172,8 @@ elif endpoint=='dispatch-boundary':
     (directory/'headers').write_text('HTTP/2 '+code+'\r\n\r\n')
     (directory/'code').write_text(code)
     (directory/'response').write_text('{}')
+    if control.get('dispatch_stop'):
+        sys.exit(130)
     sys.exit(status)
 elif endpoint=='repos/owner/app' or endpoint.startswith('repos/owner/app/rulesets/'):
     stop_boundary('ruleset')
@@ -266,6 +268,10 @@ elif endpoint=='repos/owner/app/releases/9':
         if patch.get('draft') is False and control.get('publish_stop_before'):
             sys.exit(control['publish_stop_status'])
         r.update(patch)
+        if r['draft'] is False and control.get('post_action_config_drift'):
+            (c/'config/config.yaml').write_text(json.dumps({'formulas':{
+                'managers':['scoop'],'scoop_bucket':'owner/unexpected'}}))
+            (c/'config/hosts.yaml').write_text(json.dumps({'hosts':{}}))
         if r['draft'] is False and control.get('raw_drift_after_publish'):
             p=c/'downstream/checksums.yaml'
             p.write_text(p.read_text().replace(os.environ['INSTALLER_DIGEST'],'0'*64))
@@ -354,7 +360,10 @@ log_init() { :; }
 log_session_finished() { :; }
 _dsr_load_all_modules() { :; }
 _dsr_require() {
-    case "$1" in release_finalize_core) source "$ROOT/src/release_finalize_core.sh" ;; esac
+    case "$1" in
+        release_finalize_core) source "$ROOT/src/release_finalize_core.sh" ;;
+        upgrade_verify_remote) source "$ROOT/src/upgrade_verify_remote.sh" ;;
+    esac
 }
 if [[ "${STRICT_TEST_DISPATCH:-false}" != true ]]; then
     _dispatch_load_config() { printf 'false\tdsr_release\t\n'; }
@@ -372,7 +381,18 @@ if [[ "${STRICT_TEST_FORMULAS:-false}" == true ]]; then
         done
         [[ -z "$operation" ]] || printf '%s\n' "$operation" >> "$CASE/formula-git-calls"
         if [[ "$operation" == push && "${STRICT_TEST_FORMULA_PUSH:-}" == reject ]]; then return 1; fi
-        command git "${args[@]}"
+        if [[ "$operation" == push && "${STRICT_TEST_FORMULA_PUSH:-}" == interrupt ]]; then return 130; fi
+        local result=0
+        command git "${args[@]}" || result=$?
+        if [[ "$result" == 0 && "$operation" == push && "${STRICT_TEST_FORMULA_RECIPE_DRIFT:-false}" == true ]]; then
+            command python3 - "$CASE/config/repos.d/app.yaml" <<'RECIPE_DRIFT'
+import json,pathlib,sys
+p=pathlib.Path(sys.argv[1]);value=json.loads(p.read_text())
+value['upgrade_check_args']=['unexpected-after-publication']
+p.write_text(json.dumps(value))
+RECIPE_DRIFT
+        fi
+        return "$result"
     }
 fi
 gh_check() { return 0; }
@@ -429,7 +449,7 @@ mktemp() {
 }
 DRY_RUN=false
 JSON_MODE=false
-DSR_VERSION=fixture
+DSR_VERSION="${STRICT_TEST_DSR_VERSION:-fixture}"
 VERBOSE=false
 QUIET=false
 NON_INTERACTIVE=false
@@ -544,6 +564,7 @@ elif [[ "$1" == prepare ]]; then
 else
     shift
     DRY_RUN="$1"; shift
+    if [[ "${STRICT_TEST_STRUCTURED_FINALIZE:-false}" == true ]]; then JSON_MODE=true; fi
     cmd_release_finalize "$@"
 fi
 '''
@@ -1285,6 +1306,255 @@ def test_strict_finalize_dispatch():
                       not any('--method' in row or '--post' in row or row[0]=='upload-boundary'
                               for row in requests(c)[before:]))
         check(name+' keeps original creation custody bytes and identity',
+              response.read_bytes()==original and response.stat().st_ino==inode)
+
+
+def test_strict_finalize_post_actions():
+    selected=os.environ.get('DSR_TEST_STRICT_FINALIZE_POST_CASE','all')
+    cases=('delivery','recovery','interrupted','guards','hosts','dispatch_stop','cancelled')
+    if selected not in ('all',*cases):
+        raise AssertionError('Select a known strict finalization post-action case')
+
+    def requests(c):
+        return [json.loads(line) for line in (c/'requests.jsonl').read_text().splitlines()]
+
+    def mutations(c):
+        return [row for row in requests(c) if '--post' in row or '--method' in row or row[0]=='upload-boundary']
+
+    def updater_calls(c):
+        p=c/'updater-calls'
+        return p.read_text().splitlines() if p.exists() else []
+
+    def finalize(c,env,response,options=(),dry=False,label='post-actions'):
+        args=['bash','-c',script,'fixture']
+        args+=['run','true'] if dry else ['public-finalize']
+        args+=['app','1.2.3','--create-response',str(response),*options]
+        result=subprocess.run(args,env=env,capture_output=True,text=True,timeout=120)
+        (c/(label+'.stdout')).write_text(result.stdout)
+        (c/(label+'.stderr')).write_text(result.stderr)
+        if not dry and result.returncode==0:
+            validator=Draft202012Validator(json.loads((root/'schemas/envelope.json').read_text()),
+                                           format_checker=FormatChecker())
+            check(label+' preserves the public response envelope',
+                  not list(validator.iter_errors(json.loads(result.stdout))))
+        return result
+
+    def reported_check(details):
+        report=details['upgrade_verification']
+        return report['checks'][0] if report.get('mode')=='hosts' else report
+
+    for name in cases:
+        if selected not in ('all',name):continue
+        c,env,_,_=setup('finalize-post-'+name,{'absent':True})
+        global_config=c/'config/config.yaml'
+        global_config.write_text(json.dumps({'formulas':{'managers':['scoop'],'scoop_bucket':'owner/scoop-bucket'}}))
+        package=c/'scoop-source';(package/'bucket').mkdir(parents=True)
+        (package/'bucket/app.json').write_text(json.dumps({'version':'1.2.2',
+            'url':'https://github.com/owner/app/releases/download/v1.2.2/payload.tar.gz','hash':'old'}))
+        for args in [['init','-q','-b','main'],['config','user.name','DSR fixture'],
+                     ['config','user.email','dsr@example.invalid'],['add','.'],['commit','-qm','old package']]:
+            subprocess.run(['git','-C',str(package)]+args,check=True)
+        subprocess.run(['git','clone','-q','--bare',str(package),str(c/'scoop.git')],check=True)
+        original_package=subprocess.check_output(['git','--git-dir',str(c/'scoop.git'),'rev-parse','main'],text=True).strip()
+        binary_dir=c/'updater-bin';binary_dir.mkdir()
+        updater=binary_dir/'app'
+        # This is the updater invocation boundary, not a replacement verifier.
+        # Real processes check that signed publication and custody release have
+        # completed before reporting a chosen exact version or cancellation.
+        updater.write_text('''#!/usr/bin/env bash
+[[ $# == 2 && "$1" == upgrade && "$2" == --check ]] || exit 64
+python3 - "$CASE" "$SOURCE_SHA" <<'CHECK'
+import fcntl,json,pathlib,sys
+c=pathlib.Path(sys.argv[1]);release=json.loads((c/'remote.json').read_text())
+assert release['draft'] is False
+receipts=list((c/'state/releases').glob('app-v1.2.3-finalized.*'))
+assert receipts and all(json.loads(p.read_text())['plan']['git_sha']==sys.argv[2] for p in receipts)
+for version in ['v1.2.3','1.2.3']:
+    lease=c/'state/builds/app'/version/'.lock.lease'
+    if lease.exists():
+        with lease.open('rb') as file:fcntl.flock(file.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+with (c/'updater-calls').open('a') as file:file.write('updater\\n')
+CHECK
+[[ $? == 0 ]] || exit 65
+case "$STRICT_TEST_UPDATER_MODE" in
+    mismatch) printf 'Latest version: 9.9.9\\n' ;;
+    interrupt) kill -TERM "$$" ;;
+    pause)
+        printf '%s\\n' "$$" > "$CASE/updater.pid"
+        while :; do printf 'tick\\n' >> "$CASE/updater.heartbeat"; sleep 0.05; done ;;
+    *) printf 'Latest version: 1.2.3\\n' ;;
+esac
+''')
+        updater.chmod(0o700)
+        platform={'Linux':'linux','Darwin':'darwin'}[os.uname().sysname]+'/'+{'x86_64':'amd64','aarch64':'arm64','arm64':'arm64'}[os.uname().machine]
+        (c/'config/hosts.yaml').write_text(json.dumps({'hosts':{
+            'selected':{'platform':platform,'connection':'local'},
+            'disabled':{'platform':platform,'connection':'local','enabled':False}}}))
+        if name=='delivery':
+            # The implicit local route must not require any configured hosts.
+            (c/'config/hosts.yaml').rename(c/'configured-hosts.retained')
+        env.update(STRICT_TEST_FORMULAS='true',DSR_GH_TOKEN='fixture-post-token',
+            STRICT_TEST_STRUCTURED_FINALIZE='true',STRICT_TEST_UPDATER_MODE='normal',STRICT_TEST_DSR_VERSION='0.0.0',
+            DSR_CONFIG_FILE=str(global_config),DSR_HOSTS_FILE=str(c/'config/hosts.yaml'),
+            PATH=str(binary_dir)+os.pathsep+env['PATH'],
+            GIT_AUTHOR_NAME='DSR fixture',GIT_AUTHOR_EMAIL='dsr@example.invalid',
+            GIT_COMMITTER_NAME='DSR fixture',GIT_COMMITTER_EMAIL='dsr@example.invalid',
+            GIT_CONFIG_NOSYSTEM='1',GIT_CONFIG_GLOBAL='/dev/null',
+            UPGRADE_VERIFY_TIMEOUT='10',DSR_UPGRADE_HOST_TIMEOUT='30')
+        if name=='dispatch_stop':
+            config=c/'config/repos.d/app.yaml';value=json.loads(config.read_text())
+            value['dispatch']={'enabled':True,'event_type':'fixture_release','repos':['owner/formulas']}
+            config.write_text(json.dumps(value))
+            for key in ('DSR_DISPATCH_ENABLED','DSR_DISPATCH_EVENT','DSR_DISPATCH_REPOS','DISPATCH_STATE_DIR'):
+                env.pop(key,None)
+            env.update(STRICT_TEST_DISPATCH='true',DISPATCH_MAX_RETRIES='1',
+                       DISPATCH_RETRY_DELAY='0',DISPATCH_MAX_WAIT='0')
+        created=subprocess.run(['bash','-c',script,'fixture','create'],env=env,
+                               capture_output=True,text=True,timeout=120)
+        (c/'create-post.stdout').write_text(created.stdout);(c/'create-post.stderr').write_text(created.stderr)
+        check(name+' gets actual private POST custody without downstream work',
+              created.returncode==0 and not (c/'formula-git-calls').exists() and not updater_calls(c))
+        details=json.loads(created.stdout)['details'];response=Path(details['create_response'])
+        env['TMPDIR']=details['finalization_tmpdir'];original=response.read_bytes();inode=response.stat().st_ino
+        options=['--no-dispatch','--update-formulas','--verify-upgrade']
+
+        if name=='guards':
+            before=mutations(c)
+            for invalid in [('--verify-upgrade-host','bad,,'),
+                            ('--verify-upgrade-host','selected','--verify-upgrade-all-hosts'),
+                            ('--verify-upgrade-platform','plan9/amd64'),
+                            ('--verify-upgrade-host','missing')]:
+                refused=finalize(c,env,response,['--no-dispatch',*invalid])
+                check('invalid updater selection refuses before publication or hooks',
+                      refused.returncode==4 and mutations(c)==before and
+                      not (c/'formula-git-calls').exists() and not updater_calls(c))
+            global_config.write_text(json.dumps({'formulas':{'managers':[]}}))
+            refused=finalize(c,env,response,options)
+            check('invalid package plan cannot publish or invoke the updater',
+                  refused.returncode==4 and json.loads((c/'remote.json').read_text())['draft'] is True and
+                  not (c/'formula-git-calls').exists() and not updater_calls(c))
+            global_config.write_text(json.dumps({'formulas':{'managers':['scoop'],'scoop_bucket':'owner/scoop-bucket'}}))
+            refused=finalize(c,dict(env,FAIL_FINAL='true'),response,options)
+            check('failed final receipt restores draft and never starts optional hooks',
+                  refused.returncode==7 and json.loads((c/'remote.json').read_text())['draft'] is True and
+                  not (c/'formula-git-calls').exists() and not updater_calls(c))
+            (c/'bytes/100').write_bytes(b'corrupt signed release payload')
+            refused=finalize(c,env,response,options)
+            check('remote signed-byte mismatch prevents optional hooks',
+                  refused.returncode!=0 and not (c/'formula-git-calls').exists() and not updater_calls(c))
+        elif name=='dispatch_stop':
+            (c/'control.json').write_text(json.dumps({'dispatch_stop':True}))
+            result=finalize(c,env,response,['--dispatch','--update-formulas','--verify-upgrade'])
+            check('interrupted dispatch preserves publication success',result.returncode==0)
+            report=json.loads(result.stdout)['details']
+            check('interrupted dispatch prevents package and updater descendants',
+                  report['dispatch']['exit_code']==5 and
+                  report['formulas']['reason']=='dispatch_interrupted' and
+                  report['upgrade_verification']=={'status':'skipped','reason':'dispatch_interrupted'} and
+                  not (c/'formula-git-calls').exists() and not updater_calls(c))
+        elif name=='cancelled':
+            env['STRICT_TEST_UPDATER_MODE']='pause'
+            args=['bash','-c',script,'fixture','public-finalize','app','1.2.3',
+                  '--create-response',str(response),*options]
+            with (c/'cancelled.stdout').open('w') as out,(c/'cancelled.stderr').open('w') as err:
+                process=subprocess.Popen(args,env=env,stdout=out,stderr=err,start_new_session=True)
+                try:
+                    deadline=time.monotonic()+60
+                    while not (c/'updater.pid').exists() and process.poll() is None:
+                        if time.monotonic()>=deadline:raise AssertionError('Updater never reached the actual post-publication barrier')
+                        time.sleep(0.02)
+                    check('public finalizer reaches the actual post-publication updater process',
+                          (c/'updater.pid').exists() and json.loads((c/'remote.json').read_text())['draft'] is False)
+                    process.send_signal(signal.SIGTERM)
+                    code=process.wait(timeout=15)
+                finally:
+                    if process.poll() is None:
+                        os.killpg(process.pid,signal.SIGKILL);process.wait()
+            heartbeat=c/'updater.heartbeat'
+            frozen_heartbeat=heartbeat.read_bytes() if heartbeat.exists() else b''
+            time.sleep(0.2)
+            stopped=json.loads((c/'cancelled.stdout').read_text())
+            check('cancelled finalizer drains updater descendants and reports interruption',
+                  code==5 and stopped['exit_code']==5 and
+                  (heartbeat.read_bytes() if heartbeat.exists() else b'')==frozen_heartbeat)
+            check('cancellation retains the confirmed public release and durable signed receipt',
+                  json.loads((c/'remote.json').read_text())['draft'] is False and
+                  list((c/'state/releases').glob('app-v1.2.3-finalized.*')))
+            before=mutations(c);env['STRICT_TEST_UPDATER_MODE']='normal'
+            repeated=finalize(c,env,response,options,label='cancelled-retry')
+            details=json.loads(repeated.stdout)['details']
+            check('explicit retry checks the public ID without reupload, promotion or duplicate package push',
+                  repeated.returncode==0 and mutations(c)==before and
+                  details['formulas']['result']['scoop']['status']=='unchanged' and
+                  details['upgrade_verification']['status']=='passed' and updater_calls(c)==['updater','updater'])
+        else:
+            if name in ('delivery','hosts'):
+                if name=='hosts':
+                    options=['--no-dispatch','--update-formulas','--verify-upgrade-host','selected',
+                             '--verify-upgrade-platform',platform]
+                before=mutations(c)
+                preview=finalize(c,env,response,options,dry=True,label='preview')
+                check(name+' verified preview performs no publication, package Git or updater execution',
+                      preview.returncode==0 and mutations(c)==before and
+                      not (c/'formula-git-calls').exists() and not updater_calls(c))
+                planned=json.loads(preview.stdout)['details']
+                check(name+' verified preview retains the selected package and updater plans',
+                      planned['formulas']['status']=='planned' and
+                      planned['formulas']['plan']['scoop_bucket']=='owner/scoop-bucket' and
+                      planned['upgrade_verification']['dry_run'] is True and
+                      planned['upgrade_verification']['summary']['planned']==1)
+                (c/'control.json').write_text(json.dumps({'post_action_config_drift':True}))
+                env['STRICT_TEST_FORMULA_RECIPE_DRIFT']='true'
+            elif name=='recovery':
+                env['STRICT_TEST_FORMULA_PUSH']='reject'
+            else:
+                env['STRICT_TEST_FORMULA_PUSH']='interrupt'
+            result=finalize(c,env,response,options)
+            if result.returncode:print(result.stderr[-6000:],file=sys.stderr,flush=True)
+            check(name+' successful publication remains independently successful',result.returncode==0)
+            details=json.loads(result.stdout)['details'];report=details['formulas']
+            check(name+' package update is bound to verified source, release ID and frozen destination',
+                  report['release']=={'repo':'owner/app','tag':'v1.2.3','id':9,'git_sha':env['SOURCE_SHA']} and
+                  report['plan']['scoop_bucket']=='owner/scoop-bucket' and
+                  json.loads(Path(details['receipt']).read_text())['release']['draft'] is False)
+            if name=='interrupted':
+                check('interrupted package push prevents later updater execution',
+                      report['status']=='interrupted' and report['exit_code']==5 and
+                      details['upgrade_verification']=={'status':'skipped','reason':'formula_delivery_interrupted'} and
+                      not updater_calls(c) and subprocess.check_output(
+                          ['git','--git-dir',str(c/'scoop.git'),'rev-parse','main'],text=True).strip()==original_package)
+            else:
+                check(name+' updater runs after publication and custody release',
+                      details['upgrade_verification']['status']=='passed' and
+                      reported_check(details)['expected_version']=='1.2.3' and updater_calls(c)==['updater'] and
+                      details['upgrade_verification']['release']==report['release'])
+                if name=='hosts':
+                    check('selected host survives a changed host inventory without rereading policy',
+                          details['upgrade_verification']['mode']=='hosts' and
+                          [x['host'] for x in details['upgrade_verification']['checks']]==['selected'] and
+                          details['upgrade_verification']['checks'][0]['platform']==platform)
+                if name=='recovery':
+                    check('rejected package push reports failure without changing repository',
+                          report['status']=='failed' and report['exit_code']==1 and
+                          subprocess.check_output(['git','--git-dir',str(c/'scoop.git'),'rev-parse','main'],text=True).strip()==original_package)
+                    before=mutations(c);env['STRICT_TEST_FORMULA_PUSH']='success'
+                    env['STRICT_TEST_UPDATER_MODE']='mismatch'
+                    resumed=finalize(c,env,response,options,label='retry')
+                    details=json.loads(resumed.stdout)['details'];report=details['formulas']
+                    check('retry delivers package without recreating, uploading or republishing release',
+                          resumed.returncode==0 and report['status']=='completed' and
+                          report['result']['scoop']['status']=='pushed' and mutations(c)==before)
+                    check('wrong updater version stays an advisory failed check',
+                          details['upgrade_verification']['status']=='failed' and
+                          details['upgrade_verification']['verification_exit_code']!=0 and
+                          reported_check(details)['latest_version']=='9.9.9')
+                else:
+                    check(name+' real Scoop recipe receives the exact released payload hash',
+                          report['status']=='completed' and report['result']['scoop']['status']=='pushed' and
+                          json.loads(subprocess.check_output(['git','--git-dir',str(c/'scoop.git'),
+                              'show','main:bucket/app.json'],text=True))['hash']==
+                          hashlib.sha256((c/'state/artifacts/app-v1.2.3/payload.tar.gz').read_bytes()).hexdigest())
+        check(name+' preserves original creation response bytes and identity',
               response.read_bytes()==original and response.stat().st_ino==inode)
 
 
@@ -2720,6 +2990,11 @@ if os.environ.get('DSR_TEST_STRICT_FALLBACK_UPGRADE_ONLY')=='1':
     print(json.dumps({'checks':checks,'passed':True,'fixtures':str(work)}),flush=True)
     raise SystemExit(0)
 
+if os.environ.get('DSR_TEST_STRICT_FINALIZE_POST_ONLY')=='1':
+    test_strict_finalize_post_actions()
+    print(json.dumps({'checks':checks,'passed':True,'fixtures':str(work)}),flush=True)
+    raise SystemExit(0)
+
 if os.environ.get('DSR_TEST_STRICT_FINALIZE_DISPATCH_ONLY')=='1':
     test_strict_finalize_dispatch()
     print(json.dumps({'checks':checks,'passed':True,'fixtures':str(work)}),flush=True)
@@ -3044,6 +3319,7 @@ test_fallback_recovery(upgrade_only=True)
 test_fallback_recovery(dispatch_only=True)
 test_fallback_recovery(formulas_only=True)
 test_strict_finalize_dispatch()
+test_strict_finalize_post_actions()
 test_strict_upload_interruptions()
 test_strict_creation_interruptions()
 test_strict_publication_interruptions()

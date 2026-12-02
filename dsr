@@ -9869,6 +9869,10 @@ _release_finalize_execute() {
     trap 'exit 5' HUP INT TERM
     local tool="" version="" response="" artifacts="" no_dispatch=false dispatch_requested=false
     local dispatch_event_override="" dispatch_repos_override=""
+    local update_formulas=false formulas_plan=null formulas_report=null
+    local verify_upgrade=false verify_upgrade_hosts=false upgrade_host_plan=null upgrade_report=null
+    local post_release_requested
+    local -a upgrade_host_args=()
     local usage="Usage: dsr release finalize <tool> <version> [--artifacts <dir>] --create-response /abs/path/dsr-api-response.XXXXXXXX (--no-dispatch | --dispatch)"
     while (($#)); do
         case "$1" in
@@ -9882,6 +9886,19 @@ _release_finalize_execute() {
                 artifacts="$2"; shift 2 ;;
             --no-dispatch) no_dispatch=true; shift ;;
             --dispatch) dispatch_requested=true; shift ;;
+            --update-formulas) update_formulas=true; shift ;;
+            --verify-upgrade) verify_upgrade=true; shift ;;
+            --verify-upgrade-host|--verify-upgrade-platform)
+                [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || {
+                    log_error "$1 requires a value"; return 4;
+                }
+                verify_upgrade=true; verify_upgrade_hosts=true
+                if [[ "$1" == --verify-upgrade-host ]]; then upgrade_host_args+=(--host "$2")
+                else upgrade_host_args+=(--platform "$2"); fi
+                shift 2 ;;
+            --verify-upgrade-all-hosts)
+                verify_upgrade=true; verify_upgrade_hosts=true
+                upgrade_host_args+=(--all-hosts); shift ;;
             --dispatch-event|--dispatch-repos)
                 [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || {
                     log_error "$1 requires a value"; return 4;
@@ -9914,6 +9931,14 @@ OPTIONS:
     --dispatch                Deliver configured downstream events after publication
     --dispatch-event <name>   Override the configured event (requires --dispatch)
     --dispatch-repos <list>   Override comma-separated targets (requires --dispatch)
+    --update-formulas         Deliver configured Homebrew/Scoop updates after publication
+    --verify-upgrade          Verify the released version with the local updater
+    --verify-upgrade-host <list>
+                              Verify on selected configured hosts (implies verification)
+    --verify-upgrade-platform <list>
+                              Select updater platforms (implies verification)
+    --verify-upgrade-all-hosts
+                              Verify on every configured host (implies verification)
 
 Finalization re-verifies every signed asset, the source tag and the release
 contract, then publishes the draft. See README "strict releases".
@@ -9923,6 +9948,9 @@ same release-ID outbox and public-release checks. Its result is separate from
 successful publication; retrying an already public finalization skips accepted
 destinations. Uncertain deliveries require the saved 'release dispatch --outbox'
 command with --retry-uncertain. Dry-run never creates or sends downstream work.
+Package delivery and updater verification are separately opt-in, including with
+--no-dispatch. Their plans are admitted before publication and their results stay
+separate from publication success. Interrupted delivery prevents later hooks.
 Interrupted finalization drains its local publication processes before returning
 exit 5. Controlling-terminal ownership requires Python 3 for interactive use.
 EOF
@@ -9953,6 +9981,8 @@ EOF
         log_error "Dispatch event and destination overrides require --dispatch"
         return 4
     fi
+    post_release_requested=$(_release_post_actions_request "$update_formulas" "$verify_upgrade" \
+        ${upgrade_host_args[@]+"${upgrade_host_args[@]}"}) || return $?
     gh_require_auth || return $?
     local repo path tag contract config config_sha config_json registry registry_sha registry_json
     config="$ACT_REPOS_DIR/$tool.yaml"
@@ -9987,6 +10017,24 @@ EOF
     tag=$(git_ops_version_to_tag "$version") || return 4
     contract=$(jq -c '.release_contract' <<< "$config_json") || return 4
     [[ "$contract" != null ]] || { log_error "Finalization requires a strict binary release contract"; return 4; }
+    # Admit explicit downstream work before acquiring custody or publishing.
+    # Retain the selected package destinations and host recipes through the
+    # signed finalization rather than rereading them after a long transfer.
+    if $update_formulas; then
+        _dsr_require release_formulas || return 3
+        formulas_plan=$(_formulas_delivery_plan "$tool") || return $?
+        formulas_report=$(jq -nc --argjson plan "$formulas_plan" --argjson dry "$DRY_RUN" '
+            {status:(if $dry then "planned" else "skipped" end),
+             reason:(if $dry then "dry_run" else "finalization_incomplete" end),plan:$plan}') || return 4
+    fi
+    if $verify_upgrade; then
+        _dsr_require upgrade_verify_remote || return 3
+        upgrade_host_plan=$(_release_finalize_upgrade_plan "$tool" "$version" "$verify_upgrade_hosts" \
+            ${upgrade_host_args[@]+"${upgrade_host_args[@]}"}) || return $?
+        # Validate the frozen plan before a release can become public. The
+        # default local check uses the same worker without host configuration.
+        upgrade_report=$(upgrade_verify_hosts_plan "$upgrade_host_plan" --json --dry-run) || return $?
+    fi
     local state_dir manifest
     state_dir="${DSR_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/dsr}"
     [[ -n "$artifacts" ]] || artifacts="$state_dir/artifacts/$tool-$tag"
@@ -10063,12 +10111,18 @@ EOF
             (if $dry then .status == "dry_run"
              else .status == "success" and
                  (.receipt | type == "string" and length > 0) and
+                 (.git_sha | type == "string" and test("^[0-9a-f]{40}$") and . != "0000000000000000000000000000000000000000") and
                  (.html_url | type == "string") end))
     ' "$_release_finalize_result_work/completion.json") || return 7
     release_id=$(jq -r '.release_id' <<< "$finalize_completion") || return 7
     if $DRY_RUN; then
         log_info "Verified strict finalization plan for owned release ID $release_id"
-        $JSON_MODE && json_envelope "release-finalize" "dry_run" 0 "$(jq -nc --argjson id "$release_id" '{release_id:$id}')"
+        $JSON_MODE && json_envelope "release-finalize" "dry_run" 0 "$(jq -nc --argjson id "$release_id" \
+            --slurpfile formulas /dev/fd/3 --slurpfile upgrade /dev/fd/4 \
+            '{release_id:$id} +
+             (if $formulas[0] == null then {} else {formulas:$formulas[0]} end) +
+             (if $upgrade[0] == null then {} else {upgrade_verification:$upgrade[0]} end)' \
+            3<<< "$formulas_report" 4<<< "$upgrade_report")"
         return 0
     fi
     final_output=$(jq -r '.receipt' <<< "$finalize_completion") || return 7
@@ -10087,12 +10141,115 @@ EOF
     fi
     finalize_owned_versions=()
     trap - EXIT
+    _release_finalize_post_actions "$tool" "$version" "$repo" "$finalize_completion" \
+        "$post_release_requested" "$formulas_plan" "$upgrade_host_plan" || return $?
     log_ok "Strict release finalized and verified: $observed_url"
     $JSON_MODE && json_envelope "release-finalize" "success" 0 "$(jq -nc \
-        --arg receipt "$final_output" --argjson id "$release_id" --slurpfile completion /dev/fd/3 '
+        --arg receipt "$final_output" --argjson id "$release_id" --slurpfile completion /dev/fd/3 \
+        --slurpfile formulas /dev/fd/4 --slurpfile upgrade /dev/fd/5 '
         {receipt:$receipt,release_id:$id} +
-        (if $completion[0].dispatch == null then {} else {dispatch:$completion[0].dispatch} end)
-    ' 3<<< "$finalize_completion")"
+        (if $completion[0].dispatch == null then {} else {dispatch:$completion[0].dispatch} end) +
+        (if $formulas[0] == null then {} else {formulas:$formulas[0]} end) +
+        (if $upgrade[0] == null then {} else {upgrade_verification:$upgrade[0]} end)
+    ' 3<<< "$finalize_completion" 4<<< "$formulas_report" 5<<< "$upgrade_report")"
+    return 0
+}
+
+# Freeze the ordinary local updater recipe too. An explicit host selection
+# uses the shared matrix planner; the default observes this machine directly
+# and does not require hosts.yaml or an SSH connection. The empty recipe host
+# deliberately selects local_path instead of any host-specific source override.
+_release_finalize_upgrade_plan() {
+    local tool="$1" version="$2" selected_hosts="$3"
+    shift 3
+    if [[ "$selected_hosts" == true ]]; then
+        upgrade_verify_hosts "$tool" "$@" --version "$version" --prepare-plan
+        return $?
+    fi
+    local platform recipe explicit=false
+    local build_timeout="${DSR_BUILD_TIMEOUT:-3600}" check_timeout="${UPGRADE_VERIFY_TIMEOUT:-30}" timeout
+    [[ "$build_timeout" =~ ^[1-9][0-9]{0,4}$ && "$check_timeout" =~ ^[1-9][0-9]{0,4}$ ]] || return 4
+    timeout="${DSR_UPGRADE_HOST_TIMEOUT:-$((3 * build_timeout + 2 * check_timeout + 30))}"
+    [[ "$timeout" =~ ^[1-9][0-9]{0,5}$ ]] || return 4
+    platform=$(_upgrade_host_platform) || return $?
+    recipe=$(_upgrade_host_recipe "$tool" "" "$platform" false) || return $?
+    _upgrade_has_explicit_check_args "$tool" && explicit=true
+    jq -nc --arg tool "$tool" --arg version "$version" --arg platform "$platform" \
+        --argjson recipe "$recipe" --argjson explicit "$explicit" --argjson timeout "$timeout" \
+        --argjson build "$build_timeout" --argjson check "$check_timeout" '
+        {schema_version:1,timeout:$timeout,checks:[{host:"local",
+         host_config:{platform:$platform,connection:"local",ssh_host:"localhost"},
+         request:{tool:$tool,version:$version,expected_platform:$platform,config:$recipe,
+             build_from_source:false,discover:false,explicit_check_args:$explicit,
+             build_timeout:$build,check_timeout:$check}}]}'
+}
+
+# The owned publication worker supplied this completion directly, including
+# the source SHA from its verified plan. Never derive a post-release identity
+# from a newly resolved tag or an externally reread receipt. Its public
+# supervisor still owns these optional processes after build custody is freed.
+_release_finalize_post_actions() {
+    local tool="$1" version="$2" repo="$3" completion="$4" requested="$5"
+    local formulas_plan="$6" upgrade_host_plan="$7" code=0 result="" stopped="" sha release_id
+    sha=$(jq -er '.git_sha' <<< "$completion") || return 7
+    release_id=$(jq -er '.release_id' <<< "$completion") || return 7
+    code=$(jq -er '.dispatch.exit_code // 0' <<< "$completion") || return 7
+    if _gh_operation_interrupted "$code"; then stopped=dispatch_interrupted; fi
+    if jq -e '.update_formulas' <<< "$requested" >/dev/null; then
+        if [[ -n "$stopped" ]]; then
+            formulas_report=$(jq -nc --arg reason "$stopped" --argjson plan "$formulas_plan" \
+                '{status:"skipped",reason:$reason,plan:$plan}') || return 4
+        else
+            code=0
+            result=$(_formulas_deliver_release "$tool" "$version" "$repo" "$release_id" \
+                "$sha" "$formulas_plan") || code=$?
+            if ((code == 0)); then
+                formulas_report=$(jq -ces '
+                    select(length == 1) | .[0] |
+                    select((.status | IN("completed","failed","partial","interrupted")) and
+                        (.exit_code | type == "number" and floor == . and . >= 0 and . <= 255) and
+                        (if .status == "completed" then .exit_code == 0 else .exit_code != 0 end))
+                ' <<< "$result") || code=$?
+            fi
+            if ((code != 0)); then
+                local formula_status=failed
+                if _gh_operation_interrupted "$code"; then code=5; formula_status=interrupted; fi
+                formulas_report=$(jq -nc --arg status "$formula_status" --argjson code "$code" \
+                    --argjson plan "$formulas_plan" \
+                    '{status:$status,exit_code:$code,plan:$plan,error:"Invalid package delivery report"}') || return 4
+                log_warn "Release is published; package delivery report failed (exit $code)"
+            fi
+            code=$(jq -er '.exit_code' <<< "$formulas_report") || return 4
+            if _gh_operation_interrupted "$code"; then stopped=formula_delivery_interrupted; fi
+        fi
+    fi
+    if ! jq -e '.verify_upgrade' <<< "$requested" >/dev/null; then return 0; fi
+    if [[ -n "$stopped" ]]; then
+        upgrade_report=$(jq -nc --arg reason "$stopped" '{status:"skipped",reason:$reason}') || return 4
+        log_info "Upgrade verification skipped after interrupted delivery"
+        return 0
+    fi
+    log_info "Running post-release upgrade verification..."
+    code=0
+    result=$(upgrade_verify_release_report "$tool" "$version" "$upgrade_host_plan") || code=$?
+    # This is the publication being checked, not a provenance claim about an
+    # already-installed updater binary. The verifier admits its observed exact
+    # version and platform using the frozen recipe above.
+    if ! upgrade_report=$(jq -ces --arg repo "$repo" --arg tag "v${version#v}" --arg sha "$sha" \
+        --argjson id "$release_id" '
+        select(length == 1) | .[0] |
+        select(type == "object" and (.status | IN("passed","failed","error","interrupted"))) |
+        . + {release:{repo:$repo,tag:$tag,id:$id,git_sha:$sha}}' <<< "$result"); then
+        ((code != 0)) || code=4
+        upgrade_report=$(jq -nc --argjson code "$code" \
+            '{mode:"hosts",status:"error",verification_exit_code:$code,error:"Invalid upgrade verification report"}') || return 4
+    fi
+    if ((code == 0)) && ! jq -e '.status == "error"' <<< "$upgrade_report" >/dev/null; then
+        log_ok "Upgrade verification passed for $tool"
+    else
+        log_warn "Release is published; upgrade verification did not complete successfully (exit $code)"
+        log_info "Run 'dsr verify upgrade $tool --version $version' with the same host selection to retry"
+    fi
     return 0
 }
 
@@ -10309,9 +10466,9 @@ _release_finalize_execute_locked() {
             log_warn "Release publication succeeded; downstream dispatch report failed (exit $finalize_dispatch_code)"
         fi
     fi
-    jq -nc --arg receipt "$final_output" --argjson id "$release_id" \
+    jq -nc --arg receipt "$final_output" --argjson id "$release_id" --arg sha "$(jq -er '.git_sha' <<< "$plan")" \
         --arg url "$(jq -r '.html_url' <<< "$observed")" --slurpfile dispatch /dev/fd/3 \
-        '{status:"success",receipt:$receipt,release_id:$id,html_url:$url,dispatch:$dispatch[0]}' \
+        '{status:"success",receipt:$receipt,release_id:$id,git_sha:$sha,html_url:$url,dispatch:$dispatch[0]}' \
         3<<< "$finalize_dispatch_result" \
         > "$_release_finalize_result_work/completion.json"
 }

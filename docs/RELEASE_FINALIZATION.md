@@ -34,6 +34,87 @@ without requiring another Syft scan. `--dry-run` (or `DRY_RUN=true`) validates
 arguments and prints a plan without authentication, API calls, scans or persistent
 state creation. A plan is not a verification result.
 
+## Complete a manually reviewed strict release
+
+The separate public command `dsr release finalize <tool> <version>` consumes the
+original private creation response from a strict draft. It can now perform the
+same optional package delivery and updater checks as `dsr release`, `fallback`
+and `watch` after the release is published and verified.
+
+Use the exact creation-response path and original private directory reported
+by the draft result:
+
+```bash
+TMPDIR=/absolute/private/custody \
+  dsr --json release finalize app 1.2.3 \
+  --create-response /absolute/private/custody/dsr-api-response.ABCDEF12 \
+  --no-dispatch --update-formulas --verify-upgrade
+```
+
+Add `--artifacts /absolute/artifacts` when the draft used a custom artifact
+directory. Choose exactly one of `--dispatch` and `--no-dispatch`; the choice
+controls repository-dispatch events independently of the package and updater
+flags.
+
+| Option | Work after verified publication |
+| --- | --- |
+| `--update-formulas` | Update the configured Homebrew/Scoop recipes and push their selected repositories. |
+| `--verify-upgrade` | Run the local tool's configured update-check command against the exact released version. |
+| `--verify-upgrade-host <list>` | Check the comma-separated configured hosts. Implies verification. |
+| `--verify-upgrade-platform <list>` | Select matching platforms, optionally restricting explicitly selected hosts. Implies verification. |
+| `--verify-upgrade-all-hosts` | Check all enabled configured hosts. Conflicts with an explicit host list. |
+
+Package destinations and updater recipes are resolved and validated before
+publication. The default local check observes the local platform and needs
+neither a host inventory nor SSH. Explicit host selections use the existing
+self-contained Unix or Windows workers. The selected commands and host routing
+remain frozen even if configuration changes while publication or package
+delivery runs.
+
+The original signed source plan, exact release ID, complete remote assets and
+creation custody still control publication. Optional work begins only after
+the durable signed finalization receipt has been written and this invocation's
+build leases have been released. An inherited coordinator lease stays with its
+owner. Package delivery receives the verified source commit and release ID;
+updater output records that publication identity alongside its observed version
+and platform. It does not attest the source provenance of an already-installed
+updater executable.
+
+The JSON result keeps `details.formulas` and
+`details.upgrade_verification` separate from successful publication.
+A package push failure or a wrong updater version is advisory after the release
+is public. Package failures include the existing bound
+`dsr release formulas ...` recovery command. An interrupted dispatch prevents
+both later hooks; interrupted formula delivery prevents updater execution.
+No package delivery or updater process runs when verification fails, the final
+receipt cannot be retained, or `--dry-run` is selected. A verified dry-run
+includes the selected package and updater plans.
+
+Repeat finalization with the same original creation response to reverify an
+already-public release and retry requested downstream work. It does not create
+another release, reupload its assets or republish the public ID. Already-current
+package recipes require no new push. Updater verification runs again when
+requested. A signal to the public finalizer drains its owned downstream
+processes and returns exit 5; if publication had already completed, the release
+and its durable signed receipt remain available for an explicit retry.
+
+The existing prepared-bundle and build-matrix entry points in
+`src/release_finalize.sh` retain their own options. These flags extend the
+manual strict-draft command described above.
+
+Focused regression scenarios use genuine Git and Minisign, a local bare Scoop
+repository, actual updater processes and explicit HTTP boundaries. They do not
+publish a real GitHub release or a real package repository:
+
+```bash
+DSR_TEST_STRICT_FINALIZE_POST_ONLY=1 \
+DSR_TEST_STRICT_FINALIZE_POST_CASE=delivery \
+  timeout 120 bash scripts/tests/test_release_strict_draft_recovery.sh
+```
+
+The remaining independently bounded scenarios are `recovery`, `interrupted`,
+`guards`, `hosts`, `dispatch_stop` and `cancelled`.
+
 ## Create the draft in the verified pipeline
 
 The verified path can start with a successful local build and an existing tag,

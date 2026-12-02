@@ -194,6 +194,13 @@ jobs:
           - {route: finalize, scenario: uncertain}
           - {route: finalize, scenario: guard}
           - {route: finalize, scenario: receipt_failure}
+          - {route: finalize-post, scenario: delivery}
+          - {route: finalize-post, scenario: recovery}
+          - {route: finalize-post, scenario: interrupted}
+          - {route: finalize-post, scenario: guards}
+          - {route: finalize-post, scenario: hosts}
+          - {route: finalize-post, scenario: dispatch_stop}
+          - {route: finalize-post, scenario: cancelled}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -215,6 +222,8 @@ jobs:
           DSR_TEST_STRICT_FALLBACK_DISPATCH_CASE: ${{ matrix.scenario }}
           DSR_TEST_STRICT_FINALIZE_DISPATCH_ONLY: ${{ matrix.route == 'finalize' && '1' || '0' }}
           DSR_TEST_STRICT_FINALIZE_DISPATCH_CASE: ${{ matrix.scenario }}
+          DSR_TEST_STRICT_FINALIZE_POST_ONLY: ${{ matrix.route == 'finalize-post' && '1' || '0' }}
+          DSR_TEST_STRICT_FINALIZE_POST_CASE: ${{ matrix.scenario }}
         run: |
           set -euo pipefail
           bash -n dsr
