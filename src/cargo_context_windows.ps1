@@ -118,7 +118,8 @@ function Get-DsrCargoContextSelection {
         throw 'Strict Windows Cargo supports built-in build and rustc commands only'
     }
     $index++; $target = ''; $manifest = Join-Path $SourceRoot 'Cargo.toml'
-    $sawTarget = $false; $sawManifest = $false
+    $sawTarget = $false; $sawManifest = $false; $sawTargetDirectory = $false
+    $buildTokens = @($tokens | ForEach-Object { $_.Raw })
     # These options consume a separate value. Recognizing them prevents values
     # such as --target from being misread as a selector in malformed commands.
     $valueOptions = @('--package','-p','--exclude','--bin','--example','--test','--bench',
@@ -128,6 +129,7 @@ function Get-DsrCargoContextSelection {
         '--locked','--offline','--frozen','--verbose','-v','-vv','--quiet','-q','--timings',
         '--keep-going','--ignore-rust-version','--future-incompat-report')
     while ($index -lt $tokens.Count) {
+        $optionIndex = $index
         $argument = $tokens[$index].Value; $index++
         if ($argument -ceq '--' -or $argument -cmatch '^(-C|-Z|--config(?:=|$))') {
             throw 'Cargo context overrides and rustc argument tails are not supported by strict Windows builds'
@@ -149,6 +151,27 @@ function Get-DsrCargoContextSelection {
                     throw 'Strict Windows Cargo requires one literal target triple'
                 }
                 $target = $value; $sawTarget = $true
+            } elseif ($option -ceq '--target-dir') {
+                if ($sawTargetDirectory) { throw 'Repeated Cargo target-directory selectors are forbidden' }
+                if (-not $Environment.ContainsKey('CARGO_TARGET_DIR') -or
+                    -not $Environment['CARGO_TARGET_DIR']) {
+                    throw 'Cargo output redirection requires the admitted private target directory'
+                }
+                $directory = $Environment['CARGO_TARGET_DIR']
+                if (-not [IO.Path]::IsPathRooted($directory) -or
+                    ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT -and
+                        $directory -notmatch '^[A-Za-z]:[\\/][^:]+$')) {
+                    throw 'The admitted Cargo target directory must be an absolute native path'
+                }
+                # CLI selection overrides CARGO_TARGET_DIR. Bind the actual
+                # compiler argument to the allocated attempt, retaining the
+                # original recipe separately in the context fingerprint.
+                if ($argument.Contains('=')) {
+                    $buildTokens[$optionIndex] = ConvertTo-DsrCargoLiteralArgument ('--target-dir=' + $directory)
+                } else {
+                    $buildTokens[$index - 1] = ConvertTo-DsrCargoLiteralArgument $directory
+                }
+                $sawTargetDirectory = $true
             } elseif ($option -ceq '--manifest-path') {
                 if ($sawManifest) { throw 'Repeated Cargo manifest selectors are forbidden' }
                 if ($value.Contains(':') -and $value -notmatch '^[A-Za-z]:[\\/][^:]+$') {
@@ -199,12 +222,32 @@ function Get-DsrCargoContextSelection {
     }
     if ($ExpectedTarget -and $ExpectedTarget -cnotmatch '^[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+){2,}$') { throw 'Invalid expected Cargo target' }
     if ($target -and $ExpectedTarget -and $target -cne $ExpectedTarget) { throw 'Cargo command target disagrees with the selected native variant' }
+    if ($sawTargetDirectory -and $Environment.ContainsKey('CARGO_BUILD_TARGET') -and
+        $Environment['CARGO_BUILD_TARGET'] -and $target -cne $Environment['CARGO_BUILD_TARGET']) {
+        throw 'Redirected Cargo command target disagrees with the admitted output target'
+    }
     # No explicit target means a conservative unfiltered metadata closure. Do
     # not invent a TOML parser or mistake the host triple for build.target.
     $metadata = $prefix + ' metadata --locked --offline --all-features --format-version 1'
     if ($target) { $metadata += ' --filter-platform ' + (ConvertTo-DsrCargoLiteralArgument $target) }
     $metadata += ' --manifest-path ' + (ConvertTo-DsrCargoLiteralArgument $manifest)
-    return @{CargoPrefix=$prefix; CargoProgram=$executable; Toolchain=$toolchain; Target=$target; MetadataCommand=$metadata}
+    $effectiveBuild = if ($sawTargetDirectory) { $buildTokens -join ' ' } else { $BuildCommand }
+    return @{CargoPrefix=$prefix; CargoProgram=$executable; Toolchain=$toolchain; Target=$target;
+        MetadataCommand=$metadata; EffectiveBuildCommand=$effectiveBuild}
+}
+
+function ConvertTo-DsrCargoIsolatedBuildCommand {
+    param([string]$BuildCommand, [string]$SourceRoot, $Environment)
+    # Ordinary reviewed scripts keep their existing semantics. Only a direct
+    # Cargo producer with an explicit selector opts into this bounded grammar;
+    # its entire command must be literal, with no later output consumers.
+    if ($BuildCommand -cnotmatch '(?:^|[\s"])--target-dir(?:[\s="]|$)') { return $BuildCommand }
+    $first = [regex]::Match($BuildCommand, '^\s*(?:"([^"]+)"|([^\s"]+))(?:\s|$)')
+    if (-not $first.Success) { return $BuildCommand }
+    $program = if ($first.Groups[1].Success) { $first.Groups[1].Value } else { $first.Groups[2].Value }
+    if ($program -notmatch '(?i)(^|[\\/])cargo(?:\.(?:exe|cmd|bat))?$') { return $BuildCommand }
+    $selection = Get-DsrCargoContextSelection -BuildCommand $BuildCommand -SourceRoot $SourceRoot -Environment $Environment
+    return $selection.EffectiveBuildCommand
 }
 
 function ConvertFrom-DsrCargoConfigString {
@@ -1051,7 +1094,8 @@ function New-DsrCargoContext {
     $effective['COMSPEC'] = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { $cmdPath.Replace('/','\') } else { $cmdPath }
     $selection = Get-DsrCargoContextSelection -BuildCommand $BuildCommand -SourceRoot $source -Environment $effective -ExpectedTarget $ExpectedTarget
     $context = [pscustomobject]@{SourceRoot=$source; CargoHome=$homePath; CmdPath=$cmdPath;
-        BuildCommand=$BuildCommand; MetadataCommand=$selection.MetadataCommand; CargoPrefix=$selection.CargoPrefix;
+        BuildCommand=$BuildCommand; EffectiveBuildCommand=$selection.EffectiveBuildCommand;
+        MetadataCommand=$selection.MetadataCommand; CargoPrefix=$selection.CargoPrefix;
         CargoProgram=$selection.CargoProgram; Toolchain=$selection.Toolchain; Target=$selection.Target; Environment=$effective;
         ConfiguredNames=$environmentContext.ConfiguredNames; ToolchainIdentity=$null; Fingerprint=''}
     $context.ToolchainIdentity = Get-DsrCargoToolchainIdentity $context
@@ -1113,6 +1157,9 @@ function Get-DsrCargoContextDigests {
     $selection = @{source_root=$Context.SourceRoot; cargo_home=$Context.CargoHome; cmd_path=$Context.CmdPath;
         build_command=$Context.BuildCommand; metadata_command=$Context.MetadataCommand;
         cargo_prefix=$Context.CargoPrefix; toolchain=$Context.Toolchain; target=$Context.Target}
+    if ($Context.EffectiveBuildCommand -cne $Context.BuildCommand) {
+        $selection.effective_build_command = $Context.EffectiveBuildCommand
+    }
     $digests = @{}
     foreach ($item in @(@('selection',$selection), @('environment',$influences), @('inputs',(Get-DsrCargoContextInputs $Context)))) {
         $bytes = [Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-DsrCacheCanonicalJson $item[1]) + "`n")
@@ -1198,7 +1245,7 @@ function Invoke-DsrCargoContext {
     param([Parameter(Mandatory=$true)]$Context,
         [Parameter(Mandatory=$true)][ValidateSet('Metadata','Build')][string]$Operation, [switch]$CaptureOutput)
     if ((Get-DsrCargoContextFingerprint $Context) -cne $Context.Fingerprint) { throw 'Windows Cargo context changed before launch' }
-    $command = if ($Operation -eq 'Metadata') { $Context.MetadataCommand } else { $Context.BuildCommand }
+    $command = if ($Operation -eq 'Metadata') { $Context.MetadataCommand } else { $Context.EffectiveBuildCommand }
     $result=Invoke-DsrCargoCommand -Context $Context -Command $command -CaptureOutput ($CaptureOutput.IsPresent -or $Operation -eq 'Metadata')
     if ((Get-DsrCargoContextFingerprint $Context) -cne $Context.Fingerprint) { throw 'Windows Cargo context changed during execution; refusing artifact collection' }
     return $result

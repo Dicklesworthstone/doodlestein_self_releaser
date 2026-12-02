@@ -16807,9 +16807,13 @@ act_run_native_build() {
                     "$nonstrict_stage_root/$sibling_relative") || return 4
                 ps_sibling_copies+="\$sibling=Get-Item -LiteralPath '${sibling_win_remote}' -Force; if (-not \$sibling.PSIsContainer -or ((\$sibling.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { throw 'Rust sibling source root must be a plain directory' }; New-Item -ItemType Directory -Path '${sibling_win_staged}' | Out-Null; Copy-DsrSourceTree -SourcePath \$sibling.FullName -DestinationPath '${sibling_win_staged}'; "
             done
-            local ps_nonstrict_build
+            local ps_nonstrict_build ps_cargo_context_runtime ps_cargo_cache_runtime
+            ps_cargo_cache_runtime=$(_act_windows_cargo_cache_runtime) || return $?
+            ps_cargo_context_runtime=$(_act_windows_cargo_context_runtime) || return $?
             ps_nonstrict_build=$(cat <<EOF
 \$ErrorActionPreference='Stop'
+$ps_cargo_cache_runtime
+$ps_cargo_context_runtime
 $ps_copy_function
 $(_act_windows_reparse_guard_script)
 Assert-PlainDirectory '${win_path}'
@@ -16857,7 +16861,8 @@ $ps_env_assignments
 \$psi.FileName=\$env:ComSpec
 \$psi.WorkingDirectory='${win_source_root}'
 \$command=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${ps_build_b64}'))
-\$psi.Arguments='/d /s /c ' + \$command
+\$command=ConvertTo-DsrCargoIsolatedBuildCommand -BuildCommand \$command -SourceRoot \$psi.WorkingDirectory -Environment \$psi.EnvironmentVariables
+\$psi.Arguments='/d /s /c "' + \$command + '"'
 \$process=[Diagnostics.Process]::Start(\$psi)
 \$process.WaitForExit()
 exit \$process.ExitCode

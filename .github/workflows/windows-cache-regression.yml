@@ -52,6 +52,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
           & ./scripts/tests/test_cargo_context_windows.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify private native Cargo output directories and executable families
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./scripts/tests/test_cargo_context_windows.ps1 -OutputDirectoriesOnly
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   windows-build-guard:
     runs-on: windows-2025
     timeout-minutes: 10

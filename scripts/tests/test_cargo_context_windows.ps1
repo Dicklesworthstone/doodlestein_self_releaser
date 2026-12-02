@@ -4,7 +4,7 @@
 # three native-boundary adapters. Neither portable mode establishes Win32 proof.
 [CmdletBinding()]
 param([switch]$PortableStorageSemantics, [string]$BashPath, [switch]$ToolchainOnly, [switch]$CfgOnly,
-    [switch]$BuildGuardOnly)
+    [switch]$BuildGuardOnly, [switch]$OutputDirectoriesOnly)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -449,6 +449,124 @@ esac
         '-BackendPath',(Join-Path $moduleRoot 'cargo_cache_windows.ps1'),'-GeneratedScriptPath',$programPath)
     if ($PortableStorageSemantics) { $childArguments += '-PortableStorageSemantics' }
     return Invoke-Exe ([Environment]::ProcessPath) $childArguments -ExpectFailure:$ExpectFailure
+}
+
+function Invoke-DsrCargoOutputDirectoryChecks {
+    $selectedCompiler=(Get-Command rustc -CommandType Application | Select-Object -First 1).Source
+    $selectedSysroot=(Invoke-Exe $selectedCompiler @('--print','sysroot')).Stdout.Trim()
+    $toolExtension=if ($script:WindowsHost) { '.exe' } else { '' }
+    $compilerPath=Resolve-DsrCargoPhysicalToolPath (Join-Path $selectedSysroot ('bin/rustc'+$toolExtension))
+    $cargoPath=Join-Path $selectedSysroot ('bin/cargo'+$toolExtension)
+    $version=(Invoke-Exe $compilerPath @('-vV')).Stdout
+    if ($version -cnotmatch '(?m)^host: ([A-Za-z0-9_]+(?:-[A-Za-z0-9_]+){2,})\r?$') { throw 'Fixture rustc did not report a target' }
+    $triple=$Matches[1]
+    $outputRoot=Join-Path $work 'cargo-output-directories'
+    $outputSource=Join-Path $outputRoot 'source'
+    Write-Text (Join-Path $outputSource 'Cargo.toml') @'
+[package]
+name='outputtool'
+version='1.0.0'
+edition='2021'
+[features]
+selected=[]
+[profile.ship]
+inherits='release'
+opt-level=0
+[[bin]]
+name='outputtool'
+path='src/main.rs'
+[[bin]]
+name='outputhelper'
+path='src/main.rs'
+'@
+    Write-Text (Join-Path $outputSource 'src/main.rs') 'fn main() { println!("{}", if cfg!(feature="selected") { "fresh-selected-output" } else { "wrong-features" }); }'
+    $null=Invoke-Exe $cargoPath @('generate-lockfile','--offline','--manifest-path',(Join-Path $outputSource 'Cargo.toml'))
+    $priorTarget=''
+    foreach ($case in @(
+        @{Name='relative'; Profile='debug'; Flags=''; Directory='../shared-relative'; Attached=$false},
+        @{Name='absolute'; Profile='release'; Flags=' --release'; Directory=(Join-Path $outputRoot 'shared-absolute'); Attached=$true},
+        @{Name='custom-profile'; Profile='ship'; Flags=' --profile ship'; Directory=(Join-Path $outputRoot 'shared quoted directory'); Attached=$false},
+        @{Name='retry'; Profile='debug'; Flags=''; Directory='../shared-relative'; Attached=$false}
+    )) {
+        $caseRoot=Join-Path $outputRoot $case.Name
+        $privateTarget=Join-Path $caseRoot 'private target'
+        $privateHome=Join-Path $caseRoot 'cargo-home'
+        $null=[IO.Directory]::CreateDirectory($privateHome)
+        $sharedRoot=if ([IO.Path]::IsPathRooted($case.Directory)) { $case.Directory } else { [IO.Path]::GetFullPath((Join-Path $outputSource $case.Directory)) }
+        $sharedFile=Join-Path $sharedRoot ($triple+'/'+$case.Profile+'/outputtool'+$toolExtension)
+        Write-Text $sharedFile ('retained-shared-decoy-'+$case.Name)
+        $sharedHash=(Get-FileHash -LiteralPath $sharedFile -Algorithm SHA256).Hash
+        $selector=if ($case.Attached) { ConvertTo-DsrCargoLiteralArgument ('--target-dir='+$case.Directory) }
+            else { '--target-dir '+(ConvertTo-DsrCargoLiteralArgument $case.Directory) }
+        $command=(ConvertTo-DsrCargoLiteralArgument $cargoPath)+' build --bins --locked --offline --features selected'+$case.Flags+' '+$selector
+        $environment=@("CARGO_TARGET_DIR=$privateTarget","CARGO_BUILD_TARGET=$triple","RUSTC=$compilerPath")
+        $context=New-DsrCargoContext -BuildCommand $command -SourceRoot $outputSource -CargoHome $privateHome -Environment $environment -ExpectedTarget $triple
+        $result=Invoke-ContextChecked $context Build
+        Check ($case.Name+' real Cargo compilation succeeds') ($result.ExitCode -eq 0)
+        foreach ($binary in @('outputtool','outputhelper')) {
+            $artifact=Join-Path $privateTarget ($triple+'/'+$case.Profile+'/'+$binary+$toolExtension)
+            Check ($case.Name+' collects fresh '+$binary+' from the private selected profile') (Test-Path -LiteralPath $artifact -PathType Leaf)
+            Check ($case.Name+' executable retains requested feature selection') ((Invoke-Exe $artifact @()).Stdout.Trim() -ceq 'fresh-selected-output')
+        }
+        Check ($case.Name+' leaves shared output bytes untouched') ((Get-FileHash -LiteralPath $sharedFile -Algorithm SHA256).Hash -ceq $sharedHash)
+        Check ($case.Name+' uses a different attempt output directory') ($privateTarget -cne $priorTarget)
+        $priorTarget=$privateTarget
+        Check ($case.Name+' retains the requested command independently of execution') ($context.BuildCommand -ceq $command -and $context.EffectiveBuildCommand -cne $command)
+        $again=Get-DsrCargoContextSelection -BuildCommand $context.EffectiveBuildCommand -SourceRoot $outputSource -Environment $context.Environment -ExpectedTarget $triple
+        Check ($case.Name+' output normalization is idempotent') ($again.EffectiveBuildCommand -ceq $context.EffectiveBuildCommand)
+
+        if ($case.Name -ceq 'relative') {
+            $ordinaryTarget=Join-Path $caseRoot 'ordinary private target'
+            $ordinaryEnvironment=New-DsrCargoContextEnvironment -CargoHome $privateHome -Environment @("CARGO_TARGET_DIR=$ordinaryTarget","CARGO_BUILD_TARGET=$triple","RUSTC=$compilerPath")
+            $ordinaryCommand=ConvertTo-DsrCargoIsolatedBuildCommand -BuildCommand $command -SourceRoot $outputSource -Environment $ordinaryEnvironment.Environment
+            $ordinaryContext=[pscustomobject]@{SourceRoot=$outputSource; Environment=$ordinaryEnvironment.Environment;
+                CmdPath=(Get-DsrCargoCmdPath $ordinaryEnvironment.Environment)}
+            $ordinary=Invoke-DsrCargoCommand -Context $ordinaryContext -Command $ordinaryCommand -CaptureOutput $true
+            Check 'ordinary literal producer builds into its own private attempt' ($ordinary.ExitCode -eq 0 -and
+                (Test-Path -LiteralPath (Join-Path $ordinaryTarget ($triple+'/debug/outputtool'+$toolExtension)) -PathType Leaf))
+            Check 'ordinary producer also preserves the shared decoy' ((Get-FileHash -LiteralPath $sharedFile -Algorithm SHA256).Hash -ceq $sharedHash)
+            $other=New-DsrCargoContext -BuildCommand ($command.Replace('../shared-relative','../other-requested-output')) -SourceRoot $outputSource -CargoHome $privateHome -Environment $environment -ExpectedTarget $triple
+            Check 'different requested selectors retain different context authority after normalization' (
+                $other.EffectiveBuildCommand -ceq $context.EffectiveBuildCommand -and $other.Fingerprint -cne $context.Fingerprint)
+            $effective=$context.EffectiveBuildCommand
+            $context.EffectiveBuildCommand+=' --quiet'
+            Refused 'changing only the effective compiler command refuses launch' { Invoke-DsrCargoContext -Context $context -Operation Build } 'context changed before launch'
+            $context.EffectiveBuildCommand=$effective
+        }
+    }
+
+    $environment=@{CARGO_TARGET_DIR=(Join-Path $outputRoot 'refusal-private'); CARGO_BUILD_TARGET=$triple}
+    foreach ($command in @(
+        'cargo build --target-dir', 'cargo build --target-dir ""',
+        'cargo build --target-dir first --target-dir second',
+        "cargo`tbuild --target-dir out", "cargo build`t--target-dir out",
+        'cargo build --target-dir "%EXPANDING%"', 'cargo build --target-dir "!EXPANDING!"',
+        'cargo build --target-dir out && copy out/tool.exe final.exe',
+        'cargo build --target-dir out | more', 'cargo build --target-dir out > build.log',
+        'cargo build --target-dir out --config config.toml',
+        'cargo rustc --target-dir out -- -C opt-level=3',
+        'cargo build --target-dir out --target definitely-wrong-target'
+    )) {
+        Refused ('output selector refuses ambiguous or changed execution: '+$command) {
+            ConvertTo-DsrCargoIsolatedBuildCommand -BuildCommand $command -SourceRoot $outputSource -Environment $environment
+        }
+    }
+    foreach ($path in @('','relative-target','%UNTRUSTED%/target')) {
+        Refused 'normalization requires an absolute literal admitted output directory' {
+            ConvertTo-DsrCargoIsolatedBuildCommand -BuildCommand 'cargo build --target-dir out' -SourceRoot $outputSource -Environment @{CARGO_TARGET_DIR=$path}
+        }
+    }
+    foreach ($opaque in @('build.cmd --target-dir old','pwsh -File build.ps1 --target-dir old','cargo build --release')) {
+        Check 'ordinary opaque recipes and commands without output selectors are preserved exactly' (
+            (ConvertTo-DsrCargoIsolatedBuildCommand -BuildCommand $opaque -SourceRoot $outputSource -Environment $environment) -ceq $opaque)
+    }
+    Check 'refused plans never create their private compiler output' (-not (Test-Path -LiteralPath $environment.CARGO_TARGET_DIR))
+}
+
+if ($OutputDirectoriesOnly) {
+    Invoke-DsrCargoOutputDirectoryChecks
+    Write-Output "Cargo output-directory context checks: $script:ContextChecks passed"
+    return
 }
 
 function Invoke-DsrCargoCfgChecks {

@@ -2364,6 +2364,15 @@ for source closure. This is command/toolchain-context agreement, not a claim
 that the build and metadata have identical feature graphs.
 
 Whole-argument double quotes support literal paths and values containing spaces.
+An explicit `--target-dir PATH` or `--target-dir=PATH` is redirected to the
+attempt-private `CARGO_TARGET_DIR` selected by DSR. The original directory is
+neither written nor searched for compiled outputs. The selected target and
+profile remain unchanged, and collection reads their outputs from the same
+private directory. This also applies to ordinary native Windows Cargo builds.
+Repeated output-directory selectors or an unavailable private directory are
+refused before compilation. Ordinary opaque recipes without an explicit
+selector keep their existing output convention.
+
 Shell chains, expansions, redirection, metacharacters (including parentheses),
 quote concatenation such as `--features="a b"`, `--config`/`-C`/`-Z`, Cargo
 plugins, a non-root manifest, and `rustc` argument tails after `--` are refused
@@ -2371,7 +2380,8 @@ before a dependency seed is admitted. Use `--features "a b"` and put compiler
 configuration in the configured build environment or tracked Cargo configuration.
 
 Each successful metadata attempt retains `.dsr-cargo-context.json` inside its
-private Cargo home. It binds the original build command, selected metadata
+private Cargo home. It binds the original build command, its effective command
+when an explicit output directory is redirected, selected metadata
 command, source/home paths, relevant environment (including lookup controls and
 all configured names), Cargo manifests/configuration, toolchain selection files,
 rustup settings, and the measured executable identities through hashes.

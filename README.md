@@ -2303,6 +2303,18 @@ and additional shell commands, pipelines, redirections or dynamic arguments is
 refused because its output use cannot be redirected safely. Opaque build
 scripts retain their declared output convention.
 
+Native Windows Cargo recipes also support explicit `--target-dir` values for
+one literal `cargo build` or `cargo rustc` invocation, including `+toolchain`,
+target, feature and profile selectors. Both `--target-dir PATH` and
+`--target-dir=PATH` select the current attempt's private output directory;
+DSR never compiles into or collects from the path written in the recipe.
+The same policy applies to ordinary and strict Windows builds. Strict context
+receipts bind the original command and its effective private-output command,
+so metadata admission, compilation and collection agree on that selection.
+Repeated output selectors and commands whose output use cannot be safely
+redirected are refused before compilation. This does not broaden the strict
+Windows literal-command grammar described in the CLI contract.
+
 Linux Rust builds targeting `*-linux-gnu` — ordinary and strict
 release-contract builds alike — default to a **portable glibc floor of
 2.28**: a `cargo` shim (staged with the isolated source, or beside a strict
