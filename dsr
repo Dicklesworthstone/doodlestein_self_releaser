@@ -7446,6 +7446,102 @@ _dispatch_load_config() {
     }
 }
 
+# Source-only handoffs retain private creation custody in addition to the
+# public tag and empty inventory. A binary release cannot opt into this branch
+# merely by supplying no expected assets.
+_dispatch_source_receipt() {
+    local proof="$1" source_repo="$2" release_id="$3" tag="$4" sha="$5" url="$6"
+    local file tool digest observed
+    jq -es '
+        length == 1 and (.[0] | type == "object" and
+            keys == ["mode","receipt","receipt_sha256","tool"] and .mode == "source-only" and
+            (.tool | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9_-]*$")) and
+            (.receipt | type == "string" and startswith("/") and length <= 4096 and
+                (test("[[:cntrl:]]") | not)) and
+            (.receipt_sha256 | type == "string" and test("^[0-9a-f]{64}$")))
+    ' <<< "$proof" >/dev/null || return 4
+    file=$(jq -r .receipt <<< "$proof") || return 4
+    tool=$(jq -r .tool <<< "$proof") || return 4
+    digest=$(jq -r .receipt_sha256 <<< "$proof") || return 4
+    observed=$(_source_release_read_private_receipt "$file" "${file%/*}" "$tool" "$tag") || return 4
+    jq -ce --arg digest "$digest" --arg repo "$source_repo" --argjson id "$release_id" \
+        --arg tag "$tag" --arg sha "$sha" --arg url "$url" '
+        def digest: type == "string" and test("^[0-9a-f]{64}$");
+        select(.sha256 == $digest) |
+        select(.record | type == "object" and .publication_mode == "source-only" and
+            (.status | IN("pending","success")) and (.repo | ascii_downcase) == ($repo | ascii_downcase) and
+            .release_id == $id and .tag == $tag and .git_sha == $sha and .asset_count == 0 and
+            (.notes_sha256 | digest) and (.config_sha256 | digest) and
+            ((.registry_sha256 // "absent") | . == "absent" or digest) and
+            (.url == null or .url == $url) and
+            (if .status == "success" then (.draft | type == "boolean") else true end) and
+            (.metadata | type == "object" and
+                keys == ["body","name","prerelease","tag_name","target_commitish"] and
+                .tag_name == $tag and .target_commitish == $sha and
+                .name == ($tag + " (source only)") and (.prerelease | type == "boolean") and
+                (.body | type == "string" and
+                    test("\\n\\n<!-- dsr-source-only-create:[0-9a-f]{64} -->\\z"))) and
+            ((.resumed_from // "") | type == "string" and (test("[[:cntrl:]]") | not)) and
+            (if (.resumed_from // "") == "" then (.resumed_receipt_sha256 // "") == ""
+             else (.resumed_from | startswith("/")) and (.resumed_receipt_sha256 | digest) end))
+    ' <<< "$observed"
+}
+
+# Recovery writes a new receipt without changing its predecessor. Choose the
+# earliest receipt that already held the release ID, so successful deliveries
+# retain the same outbox plan through draft promotion and repeated recovery.
+_dispatch_source_custody() {
+    local file="$1" source_repo="$2" release_id="$3" tag="$4" sha="$5" url="$6" tool="$7"
+    local directory="${1%/*}" initial_fingerprint="${8:-}" expected_digest="" observed proof record held_identity=""
+    local identity parent parent_digest parent_observed count seen digest
+    local -a visited=()
+    [[ -n "$initial_fingerprint" ]] || return 4
+    for ((count=0; count<32; count++)); do
+        for seen in ${visited[@]+"${visited[@]}"}; do
+            [[ "$seen" != "$file" ]] || { log_error "Cyclic source-only recovery custody"; return 4; }
+        done
+        visited+=("$file")
+        [[ "$file" == /* && "${file%/*}" == "$directory" ]] || return 4
+        observed=$(_source_release_read_private_receipt "$file" "$directory" "$tool" "$tag") || return 4
+        if ((count == 0)); then
+            jq -e --argjson expected "$initial_fingerprint" \
+                '{identity,directory_identity,sha256} == $expected' <<< "$observed" >/dev/null || return 4
+        fi
+        digest=$(jq -er .sha256 <<< "$observed") || return 4
+        [[ -z "$expected_digest" || "$digest" == "$expected_digest" ]] || return 4
+        proof=$(jq -nc --arg tool "$tool" --arg receipt "$file" --arg digest "$digest" \
+            '{mode:"source-only",tool:$tool,receipt:$receipt,receipt_sha256:$digest}') || return 4
+        observed=$(_dispatch_source_receipt "$proof" "$source_repo" "$release_id" "$tag" "$sha" "$url") || return 4
+        record=$(jq -c .record <<< "$observed") || return 4
+        identity=$(jq -Sc '{publication_mode,repo:(.repo | ascii_downcase),metadata,
+            notes_sha256,config_sha256,registry_sha256:(.registry_sha256 // "absent")}' <<< "$record") || return 4
+        if [[ -z "$held_identity" ]]; then held_identity="$identity"
+        elif [[ "$identity" != "$held_identity" ]]; then
+            log_error "Source-only recovery custody changed its publication inputs"; return 4
+        fi
+        parent=$(jq -r '.resumed_from // ""' <<< "$record") || return 4
+        if [[ -z "$parent" ]]; then printf '%s\n' "$proof"; return 0; fi
+        [[ "$parent" == /* && "${parent%/*}" == "$directory" ]] || return 4
+        parent_digest=$(jq -er .resumed_receipt_sha256 <<< "$record") || return 4
+        parent_observed=$(_source_release_read_private_receipt "$parent" "$directory" "$tool" "$tag") || return 4
+        jq -e --arg digest "$parent_digest" '.sha256 == $digest' <<< "$parent_observed" >/dev/null || return 4
+        if jq -e '.record.release_id == null' <<< "$parent_observed" >/dev/null; then
+            # Old pending records had no release ID. They are not sufficient
+            # dispatch authority; retain the first independently ID-bound child.
+            jq -e --slurpfile identity /dev/fd/3 '
+                .record as $record | $record.status == "pending" and
+                ($record | {publication_mode,repo:(.repo | ascii_downcase),metadata,
+                    notes_sha256,config_sha256,registry_sha256:(.registry_sha256 // "absent")}) == $identity[0]
+            ' 3<<< "$held_identity" <<< "$parent_observed" >/dev/null || return 4
+            printf '%s\n' "$proof"; return 0
+        fi
+        expected_digest="$parent_digest"
+        file="$parent"
+    done
+    log_error "Source-only recovery custody exceeds 32 receipt links"
+    return 4
+}
+
 _dispatch_send_all() {
     local tool_name="$1"
     local version="$2"
@@ -7457,6 +7553,7 @@ _dispatch_send_all() {
     local repos_csv="$8"
     local release_id="$9"
     local retry_uncertain="${10:-false}" expected_assets="${11:-[]}"
+    local source_publication="${12:-null}"
     local payload selected plan normalized_repos target
     local -a targets=()
 
@@ -7468,6 +7565,10 @@ _dispatch_send_all() {
         return 4
     }
     [[ "$retry_uncertain" == true || "$retry_uncertain" == false ]] || return 4
+    if [[ "$source_publication" != null ]]; then
+        jq -e --arg tool "$tool_name" '.mode == "source-only" and .tool == $tool' \
+            <<< "$source_publication" >/dev/null || return 4
+    fi
     source_repo=$(_dp_repo "$source_repo") || return 4
     _dp_config || return $?
 
@@ -7497,8 +7598,11 @@ _dispatch_send_all() {
         --arg repo "$source_repo" \
         --arg sha "$git_sha" \
         --arg run_id "release-$release_id" \
-        --arg release_url "$release_url" \
-        '{tool: $tool, version: $version, tag: $tag, repo: $repo, sha: $sha, run_id: $run_id, release_url: $release_url}') || return 1
+        --arg release_url "$release_url" --slurpfile publication /dev/fd/3 \
+        'if ($publication | length) != 1 then error("Expected one publication selection") else
+        {tool: $tool, version: $version, tag: $tag, repo: $repo, sha: $sha, run_id: $run_id, release_url: $release_url} +
+        (if $publication[0] == null then {} else {publication_mode:"source-only"} end) end' \
+        3<<< "$source_publication") || return 1
     plan=$(_dp_release_plan "$source_repo" "$selected" "$payload" "$event_type" "$release_id") || return $?
 
     # Prefix the frozen source context: the outbox and transport use Bash
@@ -7506,7 +7610,7 @@ _dispatch_send_all() {
     local _DSR_DISPATCH_SOURCE_REPO="$source_repo" _DSR_DISPATCH_RELEASE_ID="$release_id"
     local _DSR_DISPATCH_BINDING
     _DSR_DISPATCH_BINDING=$(_dispatch_release_binding "$source_repo" "$release_id" \
-        "$tag" "$git_sha" "$release_url" "$expected_assets") || return $?
+        "$tag" "$git_sha" "$release_url" "$expected_assets" "$source_publication") || return $?
     plan=$(jq -Sc --slurpfile binding /dev/fd/3 '
         if ($binding | length) == 1 then . + {release_binding:$binding[0]}
         else error("Expected one release binding") end
@@ -14291,19 +14395,27 @@ _dispatch_release_binding() {
         umask 077
         local dispatch_repo="$1" dispatch_id="$2" dispatch_tag="$3" dispatch_sha="$4"
         local dispatch_url="$5" binding_expected_assets="$6" metadata inventory after_metadata after_inventory
+        local binding_publication="${7:-null}" source_receipt="" source_metadata=""
         local binding asset work='' asset_dir='' name size sha remote_sha
         dispatch_repo=$(_dp_repo "$dispatch_repo") || return 4
         [[ "$dispatch_id" =~ ^[1-9][0-9]{0,15}$ && -n "$dispatch_tag" &&
            "$dispatch_tag" != *[[:cntrl:]]* && "$dispatch_sha" =~ ^[0-9a-f]{40}$ ]] || return 4
-        jq -es --arg id "$dispatch_id" '
+        jq -es --arg id "$dispatch_id" --slurpfile publication /dev/fd/3 '
             def identifier: type == "number" and floor == . and . > 0 and . <= 9007199254740991;
-            length == 1 and ($id | tonumber | identifier) and (.[0] | type == "array" and length > 0 and
+            ($publication | length) == 1 and length == 1 and ($id | tonumber | identifier) and
+            (.[0] | type == "array" and
+                (if $publication[0] == null then length > 0 else length == 0 end) and
                 ([.[].name] | unique | length) == length and
                 all(.[]; type == "object" and (.name | type == "string" and length > 0 and (test("[[:cntrl:]]") | not)) and
                     (.size_bytes | type == "number" and floor == . and . >= 0 and . <= 9007199254740991) and
                     (.sha256 | type == "string" and test("^[0-9a-f]{64}$")) and
                     (.remote_id == null or (.remote_id | identifier))))
-        ' <<< "$binding_expected_assets" >/dev/null || return 4
+        ' 3<<< "$binding_publication" <<< "$binding_expected_assets" >/dev/null || return 4
+        if [[ "$binding_publication" != null ]]; then
+            source_receipt=$(_dispatch_source_receipt "$binding_publication" "$dispatch_repo" "$dispatch_id" \
+                "$dispatch_tag" "$dispatch_sha" "$dispatch_url") || return 4
+            source_metadata=$(jq -c .record.metadata <<< "$source_receipt") || return 4
+        fi
         metadata=$(gh_api "repos/$dispatch_repo/releases/$dispatch_id" --no-cache) || return 7
         jq -es --argjson id "$dispatch_id" --arg repo "$dispatch_repo" --arg tag "$dispatch_tag" --arg url "$dispatch_url" '
             length == 1 and (.[0] | type == "object" and .id == $id and .tag_name == $tag and
@@ -14312,6 +14424,12 @@ _dispatch_release_binding() {
         ' <<< "$metadata" >/dev/null || {
             log_error "Dispatch requires the same verified public release ID, tag and URL"; return 7;
         }
+        if [[ "$binding_publication" != null ]]; then
+            _source_release_metadata_matches "$metadata" "$source_metadata" "$dispatch_id" false &&
+                jq -es 'length == 1 and .[0].assets == []' <<< "$metadata" >/dev/null || {
+                    log_error "Source-only dispatch requires its owned public release and zero assets"; return 7;
+                }
+        fi
         remote_sha=$(gh_resolve_tag_sha "$dispatch_repo" "$dispatch_tag") || return 7
         [[ "$remote_sha" == "$dispatch_sha" ]] || { log_error "Release tag changed before dispatch"; return 7; }
         inventory=$(_dispatch_inventory "$dispatch_repo" "$dispatch_id") || return 7
@@ -14342,14 +14460,16 @@ _dispatch_release_binding() {
             _gh_verify_uploaded_asset "$dispatch_repo" "$name" "$size" "$sha" "$asset" "$asset_dir" >/dev/null || return 7
         done < <(jq -c '.[] | select(.digest == null)' <<< "$inventory")
         binding=$(jq -nc --arg tag "$dispatch_tag" --arg sha "$dispatch_sha" --arg url "$dispatch_url" \
-            --slurpfile metadata /dev/fd/3 --slurpfile assets /dev/fd/4 --slurpfile expected /dev/fd/5 '
-            if ([$metadata,$assets,$expected] | all(.[]; length == 1)) then
+            --slurpfile metadata /dev/fd/3 --slurpfile assets /dev/fd/4 --slurpfile expected /dev/fd/5 \
+            --slurpfile publication /dev/fd/6 '
+            if ([$metadata,$assets,$expected,$publication] | all(.[]; length == 1)) then
             $metadata[0] as $metadata | $assets[0] as $assets |
             ($expected[0] | map({key:.name,value:.sha256}) | from_entries) as $hashes |
             {tag:$tag,sha:$sha,release_url:$url,prerelease:$metadata.prerelease,
-             assets:[$assets[] | . + {sha256:$hashes[.name]}]}
+             assets:[$assets[] | . + {sha256:$hashes[.name]}]} +
+            (if $publication[0] == null then {} else {publication:$publication[0]} end)
             else error("Expected release metadata and asset inventories") end
-        ' 3<<< "$metadata" 4<<< "$inventory" 5<<< "$binding_expected_assets") || return 7
+        ' 3<<< "$metadata" 4<<< "$inventory" 5<<< "$binding_expected_assets" 6<<< "$binding_publication") || return 7
         # Re-observe after any content downloads; otherwise a replacement on
         # a later page could hide behind an earlier matching asset receipt.
         after_inventory=$(_dispatch_inventory "$dispatch_repo" "$dispatch_id") || return 7
@@ -14360,6 +14480,12 @@ _dispatch_release_binding() {
             ([$before,$after,$assets,$current] | all(.[]; length == 1)) and
             ($before[0] | identity) == ($after[0] | identity) and $assets == $current
         ' 3<<< "$metadata" 4<<< "$after_metadata" 5<<< "$inventory" 6<<< "$after_inventory" >/dev/null || return 7
+        if [[ "$binding_publication" != null ]]; then
+            _source_release_metadata_matches "$after_metadata" "$source_metadata" "$dispatch_id" false &&
+                jq -es 'length == 1 and .[0].assets == []' <<< "$after_metadata" >/dev/null || return 7
+            _dispatch_source_receipt "$binding_publication" "$dispatch_repo" "$dispatch_id" \
+                "$dispatch_tag" "$dispatch_sha" "$dispatch_url" >/dev/null || return 4
+        fi
         remote_sha=$(gh_resolve_tag_sha "$dispatch_repo" "$dispatch_tag") || return 7
         [[ "$remote_sha" == "$dispatch_sha" ]] || return 7
         printf '%s\n' "$binding"
@@ -14376,7 +14502,8 @@ _dispatch_public_guard() {
         <<< "$_DSR_DISPATCH_BINDING") || return 4
     dispatch_current=$(_dispatch_release_binding "$_DSR_DISPATCH_SOURCE_REPO" "$_DSR_DISPATCH_RELEASE_ID" \
         "$(jq -r '.tag' <<< "$_DSR_DISPATCH_BINDING")" "$(jq -r '.sha' <<< "$_DSR_DISPATCH_BINDING")" \
-        "$(jq -r '.release_url' <<< "$_DSR_DISPATCH_BINDING")" "$dispatch_expected") || return $?
+        "$(jq -r '.release_url' <<< "$_DSR_DISPATCH_BINDING")" "$dispatch_expected" \
+        "$(jq -c '.publication // null' <<< "$_DSR_DISPATCH_BINDING")") || return $?
     printf '%s\n%s\n' "$_DSR_DISPATCH_BINDING" "$dispatch_current" | jq -es \
         'length == 2 and .[0] == .[1]' >/dev/null || { log_error "Public release changed during dispatch"; return 7; }
 }
@@ -14389,21 +14516,40 @@ _dispatch_saved_plan() {
     plan=$(jq -ce -s 'if length == 1 then .[0].plan else error("Multiple outbox documents") end' "$file") || return 2
     jq -e '
         def identifier: type == "number" and floor == . and . > 0 and . <= 9007199254740991;
-        .release_binding as $b |
+        .release_binding as $b | ($b.publication // null) as $publication |
         type == "object" and (keys == ["payload","release_binding","release_id","requests","source_repo"]) and
         (.release_id | identifier) and (.source_repo | type == "string") and
         (.payload | type == "object") and (.release_binding | type == "object") and
         (.requests | type == "array" and length > 0) and
-        ($b | keys == ["assets","prerelease","release_url","sha","tag"]) and
+        (if $publication == null then
+            ($b | keys == ["assets","prerelease","release_url","sha","tag"])
+         else
+            ($b | keys == ["assets","prerelease","publication","release_url","sha","tag"]) and
+            ($publication | type == "object" and keys == ["mode","receipt","receipt_sha256","tool"] and
+                .mode == "source-only" and
+                (.tool | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9_-]*$")) and
+                (.receipt | type == "string" and startswith("/") and length <= 4096 and
+                    (test("[[:cntrl:]]") | not)) and
+                (.receipt_sha256 | type == "string" and test("^[0-9a-f]{64}$"))) and
+            $publication.tool == .payload.tool and
+            ($b.tag | test("^[A-Za-z0-9][A-Za-z0-9._+-]*$"))
+         end) and
         ($b.tag | type == "string" and length > 0 and (test("[[:cntrl:]]") | not)) and
         ($b.sha | type == "string" and test("^[0-9a-f]{40}$")) and
         ($b.release_url | type == "string") and ($b.prerelease | type == "boolean") and
-        (.payload | keys == ["release_url","repo","run_id","sha","tag","tool","version"]) and
+        (if $publication == null then
+            (.payload | keys == ["release_url","repo","run_id","sha","tag","tool","version"])
+         else (.payload | keys == ["publication_mode","release_url","repo","run_id","sha","tag","tool","version"] and
+                .publication_mode == "source-only")
+         end) and
         .payload.tag == $b.tag and .payload.sha == $b.sha and .payload.release_url == $b.release_url and
         (.payload.repo | ascii_downcase) == .source_repo and .payload.run_id == ("release-" + (.release_id | tostring)) and
         (.payload.tool | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9_.-]*$")) and
-        (.payload.version | type == "string") and .payload.tag == ("v" + .payload.version) and
-        ($b.assets | type == "array" and length > 0 and . == sort_by(.name) and
+        (.payload.version | type == "string") and
+        (if $publication == null then .payload.tag == ("v" + .payload.version)
+         else .payload.version == ($b.tag | ltrimstr("v")) end) and
+        ($b.assets | type == "array" and
+            (if $publication == null then length > 0 else length == 0 end) and . == sort_by(.name) and
             ([.[].id] | unique | length) == length and ([.[].name] | unique | length) == length and
             all(.[]; type == "object" and (keys == ["digest","id","name","sha256","size","state"]) and
                 (.id | identifier) and (.name | type == "string" and length > 0 and (test("[[:cntrl:]]") | not)) and .state == "uploaded" and
