@@ -4652,7 +4652,8 @@ for name, program, mode in (('short', short_program, 'success'),
         decoded = base64.b64decode(command[-1]).decode('utf-16-le') if command else ''
         transport_checks.append(dict(label='short source command uses actual PowerShell encoding',
             passed=result.returncode == 0 and command[:4] == ['pwsh','-NoProfile','-NonInteractive','-EncodedCommand']
-            and decoded == "$ProgressPreference='SilentlyContinue'; " + short_program))
+            and decoded == ("[Console]::OutputEncoding=[Text.UTF8Encoding]::new(); "
+                            "$ProgressPreference='SilentlyContinue'; " + short_program)))
         transport_checks.append(dict(label='short source command avoids retained staging', passed=not (directory / 'program').exists()))
         executed = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=generator_env) if command else None
         transport_checks.append(dict(label='short encoded source command executes in genuine PowerShell',
