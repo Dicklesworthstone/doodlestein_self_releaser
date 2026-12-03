@@ -792,9 +792,10 @@ _signing_sha256() {
 # build_manifest_assets, GH #18): a regular, unlinked file beside the payloads
 # whose bytes are exactly the manifest's. Strict preflight lists these names in
 # the signed SHA256SUMS; they are metadata, so they never count as payloads.
+# Configuration admits only .json basenames for them; so does this check.
 _signing_is_manifest_copy() {
     local path="$1" digest="$2"
-    [[ -f "$path" && ! -L "$path" ]] || return 1
+    [[ "${path##*/}" == *.json && -f "$path" && ! -L "$path" ]] || return 1
     [[ "$(_signing_sha256 "$path")" == "$digest" ]]
 }
 

@@ -1912,9 +1912,11 @@ _gh_manifest_has_upload_name() {
     # A public name of the manifest itself (release_contract.build_manifest_assets,
     # GH #18) is a regular, unlinked exact copy of it beside the upload; the
     # frozen upload bytes must be the manifest's, and a signature names a copy.
+    # Configuration admits only .json basenames for these names.
     local manifest_sha copy
     copy="$(dirname -- "$file")/$base"
-    if [[ -f "$copy" && ! -L "$copy" ]] && manifest_sha=$(_gh_asset_sha256 "$manifest") &&
+    if [[ "$base" == *.json && -f "$copy" && ! -L "$copy" ]] &&
+       manifest_sha=$(_gh_asset_sha256 "$manifest") &&
        [[ "$(_gh_asset_sha256 "$copy")" == "$manifest_sha" ]] &&
        [[ "$base" != "$upload_name" || "$sha" == "$manifest_sha" ]]; then
         return 0

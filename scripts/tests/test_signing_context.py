@@ -324,6 +324,20 @@ class SigningContext(unittest.TestCase):
         stray = self.out / 'ee.json'
         stray.write_bytes(b'{"not":"the manifest"}\n')
         self.admit(expected=4)
+        stray.rename(self.root / 'retained-stray-ee.json')
+        # Public manifest names are .json basenames; manifest bytes under any
+        # other name are not admitted, neither as a file nor as an aggregate row.
+        for name in ('app.exe', 'ee-manifest'):
+            with self.subTest(non_json=name):
+                copy = self.out / name
+                copy.write_bytes(self.manifest.read_bytes())
+                self.admit(expected=4)
+                aggregate.write_bytes(self.aggregate_with_manifest_names(name))
+                self.admit(expected=4)
+                retained = self.root / ('retained-non-json-' + name)
+                retained.mkdir()
+                for path in (copy, aggregate):
+                    path.rename(retained / path.name)
 
     def test_public_entrypoints_validate_before_private_key_use(self):
         self.companion.rename(self.root/'retained-arm64')
