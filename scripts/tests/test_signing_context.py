@@ -280,7 +280,9 @@ class SigningContext(unittest.TestCase):
                          sha(self.manifest), expected=expected)
 
     def test_public_build_manifest_names_in_aggregates_are_admitted(self):
-        for alias in ('ee-v1.2.3-manifest.json', 'ee.json'):
+        # Configuration admits .json basenames in any case (ascii_downcase),
+        # so the inventory guard must too.
+        for alias in ('ee-v1.2.3-manifest.json', 'ee.json', 'EE-PUBLIC.JSON'):
             for aggregate in ('SHA256SUMS', 'SHA256SUMS.txt', 'checksums.txt'):
                 with self.subTest(alias=alias, aggregate=aggregate):
                     copy = self.out / alias
@@ -293,6 +295,23 @@ class SigningContext(unittest.TestCase):
                     self.assertEqual({p.name: p.read_bytes() for p in self.out.iterdir()}, before)
                     path.rename(self.root / ('retained-' + alias + '-' + aggregate))
                     copy.rename(self.root / ('retained-copy-' + alias + '-' + aggregate))
+
+    def test_upload_membership_admits_exactly_the_configurable_manifest_names(self):
+        # The uploader's membership check must admit an exact manifest copy under
+        # every name configuration accepts (.json in any case, GH #18), and no other.
+        github = ROOT / 'src/github.sh'
+        for name, admitted in (('ee-v1.2.3-manifest.json', True), ('EE-PUBLIC.JSON', True),
+                               ('ee-not-public.exe', False)):
+            with self.subTest(name=name):
+                copy = self.out / name
+                copy.write_bytes(self.manifest.read_bytes())
+                result = subprocess.run(
+                    [BASH, '-c', 'set -uo pipefail; source "$1"; source "$2"; shift 2; '
+                                 '_gh_manifest_has_upload_name "$@"',
+                     '_', str(MODULE), str(github), str(self.manifest), name, str(copy), sha(copy)],
+                    text=True, capture_output=True, timeout=30)
+                self.assertEqual(result.returncode == 0, admitted, result.stderr)
+                copy.rename(self.root / ('retained-upload-' + name))
 
     def test_public_build_manifest_names_cannot_authorize_other_bytes(self):
         alias = 'ee-v1.2.3-manifest.json'
