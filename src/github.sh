@@ -1893,7 +1893,7 @@ _gh_require_upload_inventory() {
 
 # Metadata cannot provide an alternate name for an executable. An evidence
 # sidecar is admitted only under its own local name and for a named payload,
-# selected manifest, or the aggregate checksums. Its cryptographic validity is
+# selected manifest (or an exact public copy of it), or the aggregate checksums. Its cryptographic validity is
 # separate from membership; the signing/verification APIs remain authoritative.
 _gh_manifest_has_upload_name() {
     local manifest="$1" upload_name="$2" file="$3" sha="$4" named
@@ -1907,6 +1907,16 @@ _gh_manifest_has_upload_name() {
     case "$base" in *.minisig|*.sig|*.asc) base="${base%.*}" ;; esac
     if [[ "$base" == SHA256SUMS || "$base" == SHA256SUMS.txt ||
           "$base" == checksums.txt || "$base" == "${manifest##*/}" ]]; then
+        return 0
+    fi
+    # A public name of the manifest itself (release_contract.build_manifest_assets,
+    # GH #18) is a regular, unlinked exact copy of it beside the upload; the
+    # frozen upload bytes must be the manifest's, and a signature names a copy.
+    local manifest_sha copy
+    copy="$(dirname -- "$file")/$base"
+    if [[ -f "$copy" && ! -L "$copy" ]] && manifest_sha=$(_gh_asset_sha256 "$manifest") &&
+       [[ "$(_gh_asset_sha256 "$copy")" == "$manifest_sha" ]] &&
+       [[ "$base" != "$upload_name" || "$sha" == "$manifest_sha" ]]; then
         return 0
     fi
     case "$base" in

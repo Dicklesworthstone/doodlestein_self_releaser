@@ -12,6 +12,7 @@ on:
       - src/git_ops.sh
       - src/github.sh
       - scripts/tests/test_legacy_checksum_aggregate.sh
+      - scripts/tests/test_build_manifest_assets.sh
       - scripts/tests/test_signing_context.py
       - scripts/tests/test_github.sh
       - .github/workflows/aggregate-regression.yml
@@ -77,3 +78,5 @@ jobs:
           bash -n src/act_runner.sh
           bash -n scripts/tests/test_legacy_checksum_aggregate.sh
           bash scripts/tests/test_legacy_checksum_aggregate.sh
+          bash -n scripts/tests/test_build_manifest_assets.sh
+          bash scripts/tests/test_build_manifest_assets.sh

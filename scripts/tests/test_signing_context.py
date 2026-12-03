@@ -267,6 +267,64 @@ class SigningContext(unittest.TestCase):
                 self.call('_signing_release_manifest_snapshot "$@"', self.payload, expected=4)
                 path.rename(self.root / ('retained-' + name))
 
+    # GH #18: strict preflight lists every public build-manifest name
+    # (release_contract.build_manifest_assets) in SHA256SUMS. Those rows name
+    # exact copies of the frozen manifest, so publication admission must accept
+    # them without letting the manifest digest authorize anything else.
+    def aggregate_with_manifest_names(self, *names):
+        digest = sha(self.manifest)
+        return self.aggregate_bytes() + ''.join(digest + '  ' + name + '\n' for name in names).encode()
+
+    def admit(self, expected=0):
+        return self.call('signing_validate_release_inventory "$@"', self.manifest, self.out,
+                         sha(self.manifest), expected=expected)
+
+    def test_public_build_manifest_names_in_aggregates_are_admitted(self):
+        for alias in ('ee-v1.2.3-manifest.json', 'ee.json'):
+            for aggregate in ('SHA256SUMS', 'SHA256SUMS.txt', 'checksums.txt'):
+                with self.subTest(alias=alias, aggregate=aggregate):
+                    copy = self.out / alias
+                    copy.write_bytes(self.manifest.read_bytes())
+                    path = self.out / aggregate
+                    path.write_bytes(self.aggregate_with_manifest_names(self.manifest.name, alias))
+                    before = {p.name: p.read_bytes() for p in self.out.iterdir()}
+                    self.admit()
+                    self.snapshot()
+                    self.assertEqual({p.name: p.read_bytes() for p in self.out.iterdir()}, before)
+                    path.rename(self.root / ('retained-' + alias + '-' + aggregate))
+                    copy.rename(self.root / ('retained-copy-' + alias + '-' + aggregate))
+
+    def test_public_build_manifest_names_cannot_authorize_other_bytes(self):
+        alias = 'ee-v1.2.3-manifest.json'
+        copy = self.out / alias
+        aggregate = self.out / 'SHA256SUMS'
+        cases = {
+            'substituted copy': lambda: copy.write_bytes(b'{"forged":true}\n'),
+            'absent copy': lambda: None,
+            'linked copy': lambda: copy.symlink_to(self.manifest),
+            'duplicate row': lambda: (copy.write_bytes(self.manifest.read_bytes()),
+                                      aggregate.write_bytes(self.aggregate_with_manifest_names(alias, alias))),
+            'payload omitted': lambda: (copy.write_bytes(self.manifest.read_bytes()),
+                                        aggregate.write_bytes(self.aggregate_with_manifest_names(alias)
+                                                              .replace(self.aggregate_bytes().splitlines(True)[0], b''))),
+            'manifest digest on an undeclared payload name': lambda: (
+                copy.write_bytes(self.manifest.read_bytes()),
+                aggregate.write_bytes(self.aggregate_with_manifest_names(alias, 'undeclared.bin'))),
+        }
+        for fault, arrange in cases.items():
+            with self.subTest(fault=fault):
+                aggregate.write_bytes(self.aggregate_with_manifest_names(alias))
+                arrange()
+                self.admit(expected=4)
+                retained = self.root / ('retained-' + fault.replace(' ', '-'))
+                retained.mkdir()
+                for path in (copy, aggregate):
+                    if path.exists() or path.is_symlink():
+                        path.rename(retained / path.name)
+        stray = self.out / 'ee.json'
+        stray.write_bytes(b'{"not":"the manifest"}\n')
+        self.admit(expected=4)
+
     def test_public_entrypoints_validate_before_private_key_use(self):
         self.companion.rename(self.root/'retained-arm64')
         for function in ('signing_sign','signing_sign_batch'):

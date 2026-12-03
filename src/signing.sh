@@ -788,6 +788,16 @@ _signing_sha256() {
     printf '%s\n' "$digest"
 }
 
+# A public name for the frozen build manifest itself (release_contract.
+# build_manifest_assets, GH #18): a regular, unlinked file beside the payloads
+# whose bytes are exactly the manifest's. Strict preflight lists these names in
+# the signed SHA256SUMS; they are metadata, so they never count as payloads.
+_signing_is_manifest_copy() {
+    local path="$1" digest="$2"
+    [[ -f "$path" && ! -L "$path" ]] || return 1
+    [[ "$(_signing_sha256 "$path")" == "$digest" ]]
+}
+
 # A signature authenticates JSON bytes, not the truth of their inventory. DSR's
 # reserved *-manifest.json signing inputs must describe the adjacent final
 # release set. No names, checksums, or existing signatures are rewritten here.
@@ -867,7 +877,8 @@ _signing_manifest_preflight() {
             *.sha256|*.sha512|SHA256SUMS|SHA256SUMS.txt|checksums.txt|SHA512SUMS|\
             *.sbom.*|*.intoto.jsonl) ;;
             sbom-manifest.spdx.json|sbom-manifest.cdx.json|sbom-plan.spdx.json|sbom-plan.cdx.json) ;;
-            *) _sign_log_error "Release payload is absent from manifest: $name"
+            *) _signing_is_manifest_copy "$path" "$before" && continue
+               _sign_log_error "Release payload is absent from manifest: $name"
                invalid=true; break ;;
         esac
     done < "$listing"
@@ -878,23 +889,33 @@ _signing_manifest_preflight() {
     # final names/hashes. A legacy basename explicitly owned by the manifest
     # remains a payload; it is not reinterpreted as its own checksum inventory.
     # SHA256SUMS itself is reserved above. Per-name checksums agree too.
+    # Rows naming a present exact copy of this manifest are its public names
+    # (GH #18), not payloads; every manifest artifact must still be listed.
+    local manifest_copies
     for aggregate in SHA256SUMS SHA256SUMS.txt checksums.txt; do
         [[ -z "${expected[$aggregate]:-}" ]] || continue
         path="$directory/$aggregate"
         [[ -e "$path" || -L "$path" ]] || continue
         [[ -f "$path" && ! -L "$path" ]] || return 4
         checksums=()
+        manifest_copies=0
         while IFS= read -r line || [[ -n "$line" ]]; do
             if [[ ! "$line" =~ ^([0-9a-f]{64})[\ ][\ *]([A-Za-z0-9][A-Za-z0-9._+-]*)$ ]]; then
                 _sign_log_error "Malformed $aggregate entry"; return 4
             fi
             sha="${BASH_REMATCH[1]}" name="${BASH_REMATCH[2]}"
+            if [[ -z "${checksums[$name]:-}" && -z "${expected[$name]:-}" && "$sha" == "$before" ]] && \
+               _signing_is_manifest_copy "$directory/$name" "$before"; then
+                checksums["$name"]="$sha"
+                manifest_copies=$((manifest_copies + 1))
+                continue
+            fi
             if [[ -n "${checksums[$name]:-}" || "${expected[$name]:-}" != "$sha" ]]; then
                 _sign_log_error "$aggregate disagrees with manifest: $name"; return 4
             fi
             checksums["$name"]="$sha"
         done < "$path"
-        [[ ${#checksums[@]} -eq ${#expected[@]} ]] || {
+        [[ $(( ${#checksums[@]} - manifest_copies )) -eq ${#expected[@]} ]] || {
             _sign_log_error "$aggregate omits manifest artifacts"; return 4;
         }
     done
