@@ -2569,10 +2569,21 @@ _config_reject_gnu_target_suffix() {
 # BASH_ENV cannot replace it; command bytes enter this child over stdin, not as
 # shell source or another exec argument. Keep its detailed
 # diagnostics private because command arguments can contain secrets.
+# The child starts from an empty environment plus PATH, HOME, TMPDIR and the
+# locale. A running dsr exports several hundred functions (about 1 MB during
+# `dsr build`); `bash -p` ignores them, but they still travel in the child's
+# environment, and once act_runner.sh exports its own the child's exec calls
+# exceed the 1 MiB argument-plus-environment limit of macOS (E2BIG), so the
+# supported explicit Zig floor was refused on macOS controllers.
 _config_validate_explicit_zigbuild_command() {
     local command="$1" selection
+    local -a child_env=("PATH=$PATH")
     [[ "${_DSR_CONFIG_MODULE_DIR:-}" == /* ]] || return 4
-    selection=$(printf '%s\0' "$command" | "$BASH" -p -c '
+    [[ -n "${HOME:-}" ]] && child_env+=("HOME=$HOME")
+    [[ -n "${TMPDIR:-}" ]] && child_env+=("TMPDIR=$TMPDIR")
+    [[ -n "${LANG:-}" ]] && child_env+=("LANG=$LANG")
+    [[ -n "${LC_ALL:-}" ]] && child_env+=("LC_ALL=$LC_ALL")
+    selection=$(printf '%s\0' "$command" | env -i "${child_env[@]}" "$BASH" -p -c '
         IFS= read -r -d "" command || exit 4
         source "$1/act_runner.sh" || exit 4
         _act_explicit_zigbuild_selection "$command" ""
