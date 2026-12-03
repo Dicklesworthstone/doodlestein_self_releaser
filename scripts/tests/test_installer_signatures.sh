@@ -461,10 +461,16 @@ test_offline_mode_fails_for_missing_archive() {
     local status
     status=$(exec_status)
 
-    if [[ "$status" -ne 0 ]]; then
-        pass "offline mode fails for missing archive"
+    # A startup failure (for example an unset template variable under nounset)
+    # also exits nonzero. Require evidence that argument handling and target
+    # selection completed before the missing archive was refused (GH #34).
+    if [[ "$status" -ne 0 ]] && exec_stderr_contains "Version: v1.2.3" &&
+       exec_stderr_contains "Target: " && ! exec_stderr_contains "unbound variable"; then
+        pass "offline mode fails for missing archive after argument handling"
     else
-        fail "offline mode should fail when archive doesn't exist"
+        fail "offline mode should fail at the missing archive, not before argument handling"
+        echo "status: $status"
+        echo "stderr: $(exec_stderr | tail -5)"
     fi
 
     harness_teardown
@@ -485,7 +491,7 @@ test_offline_mode_error_message() {
     exec_run "$installer" --offline "$TEST_TMPDIR/missing.tar.gz" --non-interactive
 
     # An unversioned offline request must fail before attempting latest discovery.
-    if [[ $(exec_status) -ne 0 ]] && exec_stderr_contains "Offline installation requires --version; latest cannot be resolved without network"; then
+    if [[ $(exec_status) -ne 0 ]] && exec_stderr_contains "Offline installation requires --version or --release-tag; latest cannot be resolved without network"; then
         pass "unversioned offline mode reports its required version"
     else
         fail "offline mode should show error"
@@ -589,11 +595,13 @@ test_installer_help_shows_offline_option() {
         return
     fi
 
-    # Check help comments directly from file (installer has template vars that error)
+    # The installer's header comment is its help text (--help prints the same
+    # embedded copy). Match in Bash: `echo | grep -q` fails at random under
+    # pipefail when grep exits early and echo receives SIGPIPE.
     local help_content
-    help_content=$(grep '^#' "$installer" | head -30)
+    help_content=$(sed -n '2,60{/^#/p;}' "$installer")
 
-    if echo "$help_content" | grep -q "offline"; then
+    if [[ "$help_content" == *"--offline [ARCHIVE]"* ]]; then
         pass "installer help shows offline option (from source comments)"
     else
         fail "installer help should show --offline"
