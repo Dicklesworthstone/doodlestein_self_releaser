@@ -1509,6 +1509,37 @@ test_set_invalid_inputs_preserve_disk_and_memory() {
   done
 }
 
+test_set_rejects_unloadable_candidate() {
+  mkdir -p "$DSR_CONFIG_DIR" || return 1
+  printf 'schema_version: "1.0.0"\n"signing.enabled": true\n' > "$DSR_CONFIG_FILE"
+  config_load || return 1
+  local memory before paths key value status
+  memory=$(declare -p DSR_CONFIG)
+  before=$(cksum "$DSR_CONFIG_FILE") || return 1
+  paths=$(find "$DSR_CONFIG_DIR" -print | LC_ALL=C sort) || return 1
+  # A dotted assignment creates a nested key that flattens onto the existing
+  # literal one. Both that edit and a future schema used to succeed on write.
+  for key in signing.enabled schema_version; do
+    case "$key" in signing.enabled) value=false ;; schema_version) value=99 ;; esac
+    status=0
+    config_set "$key" "$value" --persist || status=$?
+    [[ "$status" == 4 && "$memory" == "$(declare -p DSR_CONFIG)" ]] || return 1
+    status=0
+    _config_mutation_cli --json config set --dry-run "$key=$value" || status=$?
+    [[ "$status" == 4 ]] || return 1
+    jq -e '.status == "error" and .exit_code == 4 and .details.persisted == false and
+      .details.backup_paths == []' "$TEMP_DIR/mutation.stdout" >/dev/null || return 1
+  done
+  [[ "$before" == "$(cksum "$DSR_CONFIG_FILE")" &&
+     "$paths" == "$(find "$DSR_CONFIG_DIR" -print | LC_ALL=C sort)" ]] || return 1
+
+  # Validate the result, so the operator can still repair a previously
+  # persisted unsupported version without editing the file by hand.
+  printf 'schema_version: "99"\n' > "$DSR_CONFIG_FILE"
+  config_set schema_version "$DSR_SCHEMA_VERSION" --persist && config_load &&
+    [[ "${DSR_CONFIG[schema_version]}" == "$DSR_SCHEMA_VERSION" ]]
+}
+
 test_set_persist_preserves_original_metadata_and_hardlink() {
   _init_custom_config_files || return 1
   chmod 400 "$DSR_CONFIG_FILE" || return 1
@@ -3756,6 +3787,7 @@ main() {
   run_test "cli_edit_dry_run_never_launches_editor" test_cli_edit_dry_run_never_launches_editor
   run_test "config_mutations_reject_extra_arguments" test_config_mutations_reject_extra_arguments
   run_test "set_invalid_inputs_preserve_disk_and_memory" test_set_invalid_inputs_preserve_disk_and_memory
+  run_test "set_rejects_unloadable_candidate" test_set_rejects_unloadable_candidate
   run_test "set_persist_preserves_original_metadata_and_hardlink" test_set_persist_preserves_original_metadata_and_hardlink
   run_test "set_file_size_limit_preserves_disk_and_memory" test_set_file_size_limit_preserves_disk_and_memory
   run_test "set_failed_publication_rolls_back_memory_and_file" test_set_failed_publication_rolls_back_memory_and_file

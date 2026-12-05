@@ -865,7 +865,7 @@ config_get() {
 # The optional source is used for read-only preflight before acquiring a lock.
 # Migration's version admission is repeated against the locked original.
 _config_value_render() {
-    local index="$1" source parsed
+    local index="$1" source parsed rendered candidate
     source="${2:-${init_stages[index]}/original}"
     if ! parsed=$(_config_read_single_mapping_json "$source"); then
         _config_init_error "Cannot edit configuration without one valid YAML mapping: $source"
@@ -879,10 +879,21 @@ _config_value_render() {
     fi
     # Only identifier paths reach this renderer. strenv preserves the value
     # literally, including quotes and newlines, without interpreting YAML/code.
-    if ! DSR_SET_VALUE="$init_value" yq ".$init_key = strenv(DSR_SET_VALUE)" "$source"; then
+    # The marker preserves trailing newlines, including significant ones in
+    # YAML block scalars, across Bash command substitution.
+    if ! rendered=$(DSR_SET_VALUE="$init_value" yq ".$init_key = strenv(DSR_SET_VALUE)" "$source" && printf .); then
         _config_init_error "Could not render configuration value for $init_key"
         return 1
     fi
+    rendered=${rendered%.}
+    if ! candidate=$(printf '%s' "$rendered" | yq -o=json -I=0 '.' -) ||
+       ! _config_document_entries "$candidate" >/dev/null; then
+        _config_init_error "Setting $init_key would produce an unsupported schema or ambiguous configuration"
+        return 4
+    fi
+    # A write that hits RLIMIT_FSIZE may kill its process with SIGXFSZ.
+    # Keep the caller alive to roll back and release the configuration lock.
+    (printf '%s' "$rendered")
 }
 
 # Persist one value using the initializer's transaction engine and leaf lock.
