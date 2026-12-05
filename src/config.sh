@@ -377,7 +377,7 @@ _config_init_apply() {
         if [[ $render_status -ne 0 ]]; then
             _config_init_error "Could not finish staging $path; live configuration unchanged"
             case "$render_status" in
-                3|4) return "$render_status" ;;
+                2|3|4) return "$render_status" ;;
                 *) return 1 ;;
             esac
         fi
@@ -894,6 +894,99 @@ _config_value_render() {
     # A write that hits RLIMIT_FSIZE may kill its process with SIGXFSZ.
     # Keep the caller alive to roll back and release the configuration lock.
     (printf '%s' "$rendered")
+}
+
+# Interactive editing runs outside the leaf lock. Compare the exact version
+# given to the editor with the transaction's locked original before publishing.
+_config_edit_render() {
+    if [[ "${init_before[0]}" != "$edit_identity" ]] ||
+       ! cmp -s "$edit_dir/original" "${init_stages[0]}/original"; then
+        _config_init_error "Configuration changed while the editor was open: ${canonical_paths[0]}"
+        return 2
+    fi
+    cat -- "$edit_dir/submitted"
+}
+
+config_edit() {
+    local editor="$1" editor_fd="${2:-2}" path edit_dir edit_identity parsed status=0
+    local force=true init_renderer=_config_edit_render init_dependency_check=: init_attempted_count=0
+    local -a canonical_paths=("") backups=("") init_locks=("") init_stages=("")
+    local -a init_before=("") init_candidates=("") init_selected=(true) init_attempted=()
+    _DSR_CONFIG_EDIT_OPENED=false
+    _DSR_CONFIG_EDIT_PERSISTED=false
+    _DSR_CONFIG_EDIT_CANDIDATE=""
+    _DSR_CONFIG_INIT_BACKUP_PATHS=()
+    _DSR_CONFIG_INIT_ERROR=""
+    _DSR_CONFIG_INIT_ROLLED_BACK=false
+    _DSR_CONFIG_INIT_RECOVERY_REQUIRED=false
+    if ! command -v yq >/dev/null || ! command -v jq >/dev/null || ! command -v -- "$editor" >/dev/null; then
+        _config_init_error "Editing configuration requires yq, jq and the selected editor ($editor)"
+        return 3
+    fi
+    if ! path=$(_config_init_path "$DSR_CONFIG_FILE") || [[ -L "$path" || ! -f "$path" ]]; then
+        _config_init_error "Configuration destination must be an existing regular file: $DSR_CONFIG_FILE"
+        return 4
+    fi
+    if [[ -e "$path.init.lock" || -L "$path.init.lock" ]]; then
+        _config_init_error "Configuration is locked: $path.init.lock"
+        return 2
+    fi
+    canonical_paths[0]="$path"
+    edit_dir=$(mktemp -d "${path%/*}/.dsr-edit.XXXXXXXX") || {
+        _config_init_error "Could not create a private editor workspace"
+        return 1
+    }
+    if ! edit_identity=$(_config_init_stat "$path") ||
+       ! (umask 077; cat -- "$path" > "$edit_dir/original" && cp -- "$edit_dir/original" "$edit_dir/config.yaml") ||
+       [[ -L "$path" || "$edit_identity" != "$(_config_init_stat "$path")" ]] ||
+       ! cmp -s "$path" "$edit_dir/original"; then
+        _config_init_error "Could not take a stable copy of $path for editing"
+        status=1
+    else
+        _DSR_CONFIG_EDIT_CANDIDATE="$edit_dir/config.yaml"
+        _DSR_CONFIG_EDIT_OPENED=true
+        "$editor" "$_DSR_CONFIG_EDIT_CANDIDATE" >&"$editor_fd" 2>&1 || status=$?
+        if [[ $status -ne 0 ]]; then
+            _config_init_error "Editor exited with status $status"
+        elif [[ -L "$_DSR_CONFIG_EDIT_CANDIDATE" || ! -f "$_DSR_CONFIG_EDIT_CANDIDATE" ]]; then
+            _config_init_error "Edited configuration must be a regular file"
+            status=4
+        elif ! (umask 077; cat -- "$_DSR_CONFIG_EDIT_CANDIDATE" > "$edit_dir/submitted"); then
+            _config_init_error "Could not read the edited configuration"
+            status=1
+        elif cmp -s "$edit_dir/original" "$edit_dir/submitted"; then
+            : # No write or backup for an unchanged edit.
+        elif ! parsed=$(_config_read_single_mapping_json "$edit_dir/submitted") ||
+             ! _config_document_entries "$parsed" >/dev/null; then
+            _config_init_error "Edited configuration must be a readable configuration mapping with a supported schema"
+            status=4
+        else
+            if _config_init_apply; then
+                # The new bytes are already live even if releasing the lock
+                # subsequently fails and the caller needs to recover it.
+                _DSR_CONFIG_EDIT_PERSISTED=true
+            else
+                status=$?
+                _config_init_rollback || true
+            fi
+            if ! $_DSR_CONFIG_INIT_RECOVERY_REQUIRED && ! _config_init_cleanup; then
+                _DSR_CONFIG_INIT_RECOVERY_REQUIRED=true
+                [[ $status -ne 0 ]] || status=1
+            fi
+        fi
+    fi
+    if [[ $status -ne 0 && -n "$_DSR_CONFIG_EDIT_CANDIDATE" ]]; then
+        _config_init_error "Inspect the editor workspace: $edit_dir"
+    else
+        rm -f -- "$edit_dir/config.yaml"
+        _DSR_CONFIG_EDIT_CANDIDATE=""
+    fi
+    rm -f -- "$edit_dir/original" "$edit_dir/submitted"
+    # Editors may have saved their own recovery files. Leave these intact.
+    if [[ -z "$_DSR_CONFIG_EDIT_CANDIDATE" ]] && ! rmdir -- "$edit_dir" 2>/dev/null; then
+        _cfg_log_warn "Editor workspace retained at $edit_dir"
+    fi
+    return "$status"
 }
 
 # Persist one value using the initializer's transaction engine and leaf lock.
@@ -2799,6 +2892,7 @@ export -f _config_init_error _config_init_path _config_init_stat _config_init_ap
 export -f _config_init_original_unchanged _config_init_candidate_unchanged
 export -f _config_init_rollback _config_init_cleanup _config_init_render_default
 export -f _config_persist_value _config_value_render _config_read_single_mapping_json
+export -f config_edit _config_edit_render
 export -f _config_load_error _config_load_yaml _config_show_loaded
 export -f _config_document_entries
 export -f _config_source_recipe_validate_json config_source_recipe_json config_source_registry_check

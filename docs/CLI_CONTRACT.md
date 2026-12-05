@@ -4197,9 +4197,19 @@ its single original as well as the shared `backup_paths` array.
 **edit and read subcommands:**
 
 `edit --dry-run` reports the file and editor without launching a process. Its
-JSON preview has `editor_opened: false`. An actual `edit` launches `$EDITOR`;
-the external editor controls how it saves changes. The staged transaction
-above applies to `set` and `migrate`.
+JSON preview has `editor_opened: false`. A real edit requires yq and jq and
+opens a private copy in `$EDITOR`. Saving an unchanged copy completes without
+a backup. For changed content, the loader's mapping, schema and dotted-key
+checks run before publication. The same backup and replacement transaction
+used by `set` preserves file ownership, permissions and an original copy.
+
+Other writers can work while the editor is open. When publishing an edit, if the
+original file's identity, permissions or bytes have changed, the edit returns a conflict
+(exit 2). A conflict, invalid edit or nonzero editor exit retains the editor
+workspace for recovery. JSON reports `editor_opened`, `persisted`,
+`backup_paths` and, for an unsuccessful editor session, `candidate_path`.
+An edit that publishes successfully and then fails to release its lock reports
+`persisted: true` and `recovery_required: true`. The editor's terminal output goes to stderr.
 
 `show --section <name>` selects a key or a dotted section (`signing` shows
 `signing.enabled`). Structured answers use a `config` envelope with

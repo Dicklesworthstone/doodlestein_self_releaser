@@ -1453,6 +1453,83 @@ EDITOR
   done
 )
 
+test_cli_edit_stages_and_preserves_original() (
+  _init_custom_config_files || return 1
+  cp -p "$DSR_CONFIG_FILE" "$TEMP_DIR/original" || return 1
+  ln "$DSR_CONFIG_FILE" "$TEMP_DIR/old-hardlink" || return 1
+  export EDITOR="$TEMP_DIR/edit fixture"
+  cat > "$EDITOR" <<'EDITOR'
+#!/usr/bin/env bash
+[[ "$1" != "$DSR_CONFIG_FILE" && ! "$1" -ef "$DSR_CONFIG_FILE" ]] || exit 1
+echo 'editor diagnostic'
+[[ "${NO_CHANGES:-false}" == true ]] && exit 0
+printf 'schema_version: "1.0.0"\nthreshold_seconds: 999\n# hand edited\n' > "$1"
+EDITOR
+  chmod 700 "$EDITOR" || return 1
+  _config_mutation_cli --json config edit || return 1
+  local backup
+  backup=$(jq -er 'select(.status == "success" and .details.editor_opened and
+    .details.persisted and (.details.backup_paths | length) == 1) |
+    .details.backup_paths[0]' "$TEMP_DIR/mutation.stdout") || return 1
+  cmp -s "$TEMP_DIR/original" "$backup" && cmp -s "$TEMP_DIR/original" "$TEMP_DIR/old-hardlink" &&
+    [[ "$(_init_file_mode "$DSR_CONFIG_FILE")" == 640 ]] &&
+    grep -qx '# hand edited' "$DSR_CONFIG_FILE" && config_load &&
+    [[ "${DSR_CONFIG[threshold_seconds]}" == 999 ]] || return 1
+  NO_CHANGES=true _config_mutation_cli --json config edit || return 1
+  jq -e '.status == "success" and .details.editor_opened and
+    .details.persisted == false and .details.backup_paths == []' "$TEMP_DIR/mutation.stdout" >/dev/null
+)
+
+test_cli_edit_rejects_failed_invalid_and_stale_edits() (
+  _init_custom_config_files || return 1
+  cp -p "$DSR_CONFIG_FILE" "$TEMP_DIR/original" || return 1
+  export EDITOR="$TEMP_DIR/edit-fixture" EDIT_CASE DSR_TEST_EDIT_DSR="$SRC_DIR/../dsr"
+  cat > "$EDITOR" <<'EDITOR'
+#!/usr/bin/env bash
+case "$EDIT_CASE" in
+  failure) printf 'unfinished editing\n' > "$1"; exit 7 ;;
+  invalid) printf 'same: 1\nsame: 2\n' > "$1" ;;
+  conflict)
+    bash "$DSR_TEST_EDIT_DSR" config set threshold_seconds=788 || exit 1
+    printf 'threshold_seconds: 333\n' > "$1" ;;
+esac
+EDITOR
+  chmod 700 "$EDITOR" || return 1
+  local status expected candidate
+  for EDIT_CASE in failure invalid conflict; do
+    case "$EDIT_CASE" in failure) expected=7 ;; invalid) expected=4 ;; conflict) expected=2 ;; esac
+    status=0
+    _config_mutation_cli --json config edit || status=$?
+    [[ "$status" == "$expected" && ! -e "$DSR_CONFIG_FILE.init.lock" ]] || return 1
+    candidate=$(jq -er 'select(.status == "error" and .details.editor_opened and
+      .details.persisted == false) | .details.candidate_path' "$TEMP_DIR/mutation.stdout") || return 1
+    [[ -f "$candidate" && ! "$candidate" -ef "$DSR_CONFIG_FILE" ]] || return 1
+    if [[ "$EDIT_CASE" == conflict ]]; then
+      config_load && [[ "${DSR_CONFIG[threshold_seconds]}" == 788 ]] || return 1
+    else
+      cmp -s "$TEMP_DIR/original" "$DSR_CONFIG_FILE" || return 1
+    fi
+  done
+)
+
+test_edit_reports_committed_change_after_cleanup_error() (
+  _init_custom_config_files || return 1
+  local editor="$TEMP_DIR/edit-fixture" status=0
+  printf '%s\n' '#!/usr/bin/env bash' 'echo "threshold_seconds: 878" > "$1"' > "$editor"
+  chmod 700 "$editor" || return 1
+  rm() {
+    local path
+    for path in "$@"; do
+      [[ "$path" != "$DSR_CONFIG_FILE.init.lock"/stage.*/expected ]] || return 1
+    done
+    command rm "$@"
+  }
+  config_edit "$editor" || status=$?
+  [[ "$status" == 1 && "$_DSR_CONFIG_EDIT_PERSISTED" == true &&
+     "$_DSR_CONFIG_INIT_RECOVERY_REQUIRED" == true && -d "$DSR_CONFIG_FILE.init.lock" ]] &&
+    config_load && [[ "${DSR_CONFIG[threshold_seconds]}" == 878 ]]
+)
+
 test_config_mutations_reject_extra_arguments() {
   _init_custom_config_files || return 1
   DSR_CONFIG[threshold_seconds]=original-memory-value
@@ -3785,6 +3862,9 @@ main() {
   run_test "set_dry_run_preserves_disk_and_memory" test_set_dry_run_preserves_disk_and_memory
   run_test "cli_set_dry_run_flag_orders_preserve_files" test_cli_set_dry_run_flag_orders_preserve_files
   run_test "cli_edit_dry_run_never_launches_editor" test_cli_edit_dry_run_never_launches_editor
+  run_test "cli_edit_stages_and_preserves_original" test_cli_edit_stages_and_preserves_original
+  run_test "cli_edit_rejects_failed_invalid_and_stale_edits" test_cli_edit_rejects_failed_invalid_and_stale_edits
+  run_test "edit_reports_committed_change_after_cleanup_error" test_edit_reports_committed_change_after_cleanup_error
   run_test "config_mutations_reject_extra_arguments" test_config_mutations_reject_extra_arguments
   run_test "set_invalid_inputs_preserve_disk_and_memory" test_set_invalid_inputs_preserve_disk_and_memory
   run_test "set_rejects_unloadable_candidate" test_set_rejects_unloadable_candidate

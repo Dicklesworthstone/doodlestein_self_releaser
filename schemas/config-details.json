@@ -39,15 +39,19 @@
     },
     "persisted": {
       "type": "boolean",
-      "description": "True only when set or migrate completed a real configuration write; false for previews, failures and migration no-ops"
+      "description": "Whether set, migrate or edit successfully persisted a change"
     },
     "editor": {
       "type": "string",
-      "description": "Editor selected for a configuration edit preview"
+      "description": "Editor selected for a configuration edit"
     },
     "editor_opened": {
       "type": "boolean",
-      "description": "Whether the editor was launched; always false for an edit preview or rejected edit"
+      "description": "Whether the editor was launched"
+    },
+    "candidate_path": {
+      "type": "string",
+      "description": "Editor workspace file path retained for inspection after an unsuccessful editing session"
     },
     "valid": {
       "type": "boolean",
@@ -103,7 +107,7 @@
       "items": {
         "type": "string"
       },
-      "description": "Verified original-file backups retained by real initialization, setting or migration, including after a later failure"
+      "description": "Verified original-file backups retained by configuration changes, including after a later failure"
     },
     "rolled_back": {
       "type": "boolean",

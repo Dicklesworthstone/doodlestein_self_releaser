@@ -739,6 +739,9 @@ cmd_config_migrate() {
 
 cmd_config_edit() {
     local editor="${EDITOR:-vi}" dry_run="${DRY_RUN:-false}" status=0 reason=""
+    local _DSR_CONFIG_EDIT_OPENED=false _DSR_CONFIG_EDIT_PERSISTED=false _DSR_CONFIG_EDIT_CANDIDATE=""
+    local _DSR_CONFIG_INIT_ERROR="" _DSR_CONFIG_INIT_ROLLED_BACK=false _DSR_CONFIG_INIT_RECOVERY_REQUIRED=false
+    local -a _DSR_CONFIG_INIT_BACKUP_PATHS=()
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --dry-run|-n) dry_run=true ;;
@@ -746,20 +749,36 @@ cmd_config_edit() {
         esac
         shift
     done
-    if [[ $status -eq 0 && ! -f "$DSR_CONFIG_FILE" ]]; then
-        status=4 reason="Config file not found. Run: dsr config init"
+    if [[ $status -eq 0 && ( -L "$DSR_CONFIG_FILE" || ! -f "$DSR_CONFIG_FILE" ) ]]; then
+        status=4 reason="Config edit requires an existing regular configuration file"
     fi
-    if $JSON_MODE && { $dry_run || [[ $status -ne 0 ]]; }; then
-        if ! command -v jq >/dev/null 2>&1; then
-            log_error "jq is required for config edit preview --json"
-            return 3
+    if $JSON_MODE && ! command -v jq >/dev/null; then
+        log_error "jq is required for config edit --json"
+        return 3
+    fi
+    if [[ $status -eq 0 ]] && ! $dry_run; then
+        if $JSON_MODE; then
+            # Keep the editor's terminal separate from JSON stdout. Internal
+            # transaction diagnostics are captured in the structured result.
+            config_edit "$editor" 3 3>&2 2>/dev/null || status=$?
+        else
+            config_edit "$editor" || status=$?
         fi
-        local details
+        reason="$_DSR_CONFIG_INIT_ERROR"
+    fi
+    if $JSON_MODE; then
+        local details backups
+        backups=$(jq -nc --args '$ARGS.positional' -- ${_DSR_CONFIG_INIT_BACKUP_PATHS[@]+"${_DSR_CONFIG_INIT_BACKUP_PATHS[@]}"}) || return 3
         details=$(jq -nc --arg file "$DSR_CONFIG_FILE" --arg editor "$editor" --arg reason "$reason" \
-            --argjson dry_run "$dry_run" '
+            --argjson dry_run "$dry_run" --argjson opened "$_DSR_CONFIG_EDIT_OPENED" \
+            --argjson persisted "$_DSR_CONFIG_EDIT_PERSISTED" --arg candidate "$_DSR_CONFIG_EDIT_CANDIDATE" \
+            --argjson backups "$backups" --argjson rollback "$_DSR_CONFIG_INIT_ROLLED_BACK" \
+            --argjson recovery "$_DSR_CONFIG_INIT_RECOVERY_REQUIRED" '
             {action: "edit", config_file: $file, editor: $editor, dry_run: $dry_run,
-             editor_opened: false,
-             errors: (if $reason == "" then [] else [{code: "E030", message: $reason}] end)}') || return 3
+             editor_opened: $opened, persisted: $persisted, backup_paths: $backups,
+             rolled_back: $rollback, recovery_required: $recovery,
+             errors: (if $reason == "" then [] else [{code: "E030", message: $reason}] end)}
+             + (if $candidate == "" then {} else {candidate_path: $candidate} end)') || return 3
         _config_envelope "$status" "$details" || return 3
         return "$status"
     fi
@@ -771,7 +790,7 @@ cmd_config_edit() {
         log_info "[DRY RUN] Would open $DSR_CONFIG_FILE with $editor"
         return 0
     fi
-    exec "$editor" "$DSR_CONFIG_FILE"
+    return 0
 }
 
 # ============================================================================
