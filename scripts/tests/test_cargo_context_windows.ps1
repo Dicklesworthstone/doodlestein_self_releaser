@@ -218,8 +218,13 @@ public static class DSRPortableBuildGuard {
         $scannerDirectory = Join-Path $portablePrograms 'Windows Defender'
         $null = [IO.Directory]::CreateDirectory($scannerDirectory)
         $scanner = Join-Path $scannerDirectory 'MpCmdRun.exe'
-        [IO.File]::WriteAllText($scanner,"#!/bin/sh`nexit 42`n",$guardUtf8)
+        [IO.File]::WriteAllText($scanner,"#!/bin/sh`necho scanner-progress`nexit 0`n",$guardUtf8)
         [IO.File]::SetUnixFileMode($scanner,[IO.UnixFileMode]493)
+        $protocol = Guard-PortableProgram 'portable-scan-output' "Write-Output '[]'"
+        $result = Guard-Invoke ([Environment]::ProcessPath) @('-NoProfile','-NonInteractive','-File',$protocol.Path) $portableEnvironment
+        Guard-Check 'payload scanner progress stays off the observation JSON stream' (
+            $result.ExitCode -eq 0 -and $result.Stdout.Trim() -ceq '[]' -and $result.Stderr -match 'scanner-progress')
+        [IO.File]::WriteAllText($scanner,"#!/bin/sh`nexit 42`n",$guardUtf8)
         $scan = Guard-PortableProgram 'portable-scan-refusal' $faultBody
         $result = Guard-Invoke ([Environment]::ProcessPath) @('-NoProfile','-NonInteractive','-File',$scan.Path) $portableEnvironment
         Guard-Check 'portable scanner failure remains fatal before payload execution' (

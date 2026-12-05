@@ -5518,7 +5518,7 @@ try {
     # read-only custody handle; changed or missing bytes then fail admission.
     $dsrBuildScanner=Join-Path $env:ProgramFiles 'Windows Defender/MpCmdRun.exe'
     if (Test-Path -LiteralPath $dsrBuildScanner) {
-        & $dsrBuildScanner -Scan -ScanType 3 -File $dsrBuildPath
+        & $dsrBuildScanner -Scan -ScanType 3 -File $dsrBuildPath | ForEach-Object { [Console]::Error.WriteLine($_) }
         if ($LASTEXITCODE -ne 0) { throw 'Native build payload security scan failed' }
     }
     $dsrBuildHeld=[DSRNativeBuildGuard]::OpenPayload($dsrBuildPath)
@@ -12983,12 +12983,17 @@ PY
 
 _act_command_resolve_outputs() {
     local host="$1" plan="$2" binaries="$3" platform="$4" strict="${5:-false}"
-    local program observations shell_kind probe_timeout="$_ACT_SYNC_TIMEOUT" build_shell=""
+    local program observations shell_kind probe_timeout="$_ACT_SYNC_TIMEOUT" build_shell="" launcher_source="${6:-}"
     shell_kind=$(jq -er '.shell' <<< "$plan") || return 4
     program=$(_act_command_output_probe_script "$plan" "$strict") || return 4
     if [[ "$shell_kind" == windows ]]; then
         program=$(_act_windows_build_guard_script "$probe_timeout" "$program") || return 4
-        program=$(_act_windows_encoded_powershell "$program") || return 4
+        # The Job Object guard creates its held child file under PSScriptRoot.
+        # Stage it beside the build launcher, outside the temporary output tree.
+        if [[ -z "$launcher_source" ]]; then
+            launcher_source=$(jq -er '.source_root | strings | select(length > 0)' <<< "$plan") || return 4
+        fi
+        program=$(_act_windows_stage_build_script "$host" "$launcher_source" "$program") || return $?
         probe_timeout=$((probe_timeout + 60))
     else
         _act_is_local_host "$host" && build_shell="$BASH"
@@ -17468,7 +17473,7 @@ EOF
     if [[ $exit_code -eq 0 && "$command_output_plan" != null ]]; then
         local command_binaries="${workspace_binaries:-$binary_name}" command_output_status=0
         command_outputs=$(_act_command_resolve_outputs "$host" "$command_output_plan" "$command_binaries" \
-            "$platform" "$strict_native_build" 2> >(tee -a "$log_file" >&2)) || command_output_status=$?
+            "$platform" "$strict_native_build" "$remote_path" 2> >(tee -a "$log_file" >&2)) || command_output_status=$?
         if [[ $command_output_status -eq 0 ]] &&
            command_output_directory=$(jq -er '.directory // ""' <<< "$command_outputs"); then
             :

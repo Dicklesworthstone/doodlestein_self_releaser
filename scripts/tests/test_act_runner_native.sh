@@ -2330,7 +2330,69 @@ sys.exit(1 if failures else 0)
 PY
 }
 
+# Exercise planning, guard generation, launcher staging and output selection
+# together. Substitute only the Windows transport and its worker observation.
+test_windows_output_probe_transport() (
+    source "${DSR_TEST_ACT_RUNNER:-$PROJECT_ROOT/src/act_runner.sh}" || exit 1
+    local work plan resolved compiler recipe status=0
+    work=$(mktemp -d) || exit 1
+    ACT_ARTIFACTS_DIR="$work/artifacts"
+    local source_root="C:/dsr/build/source" launcher_source="C:/dsr/pinned"
+    local transfer_exit=0 execution_exit=0
+    _act_get_ssh_destination() { printf '%s\n' fixture@windows; }
+    _act_run_with_timeout() {
+        [[ "$1" == "$_ACT_SYNC_TIMEOUT" && "$2" == scp ]] || return 91
+        [[ "${!#}" == fixture@windows:C:/dsr/launcher-*/build.ps1 ]] || return 92
+        printf '%s\n' "${@: -2:1}" > "$work/upload"
+        return "$transfer_exit"
+    }
+    _act_ssh_exec() {
+        local command digest
+        [[ "$1" == windows && ${#2} -le 7000 ]] || return 93
+        command=$(_act_windows_command_script "$2") || return 94
+        if [[ "$command" == *"Launcher parent is not a plain directory"* ]]; then
+            [[ "$command" == *"Get-Item -LiteralPath 'C:/dsr'"* ]]
+            return
+        fi
+        [[ "$3" -eq $((_ACT_SYNC_TIMEOUT + 60)) ]] || return 95
+        digest=$(_act_sha256 "$(cat "$work/upload")") || return 96
+        [[ "$command" == *"$digest"* && "$command" == *"Launcher digest mismatch"* ]] || return 97
+        printf 'executed\n' >> "$work/executions"
+        [[ "$execution_exit" == 0 ]] || return "$execution_exit"
+        printf '%s\n' '[{"directory":false,"packages":""}]'
+    }
+    for compiler in go bun; do
+        recipe='go build -o tool.exe .'
+        [[ "$compiler" == go ]] || recipe='bun build --compile --outfile tool.exe src/tool.ts'
+        plan=$(_act_command_output_plan "$source_root" '' "$recipe" windows "$compiler" windows/amd64) || exit 1
+        resolved=$(_act_command_resolve_outputs windows "$plan" tool windows/amd64 true "$launcher_source") || exit 1
+        jq -e --arg path "$source_root/tool.exe" '.binaries.tool == $path' <<< "$resolved" >/dev/null || exit 1
+        local guard expected
+        guard=$(cat "$(cat "$work/upload")") || exit 1
+        expected=$(_act_command_output_probe_script "$plan" true) || exit 1
+        expected=$(_act_windows_build_guard_script "$_ACT_SYNC_TIMEOUT" "$expected") || exit 1
+        [[ "$guard" == "$expected" ]] || exit 1
+        printf 'PASS: full Windows %s output guard staged and resolved\n' "$compiler"
+    done
+    transfer_exit=130
+    resolved=$(_act_command_resolve_outputs windows "$plan" tool windows/amd64 true "$launcher_source") || status=$?
+    [[ "$status" == 130 && -z "$resolved" && $(wc -l < "$work/executions") -eq 2 ]] || exit 1
+    printf 'PASS: interrupted probe upload stops before execution\n'
+    transfer_exit=0
+    execution_exit=124
+    status=0
+    resolved=$(_act_command_resolve_outputs windows "$plan" tool windows/amd64 true "$launcher_source") || status=$?
+    [[ "$status" == 124 && -z "$resolved" && $(wc -l < "$work/executions") -eq 3 ]] || exit 1
+    printf 'PASS: remote probe timeout withholds all outputs\n'
+)
+
+if [[ "${1:-}" == --windows-output-probe-only ]]; then
+    test_windows_output_probe_transport
+    exit $?
+fi
+
 if [[ "${1:-}" == --windows-launcher-transfer-only ]]; then
+    test_windows_output_probe_transport || exit $?
     test_windows_launcher_transfer_deadline
     exit $?
 fi
@@ -4702,7 +4764,9 @@ _act_ssh_exec() {
     # Exercise the actual Windows orchestration; only remote filesystem/cache
     # responses are fixtures here. test_cargo_cache_windows.ps1 runs the helper
     # and generated admission scripts against real files and Cargo.
-    if [[ "$exit_code" -eq 0 && "$cmd" == *'function Invoke-DsrCargoCache '* ]]; then
+    # Ordinary compiler launchers source the same helper definitions. Only a
+    # cache operation requests a cache receipt from the worker.
+    if [[ "$exit_code" -eq 0 && "$cmd" == *'=Invoke-DsrCargoCache -Operation '* ]]; then
         local cache_home="" cache_source="" cache_suffix="" cache_mode=private-copy cache_receipt cache_context=false
         local source_prefix="\$dsrPhysicalSource=(Get-Item -LiteralPath '"
         local suffix_prefix="\$dsrStrictHome=Join-Path \$dsrSourceParent '"
@@ -7277,9 +7341,9 @@ test_windows_literal_artifact_paths() {
 # collector, content validators, paths and collection receipts operate on the
 # actual fixture files, including the deliberate .exe decoy.
 _test_windows_companion_collection() (
-    local mode="$1" inputs="$2" case_dir="$3" missing_name="${4:-}" mutation="${5:-}"
+    local fixture_mode="$1" inputs="$2" case_dir="$3" missing_name="${4:-}" mutation="${5:-}"
     local selected_triple="${6:-}"
-    local override=""
+    local override="" sha="" ref="" bound_host=""
     exec 2> "$case_dir/stderr"
     _log_error() { printf '%s\n' "$*" >&2; }
     _literal_remote_file() {
@@ -7288,6 +7352,9 @@ _test_windows_companion_collection() (
         if [[ -n "$selected_triple" ]]; then
             [[ "$remote" == C:/*/"$selected_triple"/release/* ]] || return 7
             selected="${remote##*/}"
+        elif [[ "$fixture_mode" == strict && "$MOCK_LANGUAGE" == go ]]; then
+            [[ "$remote" =~ ^C:/literal/dsr-build-tool-windows-amd64-[a-f0-9]{32}/source/([^/]+)$ ]] || return 7
+            selected="${BASH_REMATCH[1]}"
         else
             [[ "$remote" == C:/literal/source/* ]] || return 7
             selected="${remote#C:/literal/source/}"
@@ -7325,10 +7392,36 @@ _test_windows_companion_collection() (
             printf 'changed after content admission\n' >> "$1"
         }
     fi
-    [[ "$mode" != strict ]] || override="$MOCK_LOCAL_PATH"
+    [[ "$fixture_mode" != strict ]] || override="$MOCK_LOCAL_PATH"
+    if [[ "$fixture_mode" == strict && "$MOCK_LANGUAGE" == go ]]; then
+        local checkout="$MOCK_DIR/windows-go-source"
+        if [[ ! -d "$checkout/.git" ]]; then
+            git init -q -b main "$checkout" || return 1
+            printf 'module fixture/tool\n\ngo 1.21\n' > "$checkout/go.mod"
+            printf 'package main\nfunc main() {}\n' > "$checkout/main.go"
+            git -C "$checkout" add go.mod main.go &&
+                git -C "$checkout" -c user.name=DSR-Test -c user.email=dsr-test@example.invalid commit -qm fixture &&
+                git -C "$checkout" tag v1.6.0 || return 1
+        fi
+        ref=v1.6.0
+        sha=$(git -C "$checkout" rev-parse "$ref^{commit}") || return 1
+        bound_host=wlap
+        export DSR_CONFIG_DIR="$case_dir/config" ACT_REPOS_DIR="$case_dir/config/repos.d"
+        export DSR_REPOS_FILE="$case_dir/config/repos.yaml"
+        mkdir -p "$ACT_REPOS_DIR" || return 1
+        jq -nc --arg path "$checkout" --argjson files "${MOCK_WORKSPACE_ARCHIVE_FILES:-[]}" \
+            --argjson additional "$MOCK_WORKSPACE_ADDITIONAL_ARTIFACTS" \
+            '{tool_name:"tool",repo:"Test/tool",local_path:$path,language:"go",binary_name:"tool",
+              build_cmd:"go build",targets:["windows/amd64"],sibling_crates:[],
+              workspace_archive_files:{"windows/amd64":$files},
+              workspace_additional_artifacts:{"windows/amd64":$additional}}' > "$ACT_REPOS_DIR/tool.yaml" || return 1
+        unset -f yq
+        # shellcheck source=../../src/config.sh
+        source "$SRC_DIR/config.sh" || return 1
+    fi
     ACT_ARTIFACTS_DIR="$case_dir/artifacts" \
         act_run_native_build tool windows/amd64 v1.6.0 \
-            44444444-4444-4444-8444-444444444444 "$override" "" "" "" "$selected_triple"
+            44444444-4444-4444-8444-444444444444 "$override" "$sha" "$ref" "$bound_host" "$selected_triple"
 )
 
 test_native_variant_companion_collection() {
@@ -7405,8 +7498,10 @@ test_windows_literal_companion_collection() {
     printf 'retained archive payload\n' > "$inputs/bundle.zip"
     printf 'retained extensionless notice\n' > "$inputs/NOTICE"
     printf 'wrong suffix decoy\n' > "$inputs/ui-1.6.0-x86_64.msi.exe"
-    local mode outcome case_dir result status missing_name name path digest size identity
+    local mode outcome case_dir result status missing_name name path digest size identity source_pattern
     for mode in ordinary strict; do
+        source_pattern=C:/literal/source
+        [[ "$mode" != strict ]] || source_pattern='C:/literal/dsr-build-tool-windows-amd64-[0-9a-f]{32}/source'
         for outcome in complete missing; do
             case_dir=$(mktemp -d "$MOCK_DIR/literal-${mode}-${outcome}.XXXXXXXX") || return
             status=0
@@ -7418,7 +7513,7 @@ test_windows_literal_companion_collection() {
                 if jq -e '.status != "success" and
                     all(.additional_artifacts[]; (.path | endswith("/ui-1.6.0-x86_64.msi")) | not)' \
                     <<< "$result" >/dev/null 2>&1 &&
-                   grep -Fq 'C:/literal/source/ui-1.6.0-x86_64.msi' "$case_dir/stderr" &&
+                   grep -Eq "$source_pattern/"'ui-1\.6\.0-x86_64\.msi([^[:alnum:].]|$)' "$case_dir/stderr" &&
                    ! grep -Fq 'ui-1.6.0-x86_64.msi.exe' "$case_dir/requests" &&
                    { [[ "$mode" == ordinary ]] || [[ "$status" -eq 7 ]]; }; then
                     log_pass "$mode missing MSI refuses its receipt, reports exact path and never uses the .exe decoy"
@@ -7724,7 +7819,7 @@ _test_variant_companion_strict_preflight() (
     source "$SRC_DIR/config.sh" || return 4
     source "$SRC_DIR/git_ops.sh" || return 4
     # shellcheck source=/dev/null
-    source <(awk '/^_release_(contract_preflight|require_publishable_artifacts|sha256|sha256_line|file_size)\(\) \{/{copy=1} copy{print} copy && /^\}/{copy=0}' "$PROJECT_ROOT/dsr") || return 4
+    source <(awk '/^_release_(contract_preflight|contract_raw_installer_plan|require_publishable_artifacts|sha256|sha256_line|file_size)\(\) \{/{copy=1} copy{print} copy && /^\}/{copy=0}' "$PROJECT_ROOT/dsr") || return 4
     log_error() { printf '%s\n' "$*" >&2; }
     gh_resolve_tag_sha() { command git -C "$source_root" rev-parse "refs/tags/$2"; }
     primary=$(jq -r '.targets[0].artifact_path' "$case_dir/result.json") || return 4
@@ -7759,16 +7854,9 @@ test_typed_additional_artifact_manifests() {
         return
     fi
     local source_root source_sha
-    source_root=$(mktemp -d "$MOCK_DIR/typed-manifest-source.XXXXXXXX") || return
-    printf 'Source identity for typed companion manifest admission\n' > "$source_root/README"
-    if ! command git init -q -b main "$source_root" ||
-       ! command git -C "$source_root" -c user.name=DSR-Test -c user.email=dsr-test@example.invalid add README ||
-       ! command git -C "$source_root" -c user.name=DSR-Test -c user.email=dsr-test@example.invalid commit -qm fixture ||
-       ! command git -C "$source_root" tag v1.6.0; then
-        log_fail "Cannot prepare real immutable source/tag fixture"
-        return
-    fi
-    source_sha=$(command git -C "$source_root" rev-parse HEAD) || return
+    # Publication must replay the exact source recorded by collection.
+    source_root="$MOCK_DIR/windows-go-source"
+    source_sha=$(command git -C "$source_root" rev-parse 'v1.6.0^{commit}') || return 1
     local mode outcome case_dir target_result input receipt source_path destination name sha size identity rows row
     local status manifest declared_specs
     for mode in ordinary strict; do
