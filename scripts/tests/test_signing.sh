@@ -518,6 +518,26 @@ for kind in ("symlink", "directory", "FIFO", "dangling-symlink"):
     check(result.returncode != 0 and result.returncode != 124 and inventory(unsafe[0]) == before,
           kind + " key destination is refused promptly without changing unrelated files")
 
+linked = case("linked-secrets-directory", populated=False)
+shared = linked[0] / "shared"
+linked[2].parent.rename(shared)
+shared.chmod(0o755)
+linked[2].parent.symlink_to(shared, target_is_directory=True)
+before = inventory(linked[0])
+for args in (["--dry-run"], [], ["--force"]):
+    result = invoke(linked, ["--no-password", *args])
+    check(result.returncode == 4 and inventory(linked[0]) == before,
+          "linked secrets directory refuses " + repr(args) + " without changing its target")
+result = invoke(linked, ["--no-password"],
+                overrides={"DSR_MINISIGN_KEY": str(linked[2].parent / "nested" / "identity")})
+check(result.returncode == 4 and inventory(linked[0]) == before,
+      "a nested private-key path cannot traverse the linked secrets directory")
+custom_key = shared / "custom.key"
+result = invoke(linked, ["--no-password"], overrides={"DSR_MINISIGN_KEY": str(custom_key)})
+check(result.returncode == 0 and stat.S_IMODE(shared.stat().st_mode) == 0o755
+      and signs_and_verifies(custom_key, linked[3], linked[0], "custom-signature"),
+      "an explicit external key remains usable without chmod through an unrelated secrets link")
+
 hardlink = case("existing-hardlink")
 unrelated = hardlink[0] / "unrelated-private-copy"
 os.link(hardlink[2], unrelated)

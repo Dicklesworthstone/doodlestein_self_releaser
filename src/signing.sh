@@ -397,6 +397,19 @@ EOF
        ! sign_paths[1]=$(_signing_init_path "$SIGNING_PUBLIC_KEY"); then
         _signing_init_error "Invalid or unresolvable signing key destination"; return 4
     fi
+    # Resolve the managed directory as a leaf. Resolving a key beneath it
+    # follows the directory symlink and could chmod an unrelated directory.
+    secrets_path=$(_signing_init_path "$SIGNING_SECRETS_DIR") || return 4
+    if [[ -L "$secrets_path" ]]; then
+        local parent
+        parent=$(dirname -- "$SIGNING_PRIVATE_KEY") || return 4
+        while [[ "$parent" != / && "$parent" != . ]]; do
+            if [[ -L "$parent" && "$(_signing_init_path "$parent")" == "$secrets_path" ]]; then
+                _signing_init_error "The selected secrets directory is a symlink: $secrets_path"; return 4
+            fi
+            parent=$(dirname -- "$parent") || return 4
+        done
+    fi
     if [[ "${sign_paths[0]}" == "${sign_paths[1]}" || "${sign_paths[0]}" -ef "${sign_paths[1]}" ||
           "${sign_paths[0]}" == "${sign_paths[1]}"/* || "${sign_paths[1]}" == "${sign_paths[0]}"/* ||
           "${sign_paths[0]}" == "${sign_paths[1]}.init.lock"* ||
@@ -431,9 +444,8 @@ EOF
     fi
     # Tighten the managed secrets directory, but never chmod an arbitrary
     # existing parent selected with DSR_MINISIGN_KEY.
-    secrets_path=$(_signing_init_path "$SIGNING_SECRETS_DIR/minisign.key") || return 4
-    if [[ "${secrets_path%/*}" == "${sign_paths[0]%/*}" ]] &&
-       ! chmod 700 "${sign_paths[0]%/*}"; then
+    if [[ "${sign_paths[0]%/*}" == "$secrets_path" ]] &&
+       { [[ -L "$secrets_path" ]] || ! chmod 700 "$secrets_path"; }; then
         _signing_init_error "Could not protect signing secrets directory"; return 1
     fi
     _signing_init_apply || status=$?
