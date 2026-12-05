@@ -1755,6 +1755,9 @@ installer_fixture() {
 test_dry_run_reports_installer_mismatch() {
     setup installer_dry
     installer_fixture 'tool-${TARGET_TRIPLE}.tar.gz' || return 1
+    # The checkout has an unreleased fix. People using the release tag
+    # still request the missing archive, so the preview must report it.
+    printf '%s\n' 'asset_name="tool-${TARGET}.tar.gz"' > "$CASE/checkout/install.sh" || return 1
     DRY_RUN=true
     run_release --resume
     [[ $STATUS -eq 0 && ! -s "$CALLS" ]] &&
@@ -1768,6 +1771,10 @@ test_dry_run_reports_installer_mismatch() {
 test_release_records_installer_check_after_upload() {
     setup installer_upload
     installer_fixture 'tool-${TARGET}.tar.gz' || return 1
+    # A newer checkout can move the installer without changing the tag.
+    git -C "$CASE/checkout" mv install.sh next-install.sh &&
+        git -C "$CASE/checkout" -c user.name=t -c user.email=t@example.invalid \
+            commit -qm 'Move installer for next release' || return 1
     run_release --resume
     [[ $STATUS -eq 0 ]] && grep -Fxq 'POST tool-linux-x86_64.tar.gz' "$CALLS" &&
         jq -e '.details.installer_check.status=="ok" and

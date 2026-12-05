@@ -198,7 +198,9 @@ artifact_naming_parse_install_script() {
     local install_path="$1"
     local tool_name="${2:-}"
 
-    if [[ ! -f "$install_path" ]]; then
+    if [[ "$install_path" == - ]]; then
+        install_path=/dev/stdin
+    elif [[ ! -f "$install_path" ]]; then
         _an_log_debug "Install script not found: $install_path"
         echo ""
         return 1
@@ -1191,7 +1193,7 @@ artifact_naming_artifact_variant() {
 # installer is install_script_path from the tool config, else <repo>/install.sh.
 # A literal suffix belongs to the selected download template. Mentions of
 # unrelated archives elsewhere in the installer cannot satisfy the check.
-# Args: tool version os arch ext repo_path [target_triple]
+# Args: tool version os arch ext repo_path [target_triple [release_commit]]
 # Output: {"script","pattern","name","ext","ext_mismatch"} JSON (stdout)
 # Exit: 0 on success, 1 when no installer pattern can be resolved, 4 bad input
 artifact_naming_installer_expected_name() {
@@ -1212,12 +1214,22 @@ artifact_naming_installer_expected_name() {
     install_path=$(config_get_install_script_path "$tool" 2>/dev/null || echo "")
     [[ -n "$install_path" ]] || install_path="install.sh"
     [[ "$install_path" != /* && "$install_path" != *..* ]] || return 1
-    local full_path="$repo_path/$install_path"
-    [[ -f "$full_path" && ! -L "$full_path" ]] || return 1
-
-    local pattern
+    local full_path="$repo_path/$install_path" release_commit="${8:-}" entry pattern
     [[ "$ext" != none && "$ext" != binary ]] || ext=""
-    pattern=$(artifact_naming_parse_install_script "$full_path" "$tool" "$ext" 2>/dev/null) || return 1
+    if [[ -n "$release_commit" ]]; then
+        # A release can run with a dirty worktree or an unrelated HEAD.
+        # Read the regular blob at the admitted commit, including its mode.
+        [[ "$release_commit" =~ ^[0-9a-f]{40}$ ]] || return 4
+        entry=$(_git_ops_build_git --literal-pathspecs -C "$repo_path" ls-tree --full-tree \
+            "$release_commit" -- "$install_path") || return 1
+        [[ "${entry%%$'\t'*}" =~ ^100(644|755)\ blob\ ([0-9a-f]{40})$ ]] || return 1
+        pattern=$(set -o pipefail
+            _git_ops_build_git -C "$repo_path" cat-file blob "${BASH_REMATCH[2]}" |
+                artifact_naming_parse_install_script - "$tool" "$ext") || return 1
+    else
+        [[ -f "$full_path" && ! -L "$full_path" ]] || return 1
+        pattern=$(artifact_naming_parse_install_script "$full_path" "$tool" "$ext" 2>/dev/null) || return 1
+    fi
     [[ -n "$pattern" ]] || return 1
 
     local naming_name=""

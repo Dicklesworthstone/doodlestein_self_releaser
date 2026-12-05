@@ -1266,7 +1266,7 @@ commit. A tag not yet on GitHub is created at the tagged commit. `dsr build
 elsewhere.
 
 Both the dry-run and the real release check the project's own curl|bash
-installer (`install_script_path`, else `install.sh` in the checkout): for each
+installer from the tagged commit (`install_script_path`, else `install.sh`). For each
 non-Windows target dsr computes the asset name the installer downloads,
 including an archive extension the script hardcodes, and confirms the release
 publishes it. A miss is reported as a warning with the missing name (and in

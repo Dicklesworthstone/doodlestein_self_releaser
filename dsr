@@ -12390,7 +12390,7 @@ EOF
                 esac
             fi
             expectation=$(artifact_naming_installer_expected_name "$tool_name" "$version" \
-                "$os" "$arch" "$ext" "$local_path" "$target_triple" 2>/dev/null) || continue
+                "$os" "$arch" "$ext" "$local_path" "$target_triple" "$release_tag_sha" 2>/dev/null) || continue
             expected_name=$(jq -r '.name' <<< "$expectation") || continue
             script=$(jq -r '.script' <<< "$expectation") || continue
             expected+=("$(jq -c --arg target "$target" --arg target_triple "$target_triple" --argjson present \
