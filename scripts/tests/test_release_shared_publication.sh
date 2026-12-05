@@ -285,7 +285,7 @@ class SharedIntegrityTests(unittest.TestCase):
             binaries = self.root / 'bin'; binaries.mkdir()
             executable = binaries / 'minisign'
             executable.write_text(MINISIGN_FIXTURE); executable.chmod(0o700)
-            token = 'A' * 56
+            token = 'RWQ' + 'A' * 53
             self.public.write_text('untrusted comment: TEST FIXTURE, NOT A KEY\n' + token + '\n')
             self.private.write_text(token)
             self.signer_env['PATH'] = str(binaries) + os.pathsep + os.environ.get('PATH', '')
@@ -394,7 +394,7 @@ class SharedIntegrityTests(unittest.TestCase):
 
     def test_shared_signature_or_trust_key_change_is_refused(self):
         self.prepare()
-        other = self.root/'other.pub'; other.write_text('untrusted comment: wrong key\n'+'B'*56+'\n')
+        other = self.root/'other.pub'; other.write_text('untrusted comment: wrong key\n'+'RWT'+'B'*53+'\n')
         self.refused(self.integrity('verify',key=other))
         signature=self.proofs/'LICENSE.minisig'; signature.write_bytes(b'invalid detached signature')
         before=self.proof_bytes()

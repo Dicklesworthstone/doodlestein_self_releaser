@@ -12,8 +12,9 @@ TEMP=$(cd "$TEMP" && pwd -P) || exit 1
 export DSR_CONFIG_DIR="$TEMP/config" NO_COLOR=1
 mkdir -p "$DSR_CONFIG_DIR/secrets" "$TEMP/artifacts"
 source "${DSR_SIGNING_MODULE:-$ROOT/src/signing.sh}" || exit 1
-TOKEN=$(printf 'A%.0s' {1..56})
-OTHER=$(printf 'B%.0s' {1..56})
+# Ed25519 records have an "Ed" algorithm header, an ID and 32 key bytes.
+TOKEN="RWQ$(printf 'A%.0s' {1..53})"
+OTHER="RWT$(printf 'B%.0s' {1..53})"
 printf 'untrusted comment: fixture public key\n%s\n' "$TOKEN" > "$SIGNING_PUBLIC_KEY"
 printf '%s\n' "$TOKEN" > "$SIGNING_PRIVATE_KEY"
 chmod 600 "$SIGNING_PRIVATE_KEY"
@@ -96,6 +97,14 @@ new_file() {
     printf 'untrusted comment: fixture public key\n%s\n' "$TOKEN" > "$SIGNING_PUBLIC_KEY"
 }
 no_staging() { [[ -z "$(find "$TEMP/artifacts" \( -name '*.dsr-signing.*' -o -name '*.dsr-batch.*' \) -print)" ]]; }
+new_file invalid-key.tar.gz
+printf 'untrusted comment: incorrect public key\n%s\n' "$(printf 'A%.0s' {1..56})" > "$SIGNING_PUBLIC_KEY"
+run signing_sign "$artifact"
+check 'ordinary publication refuses a key with the wrong algorithm' equal "$status" 3
+run signing_sign_batch "$artifact"
+check 'batch publication refuses a key with the wrong algorithm' equal "$status" 3
+check 'invalid public key prevents all signer calls' test ! -s "$CALLS"
+check 'invalid public key never publishes a sidecar' test ! -e "$artifact.minisig"
 new_file release.tar.gz
 run signing_sign --dry-run "$artifact"
 check 'command-local signing preview succeeds' equal "$status" 0

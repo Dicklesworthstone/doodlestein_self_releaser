@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # test_signing.sh - Unit tests for src/signing.sh
 #
-# Run: ./scripts/tests/test_signing.sh [--encrypted-only|--init-only|--fix-only]
+# Run: ./scripts/tests/test_signing.sh [--encrypted-only|--init-only|--fix-only|--pubkey-only]
 #
 # Real-behavior tests using actual minisign. Skips if minisign is missing.
 # (No-mocks compliant per bd-3py)
@@ -127,6 +127,52 @@ test_signing_init_creates_keys() {
 
 test_signing_check_valid() {
   run_cmd "signing_check passes with keys" signing_check >/dev/null
+}
+
+# Check both output streams without ever printing the disposable private key.
+assert_export_refused() {
+  local directory="$1" status=0
+  shift
+  "$PROJECT_ROOT/dsr" signing pubkey "$@" > "$directory/out" 2> "$directory/err" || status=$?
+  [[ "$status" == 4 && ! -s "$directory/out" ]] &&
+    ! grep -Fq -f <(sed -n '2p' "$SIGNING_PRIVATE_KEY") "$directory/err"
+}
+
+test_signing_public_export() {
+  local base="$TEMP_DIR/export"
+  local -x DSR_CONFIG_DIR="$base/config" DSR_STATE_DIR="$base/state"
+  local -x SIGNING_PRIVATE_KEY="$base/identity" SIGNING_PUBLIC_KEY="$base/config/minisign.pub"
+  local -x DSR_MINISIGN_KEY="$SIGNING_PRIVATE_KEY"
+  local token bad
+  mkdir -p "$DSR_CONFIG_DIR"
+  minisign -G -W -p "$base/real.pub" -s "$SIGNING_PRIVATE_KEY" >/dev/null || {
+    fail "generate real export fixture"; return 1;
+  }
+  token=$(sed -n '2p' "$base/real.pub")
+  awk '{ printf "%s\r\n", $0 }' "$base/real.pub" > "$SIGNING_PUBLIC_KEY"
+  local status=0
+  "$PROJECT_ROOT/dsr" signing pubkey > "$base/out" || status=$?
+  run_cmd "full export reads a public key with CRLF input" test "$status" = 0
+  run_cmd "full export preserves the public comment and key" cmp -s "$base/real.pub" "$base/out"
+  run_cmd "one-line export yields the exact public token" test \
+    "$("$PROJECT_ROOT/dsr" signing pubkey --oneline)" = "$token"
+  cat "$base/real.pub" "$SIGNING_PRIVATE_KEY" > "$base/appended"
+  sed '2s/^.../RWU/' "$base/real.pub" > "$base/algorithm"
+  for bad in private linked appended algorithm; do
+    DSR_CONFIG_DIR="$base/case-$bad"
+    SIGNING_PUBLIC_KEY="$DSR_CONFIG_DIR/minisign.pub"
+    mkdir -p "$DSR_CONFIG_DIR"
+    case "$bad" in
+      private) cp "$SIGNING_PRIVATE_KEY" "$SIGNING_PUBLIC_KEY" ;;
+      linked) ln -s "$SIGNING_PRIVATE_KEY" "$SIGNING_PUBLIC_KEY" ;;
+      appended) cp "$base/appended" "$SIGNING_PUBLIC_KEY" ;;
+      algorithm) cp "$base/algorithm" "$SIGNING_PUBLIC_KEY" ;;
+    esac
+    run_cmd "$bad document refused by full export without disclosing key material" assert_export_refused "$base"
+    run_cmd "$bad document refused by token export without disclosing key material" assert_export_refused "$base" --oneline
+    run_expect_fail "$bad document cannot supply a release plan token" signing_public_key_token "$SIGNING_PUBLIC_KEY" > "$base/result"
+    run_expect_fail "signing check rejects $bad public identity" signing_check --json > "$base/details"
+  done
 }
 
 test_signing_fix_permissions() {
@@ -1087,6 +1133,8 @@ echo ""
 
 if [[ "${1:-}" == "--encrypted-only" ]]; then
   test_signing_encrypted_key_input
+elif [[ "${1:-}" == "--pubkey-only" ]]; then
+  test_signing_public_export
 elif [[ "${1:-}" == "--fix-only" ]]; then
   test_signing_fix_permissions
 elif [[ "${1:-}" == "--init-only" ]]; then
@@ -1095,6 +1143,7 @@ else
 test_signing_require_minisign_missing
 test_signing_init_creates_keys
 test_signing_check_valid
+test_signing_public_export
 test_signing_fix_permissions
 test_signing_init_force_and_dry_run
 test_signing_init_preserves_identities

@@ -73,8 +73,13 @@ signing_check() {
         public_exists=true
     fi
 
-    # Valid if both exist and private key has correct permissions
-    if $private_exists && $public_exists && [[ "$private_perms" == "600" ]]; then
+    local public_valid=false
+    if $public_exists && signing_public_key_token "$SIGNING_PUBLIC_KEY" >/dev/null; then
+        public_valid=true
+    fi
+    if $private_exists && $public_valid && [[ "$private_perms" == "600" &&
+        -s "$SIGNING_PRIVATE_KEY" && ! -L "$SIGNING_PRIVATE_KEY" &&
+        ! "$SIGNING_PRIVATE_KEY" -ef "$SIGNING_PUBLIC_KEY" ]]; then
         valid=true
     fi
 
@@ -111,8 +116,10 @@ signing_check() {
         fi
 
         _sign_log_info "Public key: $SIGNING_PUBLIC_KEY"
-        if $public_exists; then
+        if $public_valid; then
             _sign_log_ok "  Status: exists"
+        elif $public_exists; then
+            _sign_log_warn "  Status: invalid public key"
         else
             _sign_log_warn "  Status: not found"
         fi
@@ -253,7 +260,7 @@ _signing_init_apply() {
             _signing_init_error "Could not finish staging new signing keys"; return 1
         fi
     done
-    signing_public_key_token "${sign_stages[1]}/new" >/dev/null || {
+    sign_generated_public=$(_signing_read_public_key "${sign_stages[1]}/new" file) || {
         _signing_init_error "Generated public key is invalid; live keys unchanged"; return 1;
     }
     for index in 0 1; do
@@ -346,7 +353,7 @@ signing_init() {
     local force=false
     local no_password=false
     local dry_run="${DRY_RUN:-false}"
-    local arg index path status=0 secrets_path
+    local arg index path status=0 secrets_path sign_generated_public=""
     local -a sign_paths=("" "") sign_locks=("" "") sign_stages=("" "")
     local -a sign_before=("" "") sign_backups=("" "") sign_candidates=("" "")
     local -a sign_attempted=(false false)
@@ -447,7 +454,7 @@ EOF
 
     # Show public key for embedding
     _sign_log_info "Public key (for embedding in installers and docs):"
-    cat -- "$SIGNING_PUBLIC_KEY" >&2 || return 1
+    printf '%s\n' "$sign_generated_public" >&2 || return 1
 
     _sign_log_ok "Keypair generation complete!"
     _sign_log_info "Remember to:"
@@ -717,25 +724,33 @@ EOF
     return 0
 }
 
-# Read the inline Minisign public-key token from a regular public-key file.
-# The token is safe to freeze into a release plan and pass to `minisign -P`,
-# avoiding any later dependence on mutable worktree key bytes.
-signing_public_key_token() {
-    local public_key_file="$1"
-    local public_key_token=""
-
+# Validate the entire document before emitting any part of it. A Minisign
+# public record is 42 bytes: "Ed", the 8-byte key ID and the 32-byte public key.
+_signing_read_public_key() {
+    local public_key_file="$1" format="$2"
     if [[ ! -f "$public_key_file" || -L "$public_key_file" ]]; then
         _sign_log_error "Public key must be a regular non-symlink file: $public_key_file"
         return 4
     fi
 
-    public_key_token=$(sed -n '2{s/\r$//;p;}' "$public_key_file") || return 4
-    if [[ ! "$public_key_token" =~ ^[A-Za-z0-9+/]{40,}={0,2}$ ]]; then
-        _sign_log_error "Public key file does not contain a valid Minisign token: $public_key_file"
+    if ! LC_ALL=C awk -v format="$format" '
+        { sub(/\r$/, "") }
+        NR == 1 && /^untrusted comment: / && !/[[:cntrl:]]/ { comment = $0; next }
+        NR == 2 && length($0) == 56 && /^RW[QRST][A-Za-z0-9+\/]+$/ { token = $0; next }
+        { invalid = 1; exit }
+        END {
+            if (invalid || NR != 2 || !length(token)) exit 1
+            if (format == "file") print comment
+            print token
+        }' < "$public_key_file"; then
+        _sign_log_error "Invalid Minisign public key file: $public_key_file"
         return 4
     fi
+}
 
-    printf '%s\n' "$public_key_token"
+# Freeze a validated public token for release plans and minisign -P.
+signing_public_key_token() {
+    _signing_read_public_key "$1" token
 }
 
 # Verify an explicit detached signature with an inline, already-pinned public
@@ -755,7 +770,7 @@ signing_verify_exact() {
         _sign_log_error "Signature must be a regular non-symlink file: $signature"
         return 4
     fi
-    if [[ ! "$public_key_token" =~ ^[A-Za-z0-9+/]{40,}={0,2}$ ]]; then
+    if [[ ! "$public_key_token" =~ ^RW[QRST][A-Za-z0-9+/]{53}$ ]]; then
         _sign_log_error "Invalid inline Minisign public key"
         return 4
     fi
@@ -1157,8 +1172,11 @@ signing_sign_exact() (
         _sign_log_error "Refusing to overwrite existing signature: $signature"
         return 4
     fi
-    if [[ ! "$public_key_token" =~ ^[A-Za-z0-9+/]{40,}={0,2}$ ||
-          -z "$trusted_comment" || "$trusted_comment" == *[[:cntrl:]]* ||
+    if [[ ! "$public_key_token" =~ ^RW[QRST][A-Za-z0-9+/]{53}$ ]]; then
+        _sign_log_error "Invalid inline Minisign public key"
+        return 4
+    fi
+    if [[ -z "$trusted_comment" || "$trusted_comment" == *[[:cntrl:]]* ||
           "$untrusted_comment" == *[[:cntrl:]]* ]]; then
         _sign_log_error "Trusted comment must be one non-empty line"
         return 4
@@ -1265,10 +1283,9 @@ signing_get_public_key() {
     fi
 
     if $oneline; then
-        # Extract just the key line (second line of the file)
-        sed -n '2p' "$SIGNING_PUBLIC_KEY"
+        signing_public_key_token "$SIGNING_PUBLIC_KEY"
     else
-        cat "$SIGNING_PUBLIC_KEY"
+        _signing_read_public_key "$SIGNING_PUBLIC_KEY" file
     fi
 }
 
@@ -1481,6 +1498,6 @@ signing_sign_files() (
 # Export functions for use by other scripts
 export -f signing_require_minisign signing_check signing_init signing_fix_permissions
 export -f signing_sign signing_verify signing_get_public_key signing_sign_batch
-export -f signing_public_key_token signing_verify_exact signing_sign_exact
+export -f _signing_read_public_key signing_public_key_token signing_verify_exact signing_sign_exact
 export -f signing_is_enabled signing_wanted signing_apply_config signing_sign_files
 export -f signing_validate_release_inventory
