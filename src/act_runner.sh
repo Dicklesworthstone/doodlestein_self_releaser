@@ -4911,12 +4911,13 @@ def inspect(data):
         if kind not in (1, 2):  # PT_LOAD, PT_DYNAMIC
             continue
         offset, address, size = (ph[2], ph[3], ph[5]) if wide else (ph[1], ph[2], ph[4])
-        require(offset + size <= len(data), 'truncated program segment')
+        require(not size or offset + size <= len(data), 'truncated program segment')
         if kind == 1:
-            loads.append((address, size, offset))
+            if size:  # A pure BSS segment occupies memory only.
+                loads.append((address, size, offset))
         else:
             require(dynamic is None, 'duplicate dynamic segment')
-            dynamic = (offset, size)
+            dynamic = (offset, address, size)
     require(loads, 'no loadable segment')
     if dynamic is None:
         return  # Static executable.
@@ -4928,7 +4929,8 @@ def inspect(data):
         raise ValueError('dynamic address outside file-backed segments')
 
     dyn = struct.Struct(endian + ('qQ' if wide else 'iI'))
-    offset, size = dynamic
+    offset, address, size = dynamic
+    require(file_offset(address, size) == offset, 'dynamic segment disagrees with its load mapping')
     tags = {}
     STRTAB, STRSZ, VERNEED, VERNEEDNUM = 5, 10, 0x6ffffffe, 0x6fffffff
     for pos in range(offset, offset + size - dyn.size + 1, dyn.size):
@@ -4944,7 +4946,12 @@ def inspect(data):
         return  # No versioned imports.
     require(all(tag in tags for tag in (STRTAB, STRSZ, VERNEED, VERNEEDNUM)),
             'incomplete version metadata')
+    # vna_other indexes share the 15-bit ELF version namespace.
+    remaining = 0x7fff
+    require(0 < tags[VERNEEDNUM] <= remaining, 'invalid version-need count')
     strings = file_offset(tags[STRTAB], tags[STRSZ])
+    strings_end = strings + tags[STRSZ]
+    require(tags[STRSZ] and data[strings_end - 1] == 0, 'unterminated dynamic string table')
     need = tags[VERNEED]
     # First upstream releases shipping each marker. Distributions may
     # backport the loader and marker, which a numeric floor cannot express.
@@ -4958,16 +4965,19 @@ def inspect(data):
     for i in range(tags[VERNEEDNUM]):
         version, count, _, aux, next_need = struct.unpack_from(
             endian + 'HHIII', data, file_offset(need, 16))
-        require(version == 1 and count and aux >= 16, 'invalid version-need record')
+        require(version == 1 and 0 < count <= remaining and aux >= 16, 'invalid version-need record')
+        remaining -= count
         entry = need + aux
         for j in range(count):
             _, flags, _, name, next_aux = struct.unpack_from(
                 endian + 'IHHII', data, file_offset(entry, 16))
             require(name < tags[STRSZ], 'invalid version name offset')
             start = strings + name
-            end = data.find(b'\0', start, strings + tags[STRSZ])
-            require(end != -1, 'unterminated version name')
             if not flags & 2 and data[start:start + 6] == b'GLIBC_':  # VER_FLG_WEAK
+                # Look up only the short ABI labels we can interpret. Other
+                # symbols can share suffixes in an arbitrarily large dynstr.
+                end = data.find(b'\0', start, min(start + 80, strings_end))
+                require(end != -1, 'unrecognized required glibc version')
                 label = data[start:end]
                 if label in abi_versions:
                     required = abi_versions[label]

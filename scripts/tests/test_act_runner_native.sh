@@ -9710,6 +9710,30 @@ test_glibc_version_helpers() {
     else
         log_fail "Truncated ELF passed a configured floor"
     fi
+    write_mock_artifact "$probe" GLIBC_2.34
+    python3 - "$probe" <<'PY'
+import struct
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+original = path.read_bytes()
+dynamic_header = 64 + 56  # Second program header in the ELF64 fixture.
+table = struct.unpack_from('<Q', original, dynamic_header + 8)[0]
+for suffix, field in [('unmapped', dynamic_header + 16), ('empty-count', table + 3 * 16 + 8)]:
+    modified = bytearray(original)
+    struct.pack_into('<Q', modified, field, 0)
+    path.with_suffix('.' + suffix).write_bytes(modified)
+PY
+    local suffix
+    for suffix in unmapped empty-count; do
+        if [[ -s "${probe%.bin}.$suffix" ]] &&
+           ! _act_collected_glibc_within_floor "${probe%.bin}.$suffix" 2.34 2>/dev/null; then
+            log_pass "Inconsistent ELF version metadata blocks collection ($suffix)"
+        else
+            log_fail "Expected an invalid version table to block collection ($suffix)"
+        fi
+    done
 }
 
 # An in-tree output shared with a concurrent same-host target (flagged by the
