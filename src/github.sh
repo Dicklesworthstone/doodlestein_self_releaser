@@ -2448,13 +2448,14 @@ gh_clear_cache() {
 }
 
 # Export functions
+export GH_CACHE_DIR GH_CACHE_TTL
+if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f gh_init_cache gh_check gh_check_token gh_require_auth _gh_resolve_token gh_api
 export -f _gh_api_timeout _gh_check_cli_auth _gh_api_attempt _gh_api_with_gh _gh_api_with_curl
 export -f _gh_api_parse_response
 export -f _gh_response_retention_directory
 export -f _gh_cache_key _gh_get_cache _gh_get_cache_raw _gh_get_etag _gh_set_cache _gh_is_rate_limited
 export -f _gh_log_info _gh_log_debug
-export GH_CACHE_DIR GH_CACHE_TTL
 export -f gh_download_release_asset
 export -f _gh_download_asset_attempt _gh_copy_download_body _gh_publish_download _gh_response_header _gh_retry_pause
 export -f _gh_log_warn _gh_log_error
@@ -2466,3 +2467,4 @@ export -f gh_release_asset_inventory
 export -f gh_compare gh_tags gh_repo
 export -f gh_resolve_tag_sha gh_repository_dispatch
 export -f gh_clear_cache
+fi

@@ -784,6 +784,7 @@ sbom_generate_json() (
     return "$status"
 )
 
+if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f sbom_check sbom_version sbom_generate sbom_generate_project
 export -f _sbom_scan_timeout _sbom_run_scanner
 export -f sbom_generate_artifacts sbom_verify sbom_generate_json
@@ -793,6 +794,7 @@ export -f _sbom_is_metadata _sbom_select_artifacts
 export -f _sbom_snapshot_artifacts _sbom_receipt_shape _sbom_verify_entry
 export -f _sbom_read_selection _sbom_selection_gate
 export -f _sbom_publish_record _sbom_verify_manifest _sbom_artifacts sbom_verify_artifacts
+fi
 
 # Standalone module entry points expose the same release-set engines used by
 # the public dsr sbom CLI, without its global options or JSON envelope.

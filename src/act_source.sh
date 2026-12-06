@@ -560,4 +560,6 @@ except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError, subpr
 PY
 }
 
+if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f _act_source_load_git act_source_plan act_source_materialize act_source_verify _act_source_python
+fi

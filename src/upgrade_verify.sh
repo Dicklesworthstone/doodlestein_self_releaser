@@ -959,7 +959,9 @@ _upgrade_build_tool() (
 )
 
 # Export functions
+if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f upgrade_verify_tool upgrade_verify_all upgrade_verify_json
 export -f _upgrade_command_cancelled _upgrade_check_succeeded _upgrade_extract_latest_version _upgrade_check_args _upgrade_has_explicit_check_args
 export -f _upgrade_tool_binary_name _upgrade_find_repo_dir _upgrade_build_tool _upgrade_source_cargo_arguments
 export -f _upgrade_build_bun_tool
+fi

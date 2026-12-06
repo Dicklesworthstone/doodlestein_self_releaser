@@ -340,9 +340,11 @@ log_get_run_id() {
 }
 
 # Export functions and variables
+if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f log_init log_error log_warn log_info log_debug log_ok log_timed
 export -f log_set_level_from_flags log_set_command log_set_tool log_set_host
 export -f log_clear_context log_get_file log_get_run_id log_session_finished
 export -f _log _should_log _json_escape _json_escape_var _get_ms_timestamp _get_monotonic_ms
+fi
 export DSR_RUN_ID LOG_LEVEL LOG_FILE _DSR_MS_TIMESTAMP_METHOD
 export DSR_CURRENT_CMD DSR_CURRENT_TOOL DSR_CURRENT_HOST

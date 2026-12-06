@@ -23444,6 +23444,7 @@ act_generate_manifest() {
 }
 
 # Export functions for use by other scripts
+if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f act_check_prereqs act_check act_version_is_supported act_list_jobs act_get_runner act_can_run
 export -f act_run_workflow act_collect_artifacts act_analyze_workflow act_cleanup
 export -f _act_load_source_layout _act_source_plan_for_tool _act_validate_workflow_source_result
@@ -23473,3 +23474,4 @@ export -f _act_backend_result_json _act_artifact_transfer_interrupted _act_nativ
 export -f _act_interrupted_backend_result
 export -f _act_build_orchestration_target _act_run_target_worker
 export -f act_sync_sources
+fi

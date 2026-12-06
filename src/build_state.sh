@@ -2120,6 +2120,7 @@ build_state_exec_with_retry() (
 )
 
 # Export functions
+if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f build_state_init build_lock_acquire build_lock_release build_lock_check build_lock_info
 export -f build_state_create build_state_get build_state_update_status build_state_update_host
 export -f build_state_update_target build_state_set_context build_state_validate_repo_config
@@ -2133,3 +2134,4 @@ export -f build_retry_with_backoff build_state_record_retry build_state_get_retr
 export -f build_state_reset_retries build_state_can_retry build_state_resume
 export -f build_state_completed_targets build_state_failed_targets build_state_pending_targets
 export -f build_state_exec_with_retry
+fi

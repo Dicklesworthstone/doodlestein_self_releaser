@@ -497,8 +497,10 @@ secrets_get_gh_source() {
 }
 
 # Export functions
+if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f secrets_init secrets_redact secrets_redact_json secrets_mask
 export -f secrets_get_gh_token secrets_run_gh secrets_has_gh_token secrets_validate_gh_scopes
 export -f secrets_check_gh_auth secrets_get_slack_webhook secrets_has_slack_webhook
 export -f secrets_get_discord_webhook secrets_validate_for secrets_doctor_summary
 export -f secrets_get_gh_source
+fi

@@ -1454,7 +1454,9 @@ PY
 # Exports
 # ============================================================================
 
+if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f checksum_manifest_normalize checksum_generate checksum_verify checksum_sync checksum_sync_json
+fi
 
 # Standalone entry point as well as a sourceable module. No release or remote
 # mutation occurs merely by sourcing this file.

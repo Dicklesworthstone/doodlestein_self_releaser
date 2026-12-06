@@ -695,12 +695,14 @@ sbom_publish_artifacts() (
          sbom_upload_attempts:$attempts,manifest_upload_attempted:$manifest,verification:$verification}'
 )
 
+if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f sbom_publish_artifacts _sbr_stage_publication _sbr_check_local_publication
 export -f _sbr_inventory_compatible _sbr_publication_gate _sbr_preflight_publication _sbr_upload_document
 export -f sbom_verify_release _sbr_require _sbr_run _sbr_api _sbr_release_for_tag
 export -f _sbr_context _sbr_inventory _sbr_named_asset _sbr_payload_names
 export -f _sbr_asset_digest _sbr_download _sbr_verify_payloads _sbr_verify_documents _sbr_verify_remote
 export -f _sbr_inventory_sha256
+fi
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     set -uo pipefail

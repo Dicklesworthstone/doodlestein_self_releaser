@@ -703,6 +703,8 @@ version_tag_all() {
 }
 
 # Export functions
+if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f version_detect version_needs_tag version_create_tag version_info_json version_tag_all
 export -f _version_detect_by_language _version_from_cargo_toml _version_from_go
 export -f _version_from_package_json _version_from_pyproject _version_toml_metadata
+fi

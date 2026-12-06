@@ -392,4 +392,6 @@ notify_validate_methods() {
   return 0
 }
 
+if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f notify_event notify_should_send notify_mark_sent
+fi

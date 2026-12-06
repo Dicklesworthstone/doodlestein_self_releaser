@@ -898,4 +898,6 @@ EOF
 }
 
 # Export functions
+if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f qg_get_checks qg_run_checks 2>/dev/null || true
+fi

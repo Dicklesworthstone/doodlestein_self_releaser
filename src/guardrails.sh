@@ -807,6 +807,7 @@ dsr_native_rch_environment_policy() {
     return 0
 }
 
+if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f require_bash_4
 export -f resolve_path resolve_path_or_default
 export -f safe_rm safe_rm_allow _is_safe_path
@@ -818,5 +819,6 @@ export -f dsr_lock_available dsr_lock_fd
 export -f _gh_operation_interrupted
 export -f run_with_timeout _dsr_run_with_timeout
 export -f _dsr_timeout_group _dsr_timeout_watchdog
+fi
 
 export EXIT_SUCCESS EXIT_DEPENDENCY_ERROR EXIT_INVALID_ARGS

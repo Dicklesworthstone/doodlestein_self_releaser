@@ -1279,6 +1279,7 @@ docker_command() {
     esac
 }
 
+if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f docker_check docker_check_buildx docker_check_cosign docker_version
 export -f docker_setup_buildx docker_setup docker_command docker_check_ghcr_auth docker_login_ghcr
 export -f docker_is_containerized docker_find_dockerfile docker_build docker_sign
@@ -1291,6 +1292,7 @@ export -f _dk_platforms _dk_hash _dk_build_plan _dk_build_execute _dk_spdx_valid
 export -f _dk_fetch_manifest _dk_registry_inventory _dk_verify_policy _dk_verify_signature
 export -f _dk_verify_attestation _dk_prepare_sboms _dk_publish_sboms _dk_evidence_command
 export -f docker_verify_release _dk_check_tags
+fi
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     set -uo pipefail

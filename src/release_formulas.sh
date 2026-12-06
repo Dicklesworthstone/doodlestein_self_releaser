@@ -1057,7 +1057,9 @@ HELP
     return "$exit_code"
 )
 
+if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f cmd_release_formulas
+fi
 
 # This release-command module is loaded after dsr defines its handlers and
 # before main dispatches them. Preserve the authoritative metadata/strict

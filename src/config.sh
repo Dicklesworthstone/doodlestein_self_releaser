@@ -2887,6 +2887,8 @@ config_get_host_for_platform() {
 }
 
 # Export functions for use by other scripts
+export _CFG_RED _CFG_GREEN _CFG_YELLOW _CFG_BLUE _CFG_NC
+if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f config_init config_load config_get config_set config_validate config_show
 export -f _config_init_error _config_init_path _config_init_stat _config_init_apply
 export -f _config_init_original_unchanged _config_init_candidate_unchanged
@@ -2898,7 +2900,6 @@ export -f _config_document_entries
 export -f _config_source_recipe_validate_json config_source_recipe_json config_source_registry_check
 export -f _config_source_registry_validate_json
 export -f _cfg_log_info _cfg_log_ok _cfg_log_warn _cfg_log_error
-export _CFG_RED _CFG_GREEN _CFG_YELLOW _CFG_BLUE _CFG_NC
 export -f config_get_host config_get_tool config_list_hosts config_list_tools
 export -f config_get_host_for_platform
 export -f config_get_tool_field config_get_install_script_compat config_get_install_script_path
@@ -2911,3 +2912,4 @@ export -f config_get_linux_libc_fallback
 export -f config_get_release_contract_json config_validate_release_contract config_validate_targets
 export -f config_get_release_contract_targets_json config_get_release_contract_target_key
 export -f config_get_release_source_dependencies_json
+fi

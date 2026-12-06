@@ -55,6 +55,17 @@ SCRIPT_DIR="${_dsr_source%/*}"
 SCRIPT_DIR="$(cd "$SCRIPT_DIR" && pwd)"
 unset _dsr_source
 
+# Keep module functions out of this process's environment. A module exports its
+# functions for library callers that run them in a fresh Bash child, but this
+# CLI runs them in-process or in subshells, which need no export, and a child
+# that calls a module sources it (see _watch_notify_event). Exported, the ~450
+# functions loaded by `dsr build` (about 1 MB) would travel with every exec and
+# leave almost nothing of macOS's 1 MiB limit for arguments plus environment
+# (ARG_MAX); a child's exec then fails with E2BIG. The marker itself is never
+# exported, so children that source a module keep the library behavior.
+_DSR_CLI_PRIVATE_FUNCTIONS=true
+export -n _DSR_CLI_PRIVATE_FUNCTIONS
+
 # Source guardrails first for Bash version check
 source "$SCRIPT_DIR/src/guardrails.sh"
 
@@ -3195,9 +3206,20 @@ _watch_terminal_retry_runs() {
             # This helper runs in the actual watcher shell in daemon mode.
             # Its trap must own the probe controller while the adapter waits
             # for credentials, transport, retries or an inner request deadline.
+            # Like the notification child, it loads the adapter itself: this
+            # CLI does not export module functions.
             BASH_ENV='' ENV='' GH_MAX_RETRIES="$GH_MAX_RETRIES" GH_RETRY_DELAY="$GH_RETRY_DELAY" \
-                _watch_daemon_probe "$request_output" 0 bash -c 'gh_api "$@"' \
-                    dsr-watch-recovery "repos/$repo/actions/runs/$run_id" --no-cache || observed_status=$?
+                DSR_CONFIG_DIR="$DSR_CONFIG_DIR" DSR_CONFIG_FILE="$DSR_CONFIG_FILE" \
+                DSR_STATE_DIR="$DSR_STATE_DIR" DSR_CACHE_DIR="$DSR_CACHE_DIR" \
+                DSR_REPOS_FILE="$DSR_REPOS_FILE" DSR_HOSTS_FILE="$DSR_HOSTS_FILE" \
+                _watch_daemon_probe "$request_output" 0 bash -c '
+                module_dir=$1
+                shift
+                for module in guardrails logging config secrets github; do
+                    source "$module_dir/$module.sh" || exit 3
+                done
+                gh_api "$@"
+            ' dsr-watch-recovery "$SCRIPT_DIR/src" "repos/$repo/actions/runs/$run_id" --no-cache || observed_status=$?
             observed=$(cat -- "$request_output") || { rm -f -- "$request_output"; return 4; }
             rm -f -- "$request_output"
         else

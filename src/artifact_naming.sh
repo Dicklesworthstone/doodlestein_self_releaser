@@ -1262,9 +1262,11 @@ artifact_naming_installer_expected_name() {
 }
 
 # Export functions
+if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f artifact_naming_parse_install_script artifact_naming_parse_workflow artifact_naming_parse_goreleaser
 export -f artifact_naming_installer_expected_name
 export -f artifact_naming_generate_dual artifact_naming_validate
 export -f artifact_naming_substitute
 export -f artifact_naming_get_compat_pattern artifact_naming_get_versioned_pattern artifact_naming_generate_dual_for_tool
 export -f artifact_naming_generate_dual_for_variant artifact_naming_artifact_variant
+fi

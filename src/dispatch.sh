@@ -800,11 +800,13 @@ dispatch_release_json() (
     return "$rc"
 )
 
+if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f _dp_log_error _dp_log_info _dp_repo _dp_int _dp_transport_stopped _dp_auth_cancelled _dp_body _dp_resolve_token _dp_get_token
 export -f _dp_config _dp_http _dp_header _dp_result _dp_blocked_result _dp_deliver _dp_repos
 export -f _dp_digest_text _dp_state_hash _dp_release_plan _dp_outbox_identity _dp_state_valid _dp_state_write
 export -f _dp_outbox_summary _dp_release_outbox
 export -f dispatch_check_auth dispatch_event dispatch_batch dispatch_release dispatch_release_json
+fi
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     set -uo pipefail

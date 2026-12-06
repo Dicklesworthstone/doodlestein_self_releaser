@@ -2242,5 +2242,7 @@ host_health_is_ready() {
 }
 
 # Export functions for use by other scripts
+if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f host_health_check host_health_check_all host_health_get_healthy_hosts
 export -f host_health_is_ready host_health_clear_cache
+fi

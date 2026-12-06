@@ -665,5 +665,7 @@ upgrade_verify_release_report() {
     return "$status"
 }
 
+if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f upgrade_verify_hosts upgrade_verify_hosts_plan upgrade_verify_release_report
+fi
 

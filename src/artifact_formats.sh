@@ -408,4 +408,6 @@ PY
 artifact_format_validate_json() { _artifact_format_validate json "$@"; }
 artifact_format_validate_msi() { _artifact_format_validate msi "$@"; }
 
+if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f _artifact_format_validate artifact_format_validate_json artifact_format_validate_msi
+fi

@@ -719,8 +719,10 @@ slsa_main() {
     esac
 }
 
+if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f slsa_generate slsa_generate_batch slsa_verify slsa_generate_json
 export -f slsa_generate_manifest slsa_verify_release
+fi
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     set -uo pipefail
     slsa_main "$@"

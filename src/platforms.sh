@@ -58,4 +58,6 @@ dsr_platform_validate_targets_json() {
     return 4
 }
 
+if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f dsr_platform_list dsr_platform_pattern dsr_platform_is_supported dsr_platform_validate_targets_json
+fi

@@ -1009,6 +1009,7 @@ PS
 }
 
 # Export functions
+if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f git_ops_is_repo git_ops_validate_build_dir
 export -f git_ops_resolve_ref git_ops_version_to_tag
 export -f git_ops_is_dirty git_ops_has_untracked git_ops_dirty_status
@@ -1023,3 +1024,4 @@ export -f git_ops_export_build_context git_ops_restore_build_context git_ops_bui
 export -f git_ops_verify_build_context
 export -f _git_ops_validate_build_context_source
 export -f _git_ops_build_source_config _git_ops_build_line_endings
+fi

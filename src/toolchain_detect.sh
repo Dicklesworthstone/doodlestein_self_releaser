@@ -1163,6 +1163,8 @@ toolchain_status() {
 }
 
 # Export functions
+if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f toolchain_detect toolchain_detect_all toolchain_ensure toolchain_install toolchain_status
 export -f toolchain_detect_rust toolchain_detect_go toolchain_detect_bun toolchain_detect_node
 export -f toolchain_bootstrap
+fi

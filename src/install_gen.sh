@@ -4967,5 +4967,7 @@ install_gen_validate() {
 }
 
 # Export functions
+if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f install_gen_create install_gen_all install_gen_validate
 export -f install_gen_create_powershell install_gen_validate_powershell
+fi

@@ -710,6 +710,8 @@ selector_queue_status() {
 }
 
 # Export functions
+if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f selector_init selector_get_limit selector_get_usage selector_has_capacity
 export -f selector_acquire_slot selector_release_slot
 export -f selector_get_candidates selector_choose_host selector_queue_status
+fi

@@ -1508,8 +1508,10 @@ signing_sign_files() (
 )
 
 # Export functions for use by other scripts
+if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f signing_require_minisign signing_check signing_init signing_fix_permissions
 export -f signing_sign signing_verify signing_get_public_key signing_sign_batch
 export -f _signing_read_public_key signing_public_key_token signing_verify_exact signing_sign_exact
 export -f signing_is_enabled signing_wanted signing_apply_config signing_sign_files
 export -f signing_validate_release_inventory
+fi
