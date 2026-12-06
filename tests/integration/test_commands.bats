@@ -1482,6 +1482,11 @@ case "$1" in
             legacy-unconfirmed-release) receipt=$(jq '.details |= (.phase="release" |
                 .error="Release visibility or prerelease mode differs from the requested result")' <<< "$receipt") ;;
             build-only) receipt=$(jq '.details.build_only=true' <<< "$receipt") ;;
+            large-host-report)
+                receipt=$(jq '.details.upgrade_verification |=
+                    (.checks[0] as $check | .checks = [range(64) | ("host" + tostring) as $host |
+                        $check + {host:$host,observed_hostname:$host,output:("x" * 3072)}] |
+                     .summary.passed = 64)' <<< "$receipt") || exit 99 ;;
             post-publication-error) receipt=$(jq '.details |= (.phase="lock" | .phases.release="success" |
                 .release={repo,tag:.version,id:9,draft:.draft_requested,prerelease})' <<< "$receipt") ;;
             valid) ;;
@@ -2773,6 +2778,25 @@ _watch_refuse_completion_receipt() {
 
 @test "watch completion receipt refuses a build-only result" {
     _watch_refuse_completion_receipt build-only
+}
+
+@test "watch retains a full host verification report larger than one process argument" {
+    harness_create_config
+    _watch_configure_ntm
+    local inventory attempt result journal="$DSR_STATE_DIR/triggered.json"
+    inventory=$(_watch_run_json)
+    DSR_WATCH_FIXTURE_RECEIPT=large-host-report run _routing_watch "$inventory" --auto-fallback --verify-upgrade-all-hosts
+    assert_equal 0 "$status"
+    _watch_completed
+    attempt=$(jq -er '.attempts."12345".attempt_id' "$journal")
+    result="$DSR_STATE_DIR/watch-attempts/$attempt/result.json"
+    [[ "$(jq -c '.details.upgrade_verification' "$result" | wc -c)" -gt 131072 ]]
+    run _routing_watch "$inventory" --auto-fallback --verify-upgrade-all-hosts
+    assert_equal 0 "$status"
+    jq -e --slurpfile result "$result" '.attempts."12345" |
+        .status == "succeeded" and .result_status == "valid" and
+        .upgrade_verification == $result[0].details.upgrade_verification' "$journal"
+    assert_equal 1 "$(wc -l < "$TEST_TMPDIR/fallback.starts" | tr -d ' ')"
 }
 
 @test "watch completion receipt does not retry post-publication cleanup failure" {

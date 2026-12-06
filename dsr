@@ -2518,7 +2518,7 @@ _watch_fallback_result_evidence() (
     [[ -f "$path" && ! -L "$path" ]] || return 4
     after=$(_release_sha256 "$path") || return 4
     [[ "$after" == "$before" ]] || return 4
-    jq -nc --arg sha "$before" --argjson facts "$facts" '$facts + {sha256:$sha}'
+    jq -c --arg sha "$before" '. + {sha256:$sha}' <<< "$facts"
 )
 
 # Older journals could label an unreported child failure as retryable. A saved
@@ -2529,7 +2529,8 @@ _watch_retry_result_verified() (
     jq -e '.status == "failed" and .result_status == "valid"' <<< "$record" >/dev/null || return 1
     directory="$_WATCH_STATE_DIR/watch-attempts/$(jq -r '.attempt_id' <<< "$record")"
     [[ -f "$directory/completion.json" && ! -L "$directory/completion.json" ]] || return 1
-    receipt=$(jq -ces --arg run "$run_id" --argjson record "$record" '
+    receipt=$(jq -ces --arg run "$run_id" --slurpfile records /dev/fd/3 '
+        $records[0] as $record |
         if length == 1 and (.[0] | type == "object" and
             .run_id == $run and .attempt_id == $record.attempt_id and .attempt == $record.attempt and
             .exit_code == $record.exit_code and .finished_epoch == $record.finished_epoch and
@@ -2537,7 +2538,7 @@ _watch_retry_result_verified() (
             .result_status == "valid" and
             (.result_sha256 | type == "string" and test("^[0-9a-f]{64}$")))
         then .[0] else error("unbound retry completion") end
-    ' "$directory/completion.json" 2>/dev/null) || return 1
+    ' "$directory/completion.json" 3<<< "$record" 2>/dev/null) || return 1
     rc=$(jq -r .exit_code <<< "$receipt") || return 1
     _watch_interrupted_exit "$rc" && return 1
     identity=$(jq -c --arg run "$run_id" --arg output "$_WATCH_STATE_DIR/watch-artifacts/$run_id" '
@@ -2627,7 +2628,8 @@ _watch_reconcile_attempts() {
             fi
             state=$(jq -c --arg id "$run_id" --arg outcome "$outcome" \
                 --arg error "$result_error" --argjson valid "$result_valid" \
-                --argjson receipt "$receipt" --argjson delay "$delay" --argjson evidence "${result_evidence:-null}" '
+                --slurpfile receipts /dev/fd/3 --argjson delay "$delay" --slurpfile reports /dev/fd/4 '
+                $receipts[0] as $receipt | $reports[0] as $evidence |
                 .attempts[$id] += ({status:$outcome,
                     exit_code:$receipt.exit_code, finished_epoch:$receipt.finished_epoch,
                     result_status:(if $valid then "valid" else "invalid" end),
@@ -2638,7 +2640,7 @@ _watch_reconcile_attempts() {
                     + (if $outcome == "blocked" then
                         {error:$error}
                        else {} end))
-            ' <<< "$state") || return 4
+            ' <<< "$state" 3<<< "$receipt" 4<<< "${result_evidence:-null}") || return 4
             updated=true
             if [[ "$outcome" == succeeded ]]; then
                 log_ok "Fallback for run $run_id completed (attempt $attempt)"
@@ -3211,14 +3213,15 @@ _watch_terminal_retry_runs() {
             log_warn "Cannot verify upstream run $run_id; retaining its fallback candidate for a later check"
             continue
         fi
-        if ! jq -es --arg run "$run_id" --argjson record "$record" '
+        if ! jq -es --arg run "$run_id" --slurpfile records /dev/fd/3 '
+            $records[0] as $record |
             length == 1 and (.[0] | type == "object" and
                 (.id | type == "number" and floor == . and . > 0 and . <= 9007199254740991) and
                 (.id | tostring) == $run and .repository.full_name == $record.repo and
                 .head_branch == $record.version and .head_sha == $record.head_sha and
                 (.status | type == "string") and
                 (.conclusion | type == "null" or type == "string"))
-        ' <<< "$observed" >/dev/null 2>&1; then
+        ' <<< "$observed" 3<<< "$record" >/dev/null 2>&1; then
             log_warn "Upstream identity is missing or changed for run $run_id; automatic retry withheld"
             continue
         fi
@@ -3235,25 +3238,27 @@ _watch_terminal_retry_runs() {
             if [[ "$pending" == true ]] && jq -e '.status == "completed" and
                     (.conclusion | IN("success", "cancelled"))' <<< "$observed" >/dev/null; then
                 conclusion=$(jq -r .conclusion <<< "$observed") || return 4
-                jq -nc --arg run "$run_id" --argjson record "$record" --arg conclusion "$conclusion" \
+                jq -c --arg run "$run_id" --arg conclusion "$conclusion" \
                     --slurpfile observed /dev/fd/3 '
+                    . as $record |
                     {run_id:$run,tool:$record.tool,repo:$record.repo,head_branch:$record.version,
                      head_sha:$record.head_sha,retry_reason:"upstream_resolved",upstream_conclusion:$conclusion,
                      run_attempt:$observed[0].run_attempt,workflow_id:$observed[0].workflow_id,
-                     workflow_path:$observed[0].path,event:$observed[0].event}' 3<<< "$observed" || return 4
+                     workflow_path:$observed[0].path,event:$observed[0].event}' <<< "$record" 3<<< "$observed" || return 4
             else
                 log_debug "Run $run_id is not a completed upstream failure; retaining its fallback candidate"
             fi
             continue
         fi
         conclusion=$(jq -r .conclusion <<< "$observed") || return 4
-        jq -nc --arg run "$run_id" --argjson record "$record" --arg conclusion "$conclusion" \
+        jq -c --arg run "$run_id" --arg conclusion "$conclusion" \
             --slurpfile observed /dev/fd/3 '
+            . as $record |
             {run_id:$run,tool:$record.tool,repo:$record.repo,head_branch:$record.version,
              head_sha:$record.head_sha,retry_reason:"upstream_failure",upstream_conclusion:$conclusion,
              run_attempt:$observed[0].run_attempt,workflow_id:$observed[0].workflow_id,
              workflow_path:$observed[0].path,event:$observed[0].event}' \
-            3<<< "$observed" || return 4
+            <<< "$record" 3<<< "$observed" || return 4
     done <<< "$candidates"
 }
 
