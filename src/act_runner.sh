@@ -4879,19 +4879,118 @@ fi
 DSR_TOOL_PYTHON_SH
 }
 
-# Highest NUL-delimited GLIBC_x.y[.z] version-string token in <file>. Version
-# needs in an ELF live in .dynstr as exact NUL-terminated tokens, so a NUL to
-# newline conversion plus a whole-line match reads them portably (no objdump
-# on macOS dispatchers) without matching prose that merely mentions a
-# version. Prints nothing for static (musl) or non-glibc binaries.
+# Read the same version-need records as the ELF loader. A program may embed
+# unrelated GLIBC_* strings in its data and may ship without section headers.
+# Use Python so a macOS controller can check a Linux release too.
 _act_max_glibc_version() {
-    local file="${1:-}"
-    [[ -f "$file" ]] || return 1
-    LC_ALL=C tr '\0' '\n' < "$file" 2>/dev/null | \
-        LC_ALL=C grep -E '^GLIBC_[0-9]+(\.[0-9]+){1,2}$' | \
-        sed 's/^GLIBC_//' | \
-        awk -F. '{ printf "%d %d %d %s\n", $1, $2, ($3 == "" ? 0 : $3), $0 }' | \
-        sort -k1,1n -k2,2n -k3,3n | tail -1 | awk '{ print $4 }'
+    python3 -I - "$1" <<'PY'
+import mmap
+import re
+import struct
+import sys
+
+def inspect(data):
+    def require(condition, message):
+        if not condition:
+            raise ValueError(message)
+
+    require(data[:4] == b'\x7fELF' and data[4:5] in (b'\x01', b'\x02')
+            and data[5:6] in (b'\x01', b'\x02'), 'invalid ELF identification')
+    endian = '<' if data[5] == 1 else '>'
+    wide = data[4] == 2
+    header = struct.unpack_from(endian + ('HHIQQQIHHHHHH' if wide else 'HHIIIIIHHHHHH'), data, 16)
+    phoff, phsize, phnum = header[4], header[8], header[9]
+    phdr = struct.Struct(endian + ('IIQQQQQQ' if wide else 'IIIIIIII'))
+    require(phnum and phsize >= phdr.size and phoff + phnum * phsize <= len(data),
+            'invalid program header table')
+    loads = []
+    dynamic = None
+    for i in range(phnum):
+        ph = phdr.unpack_from(data, phoff + i * phsize)
+        kind = ph[0]
+        if kind not in (1, 2):  # PT_LOAD, PT_DYNAMIC
+            continue
+        offset, address, size = (ph[2], ph[3], ph[5]) if wide else (ph[1], ph[2], ph[4])
+        require(offset + size <= len(data), 'truncated program segment')
+        if kind == 1:
+            loads.append((address, size, offset))
+        else:
+            require(dynamic is None, 'duplicate dynamic segment')
+            dynamic = (offset, size)
+    require(loads, 'no loadable segment')
+    if dynamic is None:
+        return  # Static executable.
+
+    def file_offset(address, size):
+        for base, length, offset in loads:
+            if base <= address and address + size <= base + length:
+                return offset + address - base
+        raise ValueError('dynamic address outside file-backed segments')
+
+    dyn = struct.Struct(endian + ('qQ' if wide else 'iI'))
+    offset, size = dynamic
+    tags = {}
+    STRTAB, STRSZ, VERNEED, VERNEEDNUM = 5, 10, 0x6ffffffe, 0x6fffffff
+    for pos in range(offset, offset + size - dyn.size + 1, dyn.size):
+        tag, value = dyn.unpack_from(data, pos)
+        if tag == 0:
+            break
+        if tag in (STRTAB, STRSZ, VERNEED, VERNEEDNUM):
+            require(tag not in tags, 'duplicate dynamic version metadata')
+            tags[tag] = value
+    else:
+        raise ValueError('unterminated dynamic table')
+    if VERNEED not in tags and VERNEEDNUM not in tags:
+        return  # No versioned imports.
+    require(all(tag in tags for tag in (STRTAB, STRSZ, VERNEED, VERNEEDNUM)),
+            'incomplete version metadata')
+    strings = file_offset(tags[STRTAB], tags[STRSZ])
+    need = tags[VERNEED]
+    # First upstream releases shipping each marker. Distributions may
+    # backport the loader and marker, which a numeric floor cannot express.
+    abi_versions = {
+        b'GLIBC_ABI_DT_RELR': (2, 36),
+        b'GLIBC_ABI_DT_X86_64_PLT': (2, 43),
+        b'GLIBC_ABI_GNU_TLS': (2, 43),
+        b'GLIBC_ABI_GNU2_TLS': (2, 43),
+    }
+    maximum = ()
+    for i in range(tags[VERNEEDNUM]):
+        version, count, _, aux, next_need = struct.unpack_from(
+            endian + 'HHIII', data, file_offset(need, 16))
+        require(version == 1 and count and aux >= 16, 'invalid version-need record')
+        entry = need + aux
+        for j in range(count):
+            _, flags, _, name, next_aux = struct.unpack_from(
+                endian + 'IHHII', data, file_offset(entry, 16))
+            require(name < tags[STRSZ], 'invalid version name offset')
+            start = strings + name
+            end = data.find(b'\0', start, strings + tags[STRSZ])
+            require(end != -1, 'unterminated version name')
+            if not flags & 2 and data[start:start + 6] == b'GLIBC_':  # VER_FLG_WEAK
+                label = data[start:end]
+                if label in abi_versions:
+                    required = abi_versions[label]
+                else:
+                    match = re.fullmatch(rb'GLIBC_([0-9]+(?:\.[0-9]+){1,2})', label)
+                    require(match, 'unrecognized required glibc version: %r' % label[:80])
+                    required = tuple(map(int, match[1].split(b'.')))
+                maximum = max(maximum, required)
+            require(next_aux >= 16 if j + 1 < count else next_aux == 0,
+                    'invalid auxiliary version chain')
+            entry += next_aux
+        require(next_need >= 16 if i + 1 < tags[VERNEEDNUM] else next_need == 0,
+                'invalid version-need chain')
+        need += next_need
+    if maximum:
+        print('.'.join(map(str, maximum)))
+
+try:
+    with open(sys.argv[1], 'rb') as source, mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        inspect(data)
+except (OSError, ValueError, struct.error) as error:
+    sys.exit('Cannot read ELF glibc requirements: %s' % error)
+PY
 }
 
 # _act_glibc_version_le <a> <b>: numeric dotted-version comparison, a <= b.
@@ -4947,7 +5046,10 @@ _act_collected_glibc_within_floor() {
     [[ -n "$glibc_floor" ]] || return 0
 
     local max_glibc
-    max_glibc=$(_act_max_glibc_version "$path" || true)
+    if ! max_glibc=$(_act_max_glibc_version "$path"); then
+        _log_error "Cannot verify the glibc floor $glibc_floor for collected artifact: $path"
+        return 1
+    fi
     if [[ -n "$max_glibc" ]] && ! _act_glibc_version_le "$max_glibc" "$glibc_floor"; then
         _log_error "Collected artifact needs GLIBC_$max_glibc, above the glibc floor $glibc_floor: $path. Refusing to ship a binary that will not start on older distributions. A plain \`cargo build\` is routed through \`cargo zigbuild --target <triple>.$glibc_floor\` automatically; a build_cmd or cross linker that owns its toolchain must honor the floor itself. Set linux_glibc_floor: native in the repo config only to accept the build host's glibc deliberately."
         return 1

@@ -4928,11 +4928,39 @@ write_mock_artifact() {
         macho-amd64)
             { printf '\317\372\355\376\007\000\000\001'; head -c 4 /dev/zero; printf '\002\000\000\000'; head -c 16 /dev/zero; } > "$dest"
             ;;
-        elf-amd64)
-            { printf '\177ELF\002\001\001'; head -c 9 /dev/zero; printf '\002\000\076\000\001\000\000\000\000\020\000\000\000\000\000\000'; head -c 32 /dev/zero; } > "$dest"
-            ;;
-        elf-arm64)
-            { printf '\177ELF\002\001\001'; head -c 9 /dev/zero; printf '\002\000\267\000\001\000\000\000\000\020\000\000\000\000\000\000'; head -c 32 /dev/zero; } > "$dest"
+        elf-amd64|elf-arm64)
+            # A sectionless ELF with an optional version-need chain for libc.
+            python3 - "$dest" "$kind" "${@:2}" <<'PY' || return 1
+import struct
+import sys
+from pathlib import Path
+
+dest, kind, *versions = sys.argv[1:]
+base = 0x400000
+phnum = 2 if versions else 1
+dynamic_offset = 64 + phnum * 56
+body = b''
+if versions:
+    strings = bytearray(b'\0libc.so.6\0')
+    aux = bytearray()
+    for i, version in enumerate(versions):
+        aux += struct.pack('<IHHII', 0, 0, i + 2, len(strings), 16 if i + 1 < len(versions) else 0)
+        strings += version.encode('ascii') + b'\0'
+    string_offset = dynamic_offset + 5 * 16
+    needs_offset = string_offset + len(strings)
+    tags = [(5, base + string_offset), (10, len(strings)), (0x6ffffffe, base + needs_offset),
+            (0x6fffffff, 1), (0, 0)]
+    body = (b''.join(struct.pack('<qQ', *tag) for tag in tags) + strings
+            + struct.pack('<HHIII', 1, len(versions), 1, 16, 0) + aux)
+size = dynamic_offset + len(body)
+ident = b'\x7fELF\x02\x01\x01' + b'\0' * 9
+machine = 62 if kind == 'elf-amd64' else 183
+header = struct.pack('<16sHHIQQQIHHHHHH', ident, 2, machine, 1, base, 64, 0, 0, 64, 56, phnum, 0, 0, 0)
+load = struct.pack('<IIQQQQQQ', 1, 5, 0, base, base, size, size, 4096)
+dynamic = (struct.pack('<IIQQQQQQ', 2, 4, dynamic_offset, base + dynamic_offset,
+                       base + dynamic_offset, 5 * 16, 5 * 16, 8) if versions else b'')
+Path(dest).write_bytes(header + load + dynamic + body)
+PY
             ;;
         pe-amd64)
             { printf 'MZ'; head -c 58 /dev/zero; printf '\100\000\000\000PE\000\000\144\206'; head -c 16 /dev/zero; printf '\002\000\013\002'; head -c 6 /dev/zero; } > "$dest"
@@ -9630,7 +9658,9 @@ test_collection_rejects_wrong_arch() {
 test_glibc_version_helpers() {
     log_test "glibc helpers: max version extraction and comparison"
     local probe="$MOCK_DIR/glibc-probe.bin"
-    printf 'junkGLIBC_9.9junk\0GLIBC_2.17\0GLIBC_2.2.5\0GLIBC_2.34\0GLIBC_PRIVATE\0GLIBC_ABI_DT_RELR\0' > "$probe"
+    local MOCK_ARTIFACT_KIND=elf-amd64
+    write_mock_artifact "$probe" GLIBC_2.17 GLIBC_2.2.5 GLIBC_2.34
+    printf '\0GLIBC_99.9\0GLIBC_ABI_DT_RELR\0' >> "$probe"
 
     local max_version
     max_version=$(_act_max_glibc_version "$probe")
@@ -9641,9 +9671,44 @@ test_glibc_version_helpers() {
        ! _act_glibc_version_le "2.34" "2.28" && \
        ! _act_glibc_version_le "2.2.5" "2.2" && \
        _act_glibc_version_le "2.2.5" "2.3"; then
-        log_pass "NUL-token scan finds 2.34 and ordering is numeric"
+        log_pass "Versioned imports set the floor and unrelated data is ignored"
     else
         log_fail "glibc helpers misbehaved: max=$max_version"
+    fi
+    write_mock_artifact "$probe" GLIBC_2.34 GLIBC_ABI_DT_RELR
+    if ! _act_collected_glibc_within_floor "$probe" 2.35 2>/dev/null &&
+       _act_collected_glibc_within_floor "$probe" 2.36; then
+        log_pass "Packed relative relocation imports require glibc 2.36"
+    else
+        log_fail "GLIBC_ABI_DT_RELR must impose a 2.36 floor"
+    fi
+    write_mock_artifact "$probe" GLIBC_ABI_GNU2_TLS GLIBC_ABI_DT_X86_64_PLT
+    if ! _act_collected_glibc_within_floor "$probe" 2.42 2>/dev/null &&
+       _act_collected_glibc_within_floor "$probe" 2.43; then
+        log_pass "x86 ABI markers require a release providing the version tags"
+    else
+        log_fail "x86 ABI markers must impose a 2.43 floor"
+    fi
+    write_mock_artifact "$probe" GLIBC_PRIVATE
+    if ! _act_collected_glibc_within_floor "$probe" 2.43 2>/dev/null; then
+        log_pass "An unversioned private glibc requirement cannot certify a numeric floor"
+    else
+        log_fail "GLIBC_PRIVATE passed a configured floor"
+    fi
+    write_mock_artifact "$probe"
+    printf '\0GLIBC_99.9\0' >> "$probe"
+    if _act_collected_glibc_within_floor "$probe" 2.17; then
+        log_pass "Static artifacts have no glibc requirement"
+    else
+        log_fail "A static artifact was rejected"
+    fi
+    write_mock_artifact "$probe" GLIBC_2.17
+    # Truncate the last version record after its linked ELF metadata is written.
+    python3 -c 'from pathlib import Path; import sys; p=Path(sys.argv[1]); p.write_bytes(p.read_bytes()[:-1])' "$probe"
+    if ! _act_collected_glibc_within_floor "$probe" 2.17 2>/dev/null; then
+        log_pass "Unreadable ELF version requirements block collection"
+    else
+        log_fail "Truncated ELF passed a configured floor"
     fi
 }
 
@@ -9716,8 +9781,7 @@ test_strict_rust_linux_glibc_floor_shim_outside_snapshot() {
     MOCK_ARTIFACT_KIND="elf-arm64"
     MOCK_PLATFORM_ENV="CARGO_BUILD_TARGET=aarch64-unknown-linux-gnu"
     MOCK_SSH_STREAM_FILE="$MOCK_DIR/strict-glibc-ok"
-    write_mock_artifact "$MOCK_SSH_STREAM_FILE"
-    printf '\0GLIBC_2.17\0GLIBC_2.2.5\0' >> "$MOCK_SSH_STREAM_FILE"
+    write_mock_artifact "$MOCK_SSH_STREAM_FILE" GLIBC_2.17 GLIBC_2.2.5
 
     local result status=0 cmd shim_dir
     result=$(_run_strict_linux_rust_build linux/arm64 2>/dev/null) || status=$?
@@ -9748,8 +9812,7 @@ test_strict_rust_linux_glibc_floor_rejects_newer_glibc() {
     MOCK_ARTIFACT_KIND="elf-amd64"
     MOCK_PLATFORM_ENV="CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu"
     MOCK_SSH_STREAM_FILE="$MOCK_DIR/strict-glibc-too-new"
-    write_mock_artifact "$MOCK_SSH_STREAM_FILE"
-    printf '\0GLIBC_2.17\0GLIBC_2.39\0' >> "$MOCK_SSH_STREAM_FILE"
+    write_mock_artifact "$MOCK_SSH_STREAM_FILE" GLIBC_2.17 GLIBC_2.39
 
     local result status=0 errors
     errors=$(
@@ -9787,8 +9850,7 @@ test_strict_rust_linux_glibc_floor_ignores_incidental_tokens() {
             MOCK_ARTIFACT_KIND=elf-amd64
             MOCK_PLATFORM_ENV='CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu'
             MOCK_SSH_STREAM_FILE="$MOCK_DIR/glibc-routing-$index-$requirement"
-            write_mock_artifact "$MOCK_SSH_STREAM_FILE"
-            printf '\0GLIBC_%s\0' "$requirement" >> "$MOCK_SSH_STREAM_FILE"
+            write_mock_artifact "$MOCK_SSH_STREAM_FILE" "GLIBC_$requirement"
             status=0
             result=$(_run_strict_linux_rust_build linux/amd64 2>/dev/null) || status=$?
             capture=$(get_ssh_capture)
@@ -9829,8 +9891,7 @@ test_strict_explicit_zig_dispatch_and_output_ceiling() {
             MOCK_PLATFORM_ENV="CARGO_BUILD_TARGET=$triple"
             suffix="${platform//\//-}-$requirement"
             MOCK_SSH_STREAM_FILE="$MOCK_DIR/explicit-zig-$suffix"
-            write_mock_artifact "$MOCK_SSH_STREAM_FILE"
-            printf '\0GLIBC_%s\0' "$requirement" >> "$MOCK_SSH_STREAM_FILE"
+            write_mock_artifact "$MOCK_SSH_STREAM_FILE" "GLIBC_$requirement"
             status=0
             result=$(_run_strict_linux_rust_build "$platform" 2>/dev/null) || status=$?
             cmd=$(get_ssh_capture)
@@ -9870,15 +9931,14 @@ test_rust_linux_glibc_floor_enforced_for_owned_toolchain() {
     MOCK_BUILD_CMD="cargo zigbuild --release --target x86_64-unknown-linux-gnu"
     MOCK_ARTIFACT_KIND="elf-amd64"
 
-    # scp's mock writes a bare ELF; wrap it to append a too-new version need.
+    # Return a binary from scp that imports a too-new glibc version.
     local status_explicit=0 status_default=0 cmd
     (
         act_get_native_host() { echo ts1; }
         scp() {
             local target="${!#}"
             mkdir -p "$(dirname "$target")"
-            write_mock_artifact "$target"
-            printf '\0GLIBC_2.39\0' >> "$target"
+            write_mock_artifact "$target" GLIBC_2.39
         }
         MOCK_GLIBC_FLOOR="2.28"
         act_run_native_build "tool" "linux/amd64" "v1.0.0" "run1" >/dev/null 2>&1
@@ -9894,8 +9954,7 @@ test_rust_linux_glibc_floor_enforced_for_owned_toolchain() {
         scp() {
             local target="${!#}"
             mkdir -p "$(dirname "$target")"
-            write_mock_artifact "$target"
-            printf '\0GLIBC_2.39\0' >> "$target"
+            write_mock_artifact "$target" GLIBC_2.39
         }
         act_run_native_build "tool" "linux/amd64" "v1.0.0" "run1" >/dev/null 2>&1
     ) || status_default=$?
@@ -10106,6 +10165,7 @@ main() {
         return $?
     fi
     if [[ "${1:-}" == --zig-dispatch-only ]]; then
+        test_glibc_version_helpers
         test_rust_linux_glibc_floor_shim_injected
         test_rust_linux_glibc_floor_command_positions
         test_rust_linux_glibc_floor_native_opt_out
