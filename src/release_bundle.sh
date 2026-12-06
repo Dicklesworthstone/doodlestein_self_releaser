@@ -428,10 +428,24 @@ release_export_build() (
     trap 'rm -rf -- "$work"' EXIT
     trap 'exit 5' HUP INT TERM
     jq -ces --arg repo "$repo" --arg id "$id" --arg manifest "$manifest" --arg dir "$artifacts" --arg pin "$hash" '
+        # Only independently identified compiler jobs can partition a routing
+        # platform. A generic act job can deliver several ABIs in one run.
+        def compiler_variants:
+            ([.artifacts[]|select(.target!="additional")|{target,target_triple}]|unique) as $compiled |
+            if ($compiled|length > 0 and all(.[]; .target_triple|type=="string" and length>0)) and
+               (.build_environments|type=="array" and
+                    all(.[]; .method=="native" or .method=="pinned-cargo-xwin") and
+                    (map({target,target_triple})|sort)==$compiled)
+            then $compiled else null end;
         if length==1 then .[0] else error("expected one manifest") end |
+        . as $producer |
+        (if has("required_variants") then .required_variants else compiler_variants end) as $variants |
         ([.artifacts[]|select(.target!="additional")|.target]|unique) as $targets |
         {schema_version:1,repo:$repo,tool,tag:("v"+(.version|ltrimstr("v"))),source_sha:.source.git_sha,
-         required_targets:$targets,builds:[{id:$id,manifest:$manifest,manifest_sha256:$pin,artifacts_dir:$dir,targets:$targets}]}
+         required_targets:$targets,builds:[{id:$id,manifest:$manifest,manifest_sha256:$pin,artifacts_dir:$dir,targets:$targets}]} |
+        if $producer|has("required_assets") then .required_assets=$producer.required_assets else . end |
+        if ($producer|has("required_variants")) or $variants!=null
+        then .required_variants=$variants | .builds[0].variants=$variants else . end
     ' "$manifest" > "$work/request.json" || return 7
     _rb_plan "$work/request.json" > "$work/plan.json" || return $?
     entry=$(jq -c '.builds[0]' "$work/plan.json") || return 1

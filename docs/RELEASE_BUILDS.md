@@ -40,8 +40,13 @@ an export reuses an identical file. A different existing file returns exit 2.
 
 On the receiving host, review the pins, set `.builds[0].archive` to the local
 absolute ZIP path, and run `dsr release build-plan --plan linux-plan.json
---output-dir /srv/builds/release`. For a multi-host matrix, take the job from
-that plan's `builds` array and include it alongside the other jobs.
+--output-dir /srv/builds/release`. Exports retain the producer's explicit asset
+and variant contracts. When native or pinned xwin receipts identify the exact
+compiler target of every platform payload, each exported job includes its
+`variants`, and the plan includes `required_variants`. To combine separate GNU
+and musl jobs for one Linux platform, combine their `builds` and
+`required_variants` entries. List the routing platform once in `required_targets`.
+If the combined plan uses `required_assets`, include every job's expected assets.
 
 ```json
 {

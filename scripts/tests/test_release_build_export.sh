@@ -16,7 +16,8 @@ run_code 'dry export verifies actual producer bytes' 0 export_cli "$zip" --dry-r
 assert 'dry export leaves the destination absent' test ! -e "$zip"
 assert 'dry run emits a pinned one-job import plan' jq -e '
     .command=="release-export-build" and .details.dry_run and
-    .details.plan.required_targets==["linux/amd64"] and .details.plan.builds[0].driver=="import"' "$WORK/result.json"
+    .details.plan.required_targets==["linux/amd64"] and .details.plan.builds[0].driver=="import" and
+    (.details.plan|has("required_variants")|not)' "$WORK/result.json"
 jq '.details.plan' "$WORK/result.json" > "$WORK/plan.json"
 run_code 'export publishes a release shard' 0 export_cli "$zip"
 assert 'written ZIP and manifest match the preview pins' jq -e --arg archive "$(_slsa_sha256 "$zip")" \
@@ -36,6 +37,43 @@ run_code 'public multi-host coordinator imports the emitted plan' 0 "$ROOT/dsr" 
 assert 'receiver retained the original manifest bytes' cmp -s "$producer/manifest.json" "$WORK/consumer/completed/linux/build-manifest.json"
 assert 'imported binary is executable' test -x "$WORK/consumer/completed/linux/artifacts/tool-linux"
 assert 'receiver retained identical payload bytes' cmp -s "$producer/artifacts/tool-linux" "$WORK/consumer/completed/linux/artifacts/tool-linux"
+
+# Two independent producers share a scheduling platform, but own different
+# compiler variants. Model their receipts and run the real archive coordinator.
+for abi in gnu musl; do
+    dir="$WORK/$abi"
+    name="tool-linux-$abi"
+    triple="x86_64-unknown-linux-$abi"
+    mkdir -p "$dir/artifacts"
+    printf 'independent %s payload\n' "$abi" > "$dir/artifacts/$name"
+    jq --arg triple "$triple" --arg name "$name" --arg abi "$abi" \
+        --arg hash "$(_slsa_sha256 "$dir/artifacts/$name")" --argjson size "$(wc -c < "$dir/artifacts/$name")" '
+        .run_id=$abi |
+        .artifacts=[.artifacts[0]+{name:$name,target_triple:$triple,sha256:$hash,size_bytes:$size}] |
+        .required_assets=[.artifacts[0]|{name,target,target_triple,archive_format}] |
+        .build_environments[0] += {method:"native",target_triple:$triple} |
+        if $abi=="gnu" then .required_variants=[.artifacts[0]|{target,target_triple}] else . end
+    ' "$producer/manifest.json" > "$dir/manifest.json" || exit 1
+    run_code "$abi producer exports its ABI" 0 "$ROOT/dsr" --json release export-build --repo owner/tool \
+        --id "$abi" --manifest "$dir/manifest.json" --artifacts "$dir/artifacts" --output "$dir/build.zip"
+    jq -e '.details.plan' "$WORK/result.json" > "$dir/plan.json" || exit 1
+    assert "$abi job carries its compiler identity and exact asset contract" jq -e \
+        --arg triple "$triple" --slurpfile producer "$dir/manifest.json" '
+        .required_variants==[{target:"linux/amd64",target_triple:$triple}] and
+        .builds[0].variants==.required_variants and .required_assets==$producer[0].required_assets' "$dir/plan.json"
+done
+jq -s '.[0]+{builds:map(.builds[]),required_variants:map(.required_variants[]),
+             required_assets:map(.required_assets[])}' "$WORK/gnu/plan.json" "$WORK/musl/plan.json" > "$WORK/abis.json"
+run_code 'both public exports compose into one same-platform release' 0 "$ROOT/dsr" --json release build-plan \
+    --plan "$WORK/abis.json" --output-dir "$WORK/abi-consumer"
+assert 'aggregate retains both verified ABI contracts and both successes' jq -e --slurpfile plan "$WORK/abis.json" '
+    .summary.success==2 and .required_variants==$plan[0].required_variants and
+    .required_assets==$plan[0].required_assets' "$WORK/abi-consumer/bundle/release/build-manifest.json"
+jq '.required_variants[0].target_triple="aarch64-unknown-linux-gnu"' "$WORK/gnu/manifest.json" > "$WORK/wrong-abi.json"
+run_code 'explicit compiler requirements cannot be replaced by inferred ones' 4 "$ROOT/dsr" --json release export-build \
+    --repo owner/tool --id gnu --manifest "$WORK/wrong-abi.json" --artifacts "$WORK/gnu/artifacts" --output "$WORK/wrong.zip"
+assert 'a contradictory compiler contract leaves no ZIP' test ! -e "$WORK/wrong.zip"
+
 printf 'existing different content\n' > "$WORK/occupied.zip"
 run_code 'conflicting output is refused' 2 export_cli "$WORK/occupied.zip"
 assert 'conflict preserves existing output bytes' grep -Fxq 'existing different content' "$WORK/occupied.zip"
