@@ -1113,7 +1113,6 @@ release_args = ['--version', '1.2.3', '--release-pubkey', str(trusted_key)]
 for selector in ('version', 'offline'):
     for label, args in (('missing', []), ('empty', ['']), ('next-option', ['--quiet'])):
         refuse_signed(label + '-' + selector, ['--' + selector, *args], 4)
-refuse_signed('signed-release-without-version', ['--release-pubkey', str(trusted_key)], 4)
 refuse_signed('signed-release-from-main', ['--version', 'main', '--release-pubkey', str(trusted_key)], 4)
 refuse_signed('signed-release-with-offline', [*release_args, '--offline', str(valid_archive)], 4)
 
@@ -1157,6 +1156,16 @@ if minisign:
     for label, payload, proof, key, expected in (
         ('valid', valid_archive, signature, trusted_key, 0),
         ('combined-tag', combined_archive, combined_signature, trusted_key, 0),
+        ('latest', valid_archive, signature, trusted_key, 0),
+        ('latest-bare-tag', valid_archive, signature, trusted_key, 0),
+        ('latest-escaped-plus', combined_archive, combined_signature, trusted_key, 0),
+        ('latest-version-mismatch', valid_archive, signature, trusted_key, 1),
+        ('latest-wrong-key', valid_archive, signature, wrong_key, 7),
+        ('latest-wrong-repo', None, None, trusted_key, 8),
+        ('latest-no-releases', None, None, trusted_key, 8),
+        ('latest-invalid-tag', None, None, trusted_key, 8),
+        ('latest-unavailable', None, None, trusted_key, 8),
+        ('latest-interrupted', None, None, trusted_key, 143),
         ('changed', alternate, signature, trusted_key, 7),
         ('wrong-key', valid_archive, signature, wrong_key, 7),
         ('missing-proof', valid_archive, None, trusted_key, 8),
@@ -1173,9 +1182,20 @@ if minisign:
                          ['-C', str(selected), 'tag', 'v1.2.3']):
                 run([real_git, *args], env=git_environment).check_returncode()
         before, old_id = tree_snapshot(selected), identity(selected)
-        version = combined_version if label == 'combined-tag' else '1.2.3'
-        release_url = ('https://github.com/Dicklesworthstone/doodlestein_self_releaser/'
-                       f'releases/download/v{version}/doodlestein_self_releaser-v{version}.tar.gz')
+        version = combined_version if label in ('combined-tag', 'latest-escaped-plus') else '1.2.3'
+        if label == 'latest-version-mismatch':
+            version = '1.2.4'
+        tag = version if label == 'latest-bare-tag' else 'v' + version
+        releases = 'https://github.com/Dicklesworthstone/doodlestein_self_releaser/releases'
+        release_url = f'{releases}/download/{tag}/doodlestein_self_releaser-{tag}.tar.gz'
+        latest = label.startswith('latest')
+        effective = {
+            'latest-wrong-repo': 'https://github.com/other/project/releases/tag/' + tag,
+            'latest-no-releases': releases,
+            'latest-invalid-tag': releases + '/tag/main',
+        }.get(label, releases + '/tag/' + tag.replace('+', '%2B'))
+        environment.update(DSR_TEST_DISCOVERY=releases + '/latest', DSR_TEST_EFFECTIVE=effective,
+                           DSR_TEST_LOOKUP_STATUS={'latest-interrupted': '143', 'latest-unavailable': '22'}.get(label, '0'))
         environment.update(DSR_TEST_RELEASE_URL=release_url, DSR_TEST_RELEASE=str(payload or ''),
                            DSR_TEST_SIGNATURE=str(proof or ''))
         (case / 'wrappers/curl').write_text('''#!/usr/bin/env bash
@@ -1183,6 +1203,10 @@ set -eu
 url="${!#}"
 printf '%s\\n' "$url" >> "$DSR_FIXTURE_CASE/http.calls"
 case "$url" in
+  "$DSR_TEST_DISCOVERY")
+    [[ "$*" == *"--proto =https --proto-redir =https -fsSLI -o /dev/null -w %{url_effective}"* ]] || exit 1
+    printf '%s' "$DSR_TEST_EFFECTIVE"
+    exit "$DSR_TEST_LOOKUP_STATUS" ;;
   "$DSR_TEST_RELEASE_URL") input="$DSR_TEST_RELEASE" ;;
   "$DSR_TEST_RELEASE_URL.minisig") input="$DSR_TEST_SIGNATURE" ;;
   *) exit 22 ;;
@@ -1190,10 +1214,14 @@ esac
 [[ -f "$input" ]] || exit 22
 cat -- "$input"
 ''')
-        result = invoke(context, ['--version', version, '--release-pubkey=' + str(key)])
+        result = invoke(context, ([] if latest else ['--version', version]) + ['--release-pubkey=' + str(key)])
         calls = (case / 'http.calls').read_text().splitlines()
-        check(label + ' requests exact tagged release assets', calls == (
-              [release_url + '.minisig', release_url] if proof and proof != oversized else [release_url + '.minisig']))
+        wanted = [releases + '/latest'] if latest else []
+        if not latest or payload:
+            wanted.append(release_url + '.minisig')
+            if proof and proof != oversized:
+                wanted.append(release_url)
+        check(label + ' requests exact tagged release assets', calls == wanted)
         check(label + ' avoids a fallback checkout', not (case / 'git.calls').exists())
         check(label + ' reports signed transport or verification outcome', result.returncode == expected)
         if proof == oversized:
@@ -1202,7 +1230,8 @@ cat -- "$input"
                   len(retained) == 1 and retained[0].stat().st_size <= 1024 * 1024 + 1)
         if expected:
             preserved('signed release ' + label, context, before, old_id, result)
-            check(label + ' does not inspect unauthenticated source', not list(case.glob('.repo.install.*/archive.members')))
+            if label != 'latest-version-mismatch':
+                check(label + ' does not inspect unauthenticated source', not list(case.glob('.repo.install.*/archive.members')))
         else:
             check('downloaded authenticated executable starts', run([str(target / 'dsr')]).stdout.strip() == 'new')
             check('installed executable reports the exact selected version',

@@ -22,7 +22,7 @@
 #   --no-configure     Skip AI agent skill installation
 #   --no-verify        Reserved for future checksum verification
 #   --offline TARBALL  Install from pre-downloaded repo tarball
-#   --release-pubkey FILE  Fetch and verify the signed archive for --version
+#   --release-pubkey FILE  Fetch and verify a signed release (default: latest)
 #   --repo-dir DIR     Clone repo to DIR (default: ~/.local/share/dsr/repo)
 #   --force            Reinstall even if same version exists
 #   --uninstall        Deactivate the selected launcher; retain source, skills and data
@@ -117,8 +117,8 @@ Options:
   --offline FILE     Install from pre-downloaded repo tarball
   --offline-pubkey FILE  Require FILE as the trusted Minisign public key for the
                          archive; read its detached signature from ARCHIVE.minisig
-  --release-pubkey FILE  Download the signed source archive and its signature
-                         for an explicit --version vX.Y.Z; verify using FILE
+  --release-pubkey FILE  Verify a signed release using FILE. Without --version,
+                         install the latest published GitHub release.
   --repo-dir DIR     Clone repo to DIR (default: ~/.local/share/dsr/repo)
   --force            Reinstall even if same version exists
   --uninstall        Deactivate the selected launcher; retain source, skills and data
@@ -480,6 +480,29 @@ resolve_version() {
   [[ -n "$VERSION" ]] && return 0
   # An offline archive determines its own version after staging and validation.
   [[ -n "$OFFLINE_TARBALL" ]] && return 0
+
+  # Resolve latest once. Both downloads and the authenticated archive's
+  # version check must refer to that same release, even if latest moves.
+  if [[ -n "$RELEASE_PUBKEY" ]]; then
+    local releases="https://github.com/${OWNER}/${REPO}/releases" effective tag lookup_status=0
+    http_request --proto '=https' --proto-redir '=https' -fsSLI -o /dev/null \
+      -w '%{url_effective}' "$releases/latest" || lookup_status=$?
+    request_terminal_status "$lookup_status" && return "$lookup_status"
+    if ((lookup_status != 0)); then
+      err "Could not resolve the latest signed release from GitHub"
+      return 8
+    fi
+    effective=$(cat "$INSTALL_REQUEST_DIR/body") || return 8
+    tag=${effective#"$releases/tag/"}
+    # GitHub may escape '+' in a tag containing SemVer build metadata.
+    tag=${tag//%2[Bb]/+}
+    if [[ "$effective" != "$releases/tag/"* || ! "${tag#v}" =~ ^$RELEASE_VERSION_PATTERN$ ]]; then
+      err "GitHub did not select a versioned release for ${OWNER}/${REPO}"
+      return 8
+    fi
+    VERSION="$tag"
+    return 0
+  fi
 
   # 2. GitHub API (latest release tag, if releases exist)
   local status=0
@@ -980,7 +1003,10 @@ clone_or_update_repo() {
       }
     fi
     if [[ -n "$RELEASE_PUBKEY" ]]; then
-      local tag="v${VERSION#v}" url download_status=0
+      local tag="$VERSION" url download_status=0
+      # Explicit numeric versions use this project's v-prefixed asset names.
+      # Discovery returned the release's exact tag, including its spelling.
+      if ((VERSION_EXPLICIT)); then tag="v${VERSION#v}"; fi
       url="https://github.com/${OWNER}/${REPO}/releases/download/$tag/${REPO}-$tag.tar.gz"
       run_request "${DSR_INSTALLER_TIMEOUT:-30}" download_signed_release_asset \
         "${url}.minisig" "$TMP/source.minisig" 1048576 || download_status=$?
@@ -1098,7 +1124,8 @@ validate_repo() {
     err "dsr entry script is missing a valid DSR_VERSION marker"
     return 1
   fi
-  if [ "$VERSION_EXPLICIT" -eq 1 ] && [[ "$VERSION" != main && "${VERSION#v}" != "$version" ]]; then
+  if [[ ( "$VERSION_EXPLICIT" == 1 || -n "$RELEASE_PUBKEY" ) &&
+        "$VERSION" != main && "${VERSION#v}" != "$version" ]]; then
     err "Requested version $VERSION does not match staged dsr version $version"
     return 1
   fi
@@ -1644,8 +1671,8 @@ main() {
   validate_request_timeout || return $?
   if [[ -n "$RELEASE_PUBKEY" ]] &&
      { [[ -n "$OFFLINE_TARBALL" || "$UNINSTALL" == 1 ]] ||
-       [[ ! "${VERSION#v}" =~ ^$RELEASE_VERSION_PATTERN$ ]]; }; then
-    err "--release-pubkey requires an explicit release --version and an online installation"
+       [[ "$VERSION_EXPLICIT" == 1 && ! "${VERSION#v}" =~ ^$RELEASE_VERSION_PATTERN$ ]]; }; then
+    err "--release-pubkey requires an online installation and a release tag for --version"
     return 4
   fi
   if [[ -n "$OFFLINE_PUBKEY" && ( -z "$OFFLINE_TARBALL" || "$UNINSTALL" == 1 ) ]]; then

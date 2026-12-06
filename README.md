@@ -128,13 +128,16 @@ sudo ln -s "$(pwd)/dsr" /usr/local/bin/dsr
 ### Install a signed release
 
 With a trusted copy of the current installer and an independently verified
-Minisign public key, install directly from the release assets:
+Minisign public key, install the latest published GitHub release or select a
+specific version.
 
 ```bash
+bash ./install.sh --release-pubkey /path/to/trusted/minisign.pub
 bash ./install.sh --version v0.2.3 --release-pubkey /path/to/trusted/minisign.pub
 ```
 
-The installer downloads the signature and source tarball for that tag over
+For a latest-release install, the installer resolves the release tag once
+over HTTPS. It downloads the signature and source tarball for that tag over
 HTTPS, verifies the signature, and checks the version inside the archive
 before switching the launcher. Failure leaves the existing installation in
 place. Both downloads use the installer's per-request timeout.
