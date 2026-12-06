@@ -4,14 +4,17 @@ set -euo pipefail
 module=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=src/packaging.sh
 source "$module/packaging.sh"
+verify_only=false
+if [[ "${1:-}" == --verify-export ]]; then verify_only=true; shift; fi
 stage=$1
 manifest_pin=$2
-archive_pin=$3
-shift 3
 umask 077
 
 # Snapshot the selected transport once. Only private, verified bytes are opened
 # by either ZIP parser. The coordinator owns the timeout for this entire worker.
+if ! "$verify_only"; then
+archive_pin=$3
+shift 3
 python3 -I - "$stage" "$archive_pin" "$@" <<'PY'
 import hashlib
 import json
@@ -99,10 +102,11 @@ try:
 except (OSError, ValueError, TypeError, KeyError) as exc:
     sys.exit(str(exc))
 PY
+fi
 
 # Reuse the common ZIP central-directory, path, file-type, and expansion limits.
 packaging_list_members "$stage/transport.zip" zip >/dev/null
-python3 -I - "$stage" "$manifest_pin" <<'PY'
+python3 -I - "$stage" "$manifest_pin" "$verify_only" <<'PY'
 import hashlib
 import json
 from pathlib import Path
@@ -111,6 +115,7 @@ import sys
 import zipfile
 
 stage = Path(sys.argv[1])
+verify_only = sys.argv[3] == "true"
 
 
 def unique(items):
@@ -141,20 +146,29 @@ def unpack(archive):
                 or type(size) is not int or size < 0):
             raise ValueError("invalid or ambiguous shard artifact")
         folded.add(name.casefold())
-        inventory["artifacts/" + name] = size
+        inventory["artifacts/" + name] = (size, entry["sha256"])
     members = set(archive.namelist())
     members.discard("artifacts/")
     if members != set(inventory) | {"build-manifest.json"}:
         raise ValueError("ZIP contents differ from the manifest inventory")
-    (stage / "build-manifest.json").write_bytes(raw)
-    (stage / "artifacts").mkdir(mode=0o700)
-    for member, size in inventory.items():
+    if not verify_only:
+        (stage / "build-manifest.json").write_bytes(raw)
+        (stage / "artifacts").mkdir(mode=0o700)
+    for member, (size, pin) in inventory.items():
         info = archive.getinfo(member)
         if info.is_dir() or info.file_size != size:
             raise ValueError("ZIP member size differs from manifest")
-        target = stage / member
-        with archive.open(info) as payload, target.open("xb") as dest:
-            shutil.copyfileobj(payload, dest, 1024 * 1024)
+        with archive.open(info) as payload:
+            if verify_only:
+                digest = hashlib.sha256()
+                for chunk in iter(lambda: payload.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                if digest.hexdigest() != pin:
+                    raise ValueError("archived payload differs from manifest")
+                continue
+            target = stage / member
+            with target.open("xb") as dest:
+                shutil.copyfileobj(payload, dest, 1024 * 1024)
         if info.create_system == 3 and (info.external_attr >> 16) & 0o111:
             target.chmod(0o700)
 

@@ -11456,10 +11456,12 @@ USAGE:
     dsr release dispatch --outbox <file> (recover a saved downstream handoff)
     dsr release checksums <action> [options]
     dsr release build-plan --plan <file> --output-dir <dir> [--jobs N] [--dry-run]
+    dsr release export-build --repo <owner/name> --id <job> --manifest <file> --artifacts <dir> --output <zip>
     dsr release recover-native --help
 
 SUBCOMMANDS:
     build-plan  Run or resume a pinned multi-host build and assemble its release bundle
+    export-build  Package a verified producer build and emit its pinned import plan
     recover-native  Recover a manifest and payloads from completed native workers
     verify    Verify release assets against build manifest
     dispatch  Inspect or resume the saved downstream delivery outbox
@@ -23892,6 +23894,29 @@ main() {
         release)
             # Check for subcommand
             case "${1:-}" in
+                export-build)
+                    shift
+                    local export_result export_status=0
+                    if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
+                        local usage='dsr release export-build --repo OWNER/REPO --id JOB --manifest FILE --artifacts DIR --output ZIP [--dry-run]'
+                        if $JSON_MODE; then
+                            json_envelope release-export-build success 0 "$(jq -nc --arg help "$usage" '{help:$help}')"
+                        else
+                            printf '%s\n' "$usage" 'Use absolute paths. The receipt includes a build plan with both SHA-256 pins.'
+                        fi
+                        return 0
+                    fi
+                    _dsr_require release_bundle
+                    export_result=$(release_export_build "$@") || export_status=$?
+                    if ((export_status)); then
+                        $JSON_MODE && json_envelope release-export-build error "$export_status" '{"error":"Build export failed"}'
+                    elif $JSON_MODE; then
+                        json_envelope release-export-build success 0 "$export_result"
+                    else
+                        printf '%s\n' "$export_result"
+                    fi
+                    return "$export_status"
+                    ;;
                 build-plan)
                     shift
                     if ! command -v python3 >/dev/null; then

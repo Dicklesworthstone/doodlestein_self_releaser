@@ -387,6 +387,104 @@ release_bundle() (
     cat "$output/release/result.json"
 )
 
+# Create a portable build-plan input from one completed producer. Stage and
+# admit exactly the selected bytes with the same checks the receiver applies.
+release_export_build() (
+    set -o pipefail
+    umask 077
+    local repo='' id='' manifest='' artifacts='' output='' dry=${DRY_RUN:-false}
+    local work parent hash size archive_hash entry rc=0 opt
+    local -A seen=()
+    while (($#)); do
+        case "$1" in
+            --repo|--id|--manifest|--artifacts|--output)
+                opt=$1
+                [[ $# -ge 2 && -n "$2" && "$2" != -* && ! ${seen[$opt]+set} ]] || {
+                    _rb_log "Missing or repeated value for $opt"; return 4; }
+                seen[$opt]=1
+                case "$opt" in
+                    --repo) repo=$2 ;; --id) id=$2 ;; --manifest) manifest=$2 ;;
+                    --artifacts) artifacts=$2 ;; --output) output=$2 ;;
+                esac
+                shift 2 ;;
+            -n|--dry-run) dry=true; shift ;;
+            *) _rb_log "Unknown export option: $1"; return 4 ;;
+        esac
+    done
+    [[ -n "$repo" && -n "$id" ]] && _rb_path "$manifest" && _rb_path "$artifacts" && _rb_path "$output" &&
+        [[ -f "$manifest" && -d "$artifacts" && "$output" != */ ]] || {
+        _rb_log 'Export requires a repository, job ID and absolute manifest, artifacts and output paths'; return 4; }
+    parent=$(dirname -- "$output") || return 4
+    [[ -d "$parent" && ( ! -e "$output" || -f "$output" ) ]] || {
+        _rb_log 'Export destination must name a file in an existing directory'; return 4; }
+    _rb_require || return $?
+    # shellcheck source=src/packaging.sh
+    source "$_RELEASE_BUNDLE_DIR/packaging.sh" || return 3
+    size=$(wc -c < "$manifest") && ((size > 0 && size <= 67108864)) || {
+        _rb_log 'Build manifest is empty or exceeds 64 MiB'; return 7; }
+    hash=$(_slsa_sha256 "$manifest") || return 1
+    if [[ "$dry" == true ]]; then parent=$(cd "${TMPDIR:-/tmp}" && pwd -P) || return 1; fi
+    work=$(mktemp -d "$parent/.dsr-export.XXXXXXXX") || return 1
+    trap 'rm -rf -- "$work"' EXIT
+    trap 'exit 5' HUP INT TERM
+    jq -ces --arg repo "$repo" --arg id "$id" --arg manifest "$manifest" --arg dir "$artifacts" --arg pin "$hash" '
+        if length==1 then .[0] else error("expected one manifest") end |
+        ([.artifacts[]|select(.target!="additional")|.target]|unique) as $targets |
+        {schema_version:1,repo:$repo,tool,tag:("v"+(.version|ltrimstr("v"))),source_sha:.source.git_sha,
+         required_targets:$targets,builds:[{id:$id,manifest:$manifest,manifest_sha256:$pin,artifacts_dir:$dir,targets:$targets}]}
+    ' "$manifest" > "$work/request.json" || return 7
+    _rb_plan "$work/request.json" > "$work/plan.json" || return $?
+    entry=$(jq -c '.builds[0]' "$work/plan.json") || return 1
+    _rb_import "$entry" "$work/plan.json" "$work/shard" "$work" || rc=$?
+    if ((rc == 10)); then _rb_log 'A selected build input is missing'; return 7; fi
+    ((rc == 0)) || return "$rc"
+    jq -r '("build-manifest.json", (.artifacts[].name | "artifacts/"+.))' "$work/shard/build-manifest.json" |
+        LC_ALL=C sort > "$work/members" || return 1
+    SOURCE_DATE_EPOCH=315532800 _pkg_reproducible_archive zip "$work/transport.zip" "$work/shard" "$work/members" || return $?
+    size=$(wc -c < "$work/transport.zip") && ((size <= 8589934592)) || { _rb_log 'ZIP exceeds 8 GiB'; return 7; }
+    bash "$_RELEASE_BUNDLE_DIR/release_build_archive.sh" --verify-export "$work" "$hash" || return 7
+    archive_hash=$(_slsa_sha256 "$work/transport.zip") || return 1
+    # link(2) publishes the completed ZIP once. A concurrent exporter can win
+    # the same name; retries accept only the identical regular file.
+    python3 -I - "$work/transport.zip" "$output" "$dry" "$archive_hash" <<'PY' || return $?
+import hashlib
+import os
+import stat
+import sys
+
+source, destination, dry, expected = sys.argv[1:]
+try:
+    if dry == "true":
+        if not os.path.lexists(destination):
+            sys.exit(0)
+    else:
+        try:
+            os.link(source, destination)
+            sys.exit(0)
+        except FileExistsError:
+            pass
+    fd = os.open(destination, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as existing:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("destination is not a regular file")
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: existing.read(1024 * 1024), b''):
+            digest.update(chunk)
+        if digest.hexdigest() != expected:
+            raise ValueError("destination contains a different export")
+except ValueError as exc:
+    print("Export conflict: " + str(exc), file=sys.stderr)
+    sys.exit(2)
+except OSError as exc:
+    print("Unable to publish export: " + str(exc), file=sys.stderr)
+    sys.exit(1)
+PY
+    jq -cn --argjson dry "$dry" --argjson size "$size" --arg output "$output" --arg pin "$archive_hash" \
+        --slurpfile plan "$work/plan.json" '
+        {dry_run:$dry,size_bytes:$size,plan:($plan[0] |
+          .builds |= map(del(.manifest,.artifacts_dir) + {driver:"import",archive:$output,archive_sha256:$pin}))}'
+)
+
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     case "${1:-}" in
         --help|-h|'') printf '%s\n' 'Usage: bash src/release_bundle.sh --plan BUILD_SET.json --output-dir DIR [--dry-run]' \

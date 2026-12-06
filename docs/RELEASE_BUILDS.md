@@ -22,17 +22,26 @@ its own weaker successful-build profile.
 
 ## Import a build delivered by another host
 
-A producer can transfer one ZIP containing its original `build-manifest.json` and
-every file listed in that manifest under `artifacts/<name>`. For a completed
-build-plan job, run the following from its `completed/<id>` directory. Put the
-ZIP outside that directory.
+A producer can export one completed build as a ZIP and a ready-to-run import
+plan. From a coordinator's `completed/linux` directory, run
 
 ```bash
-zip -r /srv/transfer/linux-shard.zip build-manifest.json artifacts
-sha256sum /srv/transfer/linux-shard.zip build-manifest.json
+dsr release export-build --repo owner/demo --id linux \
+    --manifest "$PWD/build-manifest.json" --artifacts "$PWD/artifacts" \
+    --output /srv/transfer/linux-shard.zip | jq -e '.plan' > linux-plan.json
 ```
 
-An import job can select that ZIP by its reviewed transport and manifest hashes.
+For an ordinary build, point `--artifacts` at the directory holding the listed
+payloads. The exporter verifies the successful release manifest and each payload,
+packages only the selected files, then reads the ZIP back to verify it can be
+imported. The plan includes hashes of both the original manifest and the exact ZIP.
+Use `--dry-run` to calculate the same pins without publishing a ZIP. Repeating
+an export reuses an identical file. A different existing file returns exit 2.
+
+On the receiving host, review the pins, set `.builds[0].archive` to the local
+absolute ZIP path, and run `dsr release build-plan --plan linux-plan.json
+--output-dir /srv/builds/release`. For a multi-host matrix, take the job from
+that plan's `builds` array and include it alongside the other jobs.
 
 ```json
 {

@@ -2743,6 +2743,16 @@ concurrent privileged mutation.
 
 ---
 
+### `dsr release export-build`
+
+`dsr release export-build --repo OWNER/REPO --id JOB --manifest FILE --artifacts DIR --output ZIP`
+exports the listed payloads from a successful release build. Supply absolute
+paths and an existing output parent. The JSON receipt contains `size_bytes`,
+`dry_run` and a standalone `plan` for the build-plan coordinator. Global
+`--json` wraps the receipt in `details`. A dry run verifies all input bytes
+and computes both hashes without creating the destination ZIP. A conflicting
+destination returns 2. See [release build plans](RELEASE_BUILDS.md).
+
 ### `dsr release build-plan`
 
 `dsr release build-plan --plan FILE --output-dir DIR [--jobs N] [--admission-timeout SECONDS]`

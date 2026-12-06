@@ -26,6 +26,7 @@
         "build",
         "release",
         "release-build-plan",
+        "release-export-build",
         "release-finalize",
         "release-verify",
         "release-checksums",
