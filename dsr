@@ -2566,15 +2566,25 @@ _watch_reconcile_attempts() {
         [[ "$status" == 0 ]] && continue
         [[ "$status" == 1 ]] || { log_error "Cannot inspect watcher attempt: $directory"; return 4; }
         if [[ -f "$directory/completion.json" && ! -L "$directory/completion.json" ]]; then
-            if ! receipt=$(jq -ces --arg run "$run_id" --argjson record "$record" '
-                if length == 1 and (.[0] | type == "object" and
-                    .run_id == $run and .attempt_id == $record.attempt_id and
-                    .attempt == $record.attempt and
+            # Read the stopped worker's receipt as data. A bad receipt blocks
+            # this run, while a read or parser process failure stops the poll
+            # without making a permanent decision about an unread record.
+            receipt=$(jq -Rsc --arg run "$run_id" --slurpfile record /dev/fd/3 '
+                (try fromjson catch null) |
+                if type == "object" and
+                    .run_id == $run and .attempt_id == $record[0].attempt_id and
+                    .attempt == $record[0].attempt and
                     (.exit_code | type == "number" and floor == . and . >= 0 and . <= 255) and
-                    (.finished_epoch | type == "number" and floor == . and . >= $record.started_epoch))
-                then .[0] else error("invalid completion") end' "$directory/completion.json"); then
-                log_error "Invalid watcher completion: $directory/completion.json"
-                return 4
+                    (.finished_epoch | type == "number" and floor == . and . >= $record[0].started_epoch)
+                then . else null end' "$directory/completion.json" 3<<< "$record") || return 4
+            if [[ "$receipt" == null ]]; then
+                result_error="Invalid or mismatched completion receipt; inspect the retained worker evidence before manual recovery"
+                state=$(jq -c --arg id "$run_id" --arg error "$result_error" '
+                    .attempts[$id] += {status:"blocked",result_status:"invalid",next_retry_at:null,error:$error}
+                ' <<< "$state") || return 4
+                updated=true
+                log_error "Run $run_id requires manual recovery: $directory/completion.json"
+                continue
             fi
             rc=$(jq -r '.exit_code' <<< "$receipt")
             attempt=$(jq -r '.attempt' <<< "$record")

@@ -2827,6 +2827,44 @@ _watch_refuse_completion_receipt() {
     assert_equal 1 "$(wc -l < "$TEST_TMPDIR/fallback.starts" | tr -d ' ')"
 }
 
+@test "watch isolates unreadable evidence from inactive workers and continues releasing peers" {
+    harness_create_config
+    _watch_configure_ntm
+    local inventory run_id record attempt_dir first second good journal="$DSR_STATE_DIR/triggered.json"
+    inventory=$(_watch_multiple_runs_json | jq '.details.throttled += [
+        (.details.throttled[2] | .run_id += 1 | .head_branch = "v1.2.6")]')
+    run _routing_watch "$inventory" --auto-fallback --max-concurrent 3
+    assert_equal 0 "$status"
+    for run_id in 12345 12346 12347; do _watch_completed "$run_id"; done
+    jq -e '.pending["12348"] != null' "$journal"
+    for run_id in 12345 12346 12347; do
+        record=$(jq -r --arg id "$run_id" '.attempts[$id].attempt_id' "$journal")
+        attempt_dir="$DSR_STATE_DIR/watch-attempts/$record"
+        case "$run_id" in
+            12345) first="$attempt_dir/completion.json" ;;
+            12346) second="$attempt_dir/completion.json" ;;
+            12347) good="$attempt_dir/completion.json" ;;
+        esac
+    done
+    # One truncated receipt and one valid receipt belonging to a different
+    # worker. Neither may authorize replay or stop the unrelated queued tag.
+    printf '{"exit_code":' > "$first"
+    cp "$good" "$second"
+    cp "$first" "$TEST_TMPDIR/truncated"
+    run _routing_watch "$inventory" --auto-fallback --max-concurrent 3
+    assert_equal 0 "$status"
+    _watch_completed 12348
+    run _routing_watch "$inventory" --auto-fallback --max-concurrent 3
+    assert_equal 0 "$status"
+    jq -e '[.attempts."12345", .attempts."12346"] | all(.[];
+        .status == "blocked" and .attempt == 1 and .result_status == "invalid" and
+        .next_retry_at == null and (has("exit_code") | not) and (.error | length > 0))' "$journal"
+    jq -e '.attempts."12347".status == "succeeded" and .attempts."12348".status == "succeeded"' "$journal"
+    assert_equal 4 "$(wc -l < "$TEST_TMPDIR/fallback.starts" | tr -d ' ')"
+    cmp "$TEST_TMPDIR/truncated" "$first"
+    cmp "$good" "$second"
+}
+
 @test "watch completion receipt refuses legacy unbound completion evidence" {
     harness_create_config
     _watch_configure_ntm

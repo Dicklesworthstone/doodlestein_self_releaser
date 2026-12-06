@@ -844,7 +844,10 @@ checkpoints' branch/source bindings valid; retries never silently change them.
 Each attempt retains its output and terminal exit status under
 `watch-attempts/`, and its build outputs under `watch-artifacts/<run-id>/`.
 `triggered.json` records running, succeeded, failed, or blocked outcomes across
-watcher restarts. Failed attempts can retry while the same source run remains
+watcher restarts. If an inactive worker's completion receipt is malformed or
+belongs to another attempt, the watcher marks that run blocked for manual
+recovery and continues processing other releases. The original receipt and
+result remain in its attempt directory. Failed attempts can retry while the same source run remains
 throttled, with an exponential cooldown capped at one hour. They can also retry
 after that upstream run leaves the queue and an uncached GitHub observation
 confirms it completed with `failure`, `timed_out`, or `startup_failure`. This
