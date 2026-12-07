@@ -1301,11 +1301,14 @@ dsr release source-only example 1.2.3 --notes-file release-notes.md --dispatch \
 ```
 
 Every invocation requires exactly one `--dispatch` or `--no-dispatch`.
-`--dispatch-event` and `--dispatch-repos` require `--dispatch`; omitted values
-use the existing environment and global dispatch configuration. DSR validates
-and freezes the event and complete destination set before publication. Keep
-the source-only recipe limited to the fields above; downstream configuration
-does not add build fields or a dispatch section to that recipe.
+`--dispatch-event` and `--dispatch-repos` require `--dispatch`. Omitted values
+use environment settings, the recipe's optional `dispatch` mapping, then global
+configuration. A recipe can retain `dispatch.event_type`, `dispatch.repos` and
+boolean `dispatch.enabled`. Missing or null dispatch fields inherit the next
+level, while `dispatch.repos: []` selects zero destinations. Explicit
+`--dispatch` overrides `dispatch.enabled: false`. DSR validates and freezes the
+event and complete destination set before publication. Saved outbox recovery
+uses that original selection after configuration edits.
 
 This mode requires a clean checkout whose HEAD and local tag match the remote
 tag. It creates and verifies its own draft before publishing, verifies an empty
@@ -1929,7 +1932,9 @@ argument errors.
 For a source-only release, `--source-config FILE` imports the reviewed
 `tool_name`, `repo`, absolute existing `local_path`, and
 `publication_mode: source-only` mapping into `repos.d`. An optional `enabled`
-value must be a boolean. The importer adds no language, binary targets or
+value must be a boolean. The optional typed `dispatch` mapping retains per-tool
+downstream policy through registration, inspection, validation and publication.
+The importer adds no language, binary targets or
 legacy `repos.yaml` row; an existing same-tool registry row is a conflict.
 Use `--dry-run --json` to inspect the exact recipe and paths before writing.
 Removal retains the recipe with `enabled: false`, and an explicit

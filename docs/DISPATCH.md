@@ -57,6 +57,41 @@ successful when downstream delivery is incomplete. JSON reports
 `details.dispatch.status`, `exit_code`, `outbox_file`, and per-destination
 `results`. HTTP acceptance does not establish that a downstream workflow ran.
 
+## Source-only recipe policy
+
+Source-only tools can retain their downstream event and receivers in the same
+recipe used by `repos add --source-config`, `repos info` and `repos validate`.
+
+```yaml
+tool_name: source-tool
+repo: owner/source-tool
+local_path: /data/projects/source-tool
+publication_mode: source-only
+dispatch:
+  event_type: source_release
+  repos:
+    - owner/installers
+    - owner/documentation
+```
+
+```bash
+dsr repos add owner/source-tool --source-config ./source-tool.yaml
+dsr release source-only source-tool 1.2.3 --notes-file ./notes.md --dispatch
+```
+
+Publication requires an explicit `--dispatch` or `--no-dispatch` choice. CLI
+overrides take precedence over environment settings, recipe fields and global
+configuration, in that order. Missing or null fields inherit the next level.
+An explicit `repos: []` selects zero destinations. Explicit `--dispatch`
+overrides `dispatch.enabled: false`, and `--no-dispatch` suppresses delivery.
+Events are bounded to 100 characters, destinations are validated before
+publication, and duplicate destinations are normalized into one request.
+
+The complete recipe is fingerprinted in source publication custody. The
+selected policy is frozen before release creation and retained in the release
+outbox. `release dispatch --outbox PATH` recovers that exact selection after
+configuration edits, while accepted destinations retain their acknowledgements.
+
 ## Finalizing a reviewed strict draft
 
 The repository-configured strict finalizer can complete downstream delivery when

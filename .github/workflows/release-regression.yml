@@ -209,6 +209,9 @@ jobs:
           - {route: source-only, scenario: metadata, cases: "guard-body guard-target guard-tag"}
           - {route: source-only, scenario: inventory, cases: "guard-embedded guard-inventory"}
           - {route: source-only, scenario: custody, cases: "guard-receipt guard-retry"}
+          - {route: source-only, scenario: recipe, cases: "recipe"}
+          - {route: source-only, scenario: recipe-precedence, cases: "recipe-precedence"}
+          - {route: source-only, scenario: recipe-admission, cases: "recipe-admission"}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:

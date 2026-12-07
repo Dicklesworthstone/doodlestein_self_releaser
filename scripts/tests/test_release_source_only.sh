@@ -589,11 +589,13 @@ def source_dispatch_environment(case, token=True):
     return env
 
 
-def source_dispatch_run(case, label, arguments, dry=False, token=True):
+def source_dispatch_run(case, label, arguments, dry=False, token=True, environment=None):
     argv = ['bash', str(prepare_real_cli() / 'dsr'), '--json']
     if dry:
         argv.append('--dry-run')
-    proc = subprocess.run(argv + arguments, env=source_dispatch_environment(case, token),
+    env = source_dispatch_environment(case, token)
+    env.update(environment or {})
+    proc = subprocess.run(argv + arguments, env=env,
                           capture_output=True, text=True, timeout=60)
     (case / (label + '.stdout')).write_text(proc.stdout)
     (case / (label + '.stderr')).write_text(proc.stderr)
@@ -604,12 +606,12 @@ def source_dispatch_run(case, label, arguments, dry=False, token=True):
     return proc, envelope
 
 
-def source_dispatch_publish(case, label='publish', flags=None, tag=None, dry=False):
+def source_dispatch_publish(case, label='publish', flags=None, tag=None, dry=False, environment=None):
     arguments = ['release', 'source-only', 'app']
     arguments += ['--tag', tag] if tag else ['1.2.3']
     arguments += ['--notes-file', str(case / 'notes.md')]
     arguments += ['--dispatch'] if flags is None else flags
-    return source_dispatch_run(case, label, arguments, dry=dry)
+    return source_dispatch_run(case, label, arguments, dry=dry, environment=environment)
 
 
 def source_dispatch_requests(case):
@@ -666,11 +668,128 @@ def test_source_only_dispatch():
     choices = ('delivery', 'recovery', 'draft', 'tag', 'preflight',
                'transport-rejected', 'transport-uncertain', 'transport-cancelled',
                'guard-body', 'guard-target', 'guard-embedded', 'guard-inventory',
-               'guard-tag', 'guard-receipt', 'guard-retry', 'offline', 'binary')
+               'guard-tag', 'guard-receipt', 'guard-retry', 'offline', 'binary',
+               'recipe', 'recipe-precedence', 'recipe-admission')
     selected = os.environ.get('DSR_TEST_SOURCE_ONLY_DISPATCH_CASE', 'all')
     if selected != 'all' and selected not in choices:
         raise AssertionError('Unknown source-only dispatch case: ' + selected)
     run = lambda name: selected in ('all', name)
+
+    if run('recipe'):
+        case, repo, recipe = source_dispatch_setup('recipe',
+            {'dispatch_outcomes': {'dest/two': 'rejected'}})
+        policy = dict(enabled=False, event_type='source-recipe|ready',
+                      repos=[' Dest/Two ', 'dest/one', 'DEST/ONE'])
+        recipe.update(dispatch=policy, enabled=False)
+        installed = case / 'repos.d' / 'app.yaml'
+        installed.write_text(json.dumps(recipe))
+        selected_recipe = case / 'selected-source.yaml'
+        installed.rename(selected_recipe)
+        registration = ['repos', 'add', 'owner/app', '--source-config', str(selected_recipe)]
+        preview, _ = source_dispatch_run(case, 'register-preview', registration, dry=True)
+        assert_ok('source recipe dispatch registration previews without publishing configuration',
+                  preview.returncode == 0 and not installed.exists() and
+                  not (case / 'repos.yaml').exists() and not source_dispatch_posts(case))
+        registered, _ = source_dispatch_run(case, 'register', registration)
+        assert_ok('actual source recipe registration retains the exact typed downstream policy',
+                  registered.returncode == 0 and not (case / 'repos.yaml').exists() and
+                  json.loads(subprocess.check_output(['yq', '-o=json', '.', str(installed)], text=True)) == recipe)
+        inspected, info = source_dispatch_run(case, 'info', ['repos', 'info', 'app'])
+        validated, _ = source_dispatch_run(case, 'validate', ['repos', 'validate', 'app'])
+        assert_ok('public source recipe inspection and validation admit the configured dispatch mapping',
+                  inspected.returncode == 0 and validated.returncode == 0 and
+                  info['details']['repos'][0]['dispatch'] == policy)
+        recipe_bytes = installed.read_bytes()
+        published, envelope = source_dispatch_publish(case)
+        receipt, saved = source_dispatch_public(case, published, envelope, 'recipe dispatch')
+        outbox, state = source_dispatch_outbox(envelope)
+        report = envelope['details']['dispatch']
+        assert_ok('explicit source dispatch uses recipe receivers and event over the global policy',
+                  report['event'] == policy['event_type'] and report['repos'] == ['dest/one', 'dest/two'] and
+                  report['status'] == 'failed' and report['exit_code'] == 1 and
+                  [post['repo'] for post in source_dispatch_posts(case)] == ['dest/one', 'dest/two'])
+        assert_ok('source publication fingerprints the exact registered dispatch policy',
+                  installed.read_bytes() == recipe_bytes and
+                  saved['config_sha256'] == hashlib.sha256(recipe_bytes).hexdigest() and
+                  all(json.loads(row['body'])['event_type'] == policy['event_type']
+                      for row in state['plan']['requests']))
+        receipt_bytes = receipt.read_bytes()
+        recipe['dispatch'] = dict(enabled=True, event_type='changed-policy', repos=['dest/changed'])
+        installed.write_text(json.dumps(recipe))
+        (case / 'config.yaml').write_text(json.dumps({'dispatch': recipe['dispatch']}))
+        (case / 'control.json').write_text('{}')
+        recovered, recovery = source_dispatch_run(case, 'recover-recipe-dispatch',
+            ['release', 'dispatch', '--outbox', str(outbox)])
+        posts = source_dispatch_posts(case)
+        assert_ok('saved release recovery retains the original recipe selection after configuration edits',
+                  recovered.returncode == 0 and recovery['details']['status'] == 'accepted' and
+                  [post['repo'] for post in posts] == ['dest/one', 'dest/two', 'dest/two'] and
+                  json.loads(outbox.read_text())['plan'] == state['plan'] and
+                  receipt.read_bytes() == receipt_bytes)
+
+    if run('recipe-precedence'):
+        cases = [
+            ('partial', {'event_type': 'recipe-event'}, None, {}, 'recipe-event', ['dest/one', 'dest/two']),
+            ('null', None, None, {}, 'source|ready', ['dest/one', 'dest/two']),
+            ('null-fields', {'event_type': None, 'repos': None, 'enabled': None}, None, {},
+             'source|ready', ['dest/one', 'dest/two']),
+            ('environment', {'event_type': 'recipe-event', 'repos': ['dest/recipe']}, None,
+             {'DSR_DISPATCH_EVENT': 'environment-event', 'DSR_DISPATCH_REPOS': 'dest/environment'},
+             'environment-event', ['dest/environment']),
+            ('cli', {'event_type': 'recipe-event', 'repos': ['dest/recipe']},
+             ['--dispatch', '--dispatch-event', 'cli-event', '--dispatch-repos', 'dest/cli'],
+             {'DSR_DISPATCH_EVENT': 'environment-event', 'DSR_DISPATCH_REPOS': 'dest/environment'},
+             'cli-event', ['dest/cli']),
+            ('empty', {'repos': []}, None, {}, 'source|ready', []),
+        ]
+        for label, policy, flags, environment, event, repos in cases:
+            case, repo, recipe = source_dispatch_setup('recipe-precedence-' + label)
+            recipe['dispatch'] = policy
+            installed = case / 'repos.d' / 'app.yaml'
+            installed.write_text(json.dumps(recipe))
+            before = installed.read_bytes()
+            preview, envelope = source_dispatch_publish(case, flags=flags, dry=True, environment=environment)
+            assert_ok(label + ' source dispatch applies the established precedence and empty-selection policy',
+                      preview.returncode == 0 and envelope['details']['dispatch']['event'] == event and
+                      envelope['details']['dispatch']['repos'] == repos and
+                      envelope['details']['dispatch']['reason'] == ('dry_run' if repos else 'no_destinations'))
+            assert_ok(label + ' policy preview preserves the recipe and creates no publication or handoff',
+                      installed.read_bytes() == before and not source_dispatch_posts(case) and
+                      not (case / 'state' / 'source-only').exists() and not (case / 'state' / 'dispatch').exists())
+        case, repo, recipe = source_dispatch_setup('recipe-explicit-consent')
+        recipe['dispatch'] = dict(enabled=True, event_type='recipe-event', repos=['dest/recipe'])
+        (case / 'repos.d' / 'app.yaml').write_text(json.dumps(recipe))
+        refused, _ = source_dispatch_publish(case, 'missing-consent', flags=[])
+        assert_ok('configured source dispatch still requires explicit publication-time consent',
+                  refused.returncode == 4 and not source_dispatch_requests(case) and not source_dispatch_posts(case))
+        published, envelope = source_dispatch_publish(case, flags=['--no-dispatch'])
+        source_dispatch_public(case, published, envelope, 'source recipe explicit opt-out')
+        assert_ok('explicit source opt-out suppresses configured downstream work',
+                  'dispatch' not in envelope['details'] and not source_dispatch_posts(case) and
+                  not (case / 'state' / 'dispatch').exists())
+
+    if run('recipe-admission'):
+        for label, policy in [
+            ('mapping', 'dest/one'), ('unknown-key', {'destination': 'dest/one'}),
+            ('enabled', {'enabled': 'false'}), ('event', {'event_type': 'line\nbreak'}),
+            ('repos', {'repos': 'dest/one'}), ('entry', {'repos': ['dest/one', None]}),
+            ('destination', {'repos': ['bad/../repo']}),
+        ]:
+            case, repo, recipe = source_dispatch_setup('recipe-invalid-' + label)
+            recipe['dispatch'] = policy
+            installed = case / 'repos.d' / 'app.yaml'
+            installed.write_text(json.dumps(recipe))
+            selected_recipe = case / 'selected-source.yaml'
+            installed.rename(selected_recipe)
+            refused, _ = source_dispatch_run(case, 'invalid-import',
+                ['repos', 'add', 'owner/app', '--source-config', str(selected_recipe)])
+            assert_ok(label + ' source dispatch policy fails registration before configuration writes',
+                      refused.returncode == 4 and not installed.exists() and not (case / 'repos.yaml').exists())
+            selected_recipe.rename(installed)
+            refused, _ = source_dispatch_publish(case, flags=['--no-dispatch'])
+            assert_ok(label + ' invalid source recipe also refuses manual publication before API calls',
+                      refused.returncode == 4 and not source_dispatch_requests(case) and
+                      not source_dispatch_posts(case) and not (case / 'state' / 'source-only').exists())
 
     if run('delivery'):
         changed = {'dispatch': {'enabled': True, 'event_type': 'changed-after-create',

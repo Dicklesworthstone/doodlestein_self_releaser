@@ -10940,7 +10940,7 @@ without publishing again. Add --publish-draft to explicitly promote a retained
 draft; it requires --resume-receipt and cannot be combined with --draft.
 Use --tag instead of a version for a single-component crate or workspace tag.
 Choose exactly one --dispatch or --no-dispatch. --dispatch-event and
---dispatch-repos require --dispatch and override global dispatch configuration.
+--dispatch-repos require --dispatch and override recipe and global dispatch configuration.
 Dispatch runs only after a public release and its private success receipt have
 been verified. Drafts and dry-runs never create an outbox or send requests.
 Delivery failures are advisory; retry the retained outbox with release dispatch.
@@ -10985,16 +10985,7 @@ EOF
     config_sha=$(_gh_asset_sha256 "$config_file") || return 4
     config=$(_config_read_single_mapping_json "$config_file") || return 4
     [[ "$(_gh_asset_sha256 "$config_file")" == "$config_sha" ]] || return 4
-    if ! jq -e --arg tool "$tool" 'type == "object" and
-        (((keys) - ["tool_name","repo","local_path","publication_mode","enabled"]) | length == 0) and
-        ((has("enabled") | not) or (.enabled | type == "boolean")) and
-        (.tool_name == null or .tool_name == $tool) and
-        (.repo | type == "string" and length > 0) and
-        (.local_path | type == "string" and startswith("/")) and
-        .publication_mode == "source-only"' <<< "$config" >/dev/null; then
-        log_error "Source-only mode requires explicit configuration without binary release/build fields"
-        return 4
-    fi
+    _config_source_recipe_validate_json "$config" "$tool" || return $?
     # repos.yaml is a real legacy inheritance path. Do not allow an explicit
     # source-only file to shadow a binary contract/build entry there.
     local registry="${DSR_REPOS_FILE:-${DSR_CONFIG_DIR:-$HOME/.config/dsr}/repos.yaml}"
@@ -11016,9 +11007,9 @@ EOF
     path=$(jq -r '.local_path' <<< "$config") || return 4
     [[ "$repo" == */* ]] || repo="Dicklesworthstone/$repo"
     [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || return 4
-    # Freeze downstream selection before any release mutation. The narrow
-    # source-only recipe stays unchanged; CLI/environment/global dispatch
-    # configuration supplies the event and destinations. No outbox is created.
+    # Freeze downstream selection before any release mutation. Explicit CLI
+    # consent uses the same CLI/environment/recipe/global policy as binary
+    # releases. The complete recipe remains bound to publication custody.
     if [[ "$dispatch_choice" == --dispatch ]]; then
         local dispatch_cfg="" dispatch_enabled="" dispatch_selected=""
         _dsr_require dispatch || return $?
@@ -18335,7 +18326,8 @@ remains disabled. Without a selected recipe, registration alone does not make
 a tool buildable. --dry-run prints the exact selected recipe and writes nothing.
 
 --source-config imports a source-only recipe with tool_name, repo, local_path
-and publication_mode: source-only (plus optional boolean enabled). It writes
+and publication_mode: source-only, plus optional boolean enabled and typed
+dispatch policy (enabled, event_type, repos). It writes
 only repos.d, preserving the absence of a same-tool repos.yaml entry required
 by 'release source-only'. It cannot be combined with --build-config or --language.
 EOF

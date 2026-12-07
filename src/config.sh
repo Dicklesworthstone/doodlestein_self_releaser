@@ -1087,18 +1087,13 @@ _config_repos_render() {
 # deliberately narrow configuration, with a complete explicit import identity.
 _config_validate_source_recipe() {
     local name="$1" recipe="$2"
-    [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] &&
-        jq -e --arg name "$name" '
-            type == "object" and
-            ((keys - ["tool_name","repo","local_path","publication_mode","enabled"]) | length == 0) and
-            .tool_name == $name and .publication_mode == "source-only" and
-            (.repo | type == "string" and test("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$") and (test("[[:cntrl:]]") | not)) and
-            (.local_path | type == "string" and startswith("/") and (test("[[:cntrl:]]") | not)) and
-            ((has("enabled") | not) or (.enabled | type == "boolean"))
-        ' <<< "$recipe" >/dev/null || {
-            _config_init_error "Source-only recipe requires matching tool_name, repo, absolute local_path and publication_mode: source-only; only boolean enabled is optional"
-            return 4
-        }
+    _config_source_recipe_validate_json "$recipe" "$name" || return $?
+    jq -e --arg name "$name" '
+        .tool_name == $name and (.repo | contains("/"))
+    ' <<< "$recipe" >/dev/null || {
+        _config_init_error "Source-only imports require explicit matching tool_name and owner/repo identities"
+        return 4
+    }
 }
 
 # A source-only registration must not acquire legacy build authority while its
@@ -1608,16 +1603,28 @@ _config_source_recipe_validate_json() {
     local document="$1" tool="$2" expected_repo="${3:-}"
     [[ "$tool" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || return 4
     if ! jq -e --arg tool "$tool" --arg expected_repo "$expected_repo" '
+        def dispatch_policy:
+            . == null or (type == "object" and
+                ((keys - ["enabled","event_type","repos"]) | length == 0) and
+                (.enabled == null or (.enabled | type == "boolean")) and
+                (.event_type == null or (.event_type | type == "string" and
+                    length > 0 and length <= 100 and (test("[\\x00-\\x1f\\x7f]") | not))) and
+                (.repos == null or (.repos | type == "array" and all(.[];
+                    type == "string" and (test("[,\\x00-\\x1f\\x7f]") | not) and
+                    (gsub("^\\s+|\\s+$"; "") |
+                        test("^([A-Za-z0-9][A-Za-z0-9-]*/)?[A-Za-z0-9_.-]+$") and
+                        (split("/") | last | . != "." and . != ".."))))));
         type == "object" and
-        ((keys - ["tool_name","repo","local_path","publication_mode","enabled"]) | length == 0) and
+        ((keys - ["tool_name","repo","local_path","publication_mode","enabled","dispatch"]) | length == 0) and
         ((has("enabled") | not) or (.enabled | type == "boolean")) and
+        (.dispatch | dispatch_policy) and
         (.tool_name == null or .tool_name == $tool) and
         (.repo | type == "string" and test("^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)?$") and (test("[[:cntrl:]]") | not)) and
         (.local_path | type == "string" and startswith("/") and (test("[[:cntrl:]]") | not)) and
         .publication_mode == "source-only" and
         ($expected_repo == "" or (.repo | ascii_downcase) == ($expected_repo | ascii_downcase))
     ' <<< "$document" >/dev/null; then
-        _cfg_log_error "Source-only recipes require matching source metadata without binary release/build fields"
+        _cfg_log_error "Source-only recipes require matching source metadata, typed dispatch policy and supported publication fields"
         return 4
     fi
 }

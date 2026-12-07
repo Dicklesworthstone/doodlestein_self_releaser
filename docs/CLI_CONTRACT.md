@@ -2907,8 +2907,11 @@ dsr release source-only <tool> <version> --notes-file <file> --no-dispatch \
 Choose exactly one explicit `--dispatch` or `--no-dispatch`. Duplicate or
 conflicting choices are refused. `--dispatch-event` and `--dispatch-repos`
 each accept one nonempty argument and require `--dispatch`. Event and repository
-selection follows CLI, environment and global configuration precedence; the
-narrow source-only recipe schema is unchanged. The selected event, destination
+selection follows CLI, environment, recipe and global configuration precedence.
+Source-only recipes may include a typed `dispatch` mapping with `enabled`,
+`event_type` and `repos`. Missing or null fields inherit, while an explicit empty
+`repos` array selects zero destinations. Explicit `--dispatch` takes precedence
+over `dispatch.enabled: false`; `--no-dispatch` suppresses delivery. The selected event, destination
 syntax and dispatch retry settings are validated before any publication
 mutation. Destinations are normalized and deduplicated, then the selected
 event and complete set are held for this invocation. Later configuration
@@ -3970,7 +3973,12 @@ remains supported and reports when no build recipe exists.
 `repos add --source-config FILE` imports an explicit source publication recipe
 into `repos.d/TOOL.yaml`, without creating or changing `repos.yaml`. The mapping
 must contain exactly `tool_name`, `repo`, an absolute existing `local_path`, and
-`publication_mode: source-only`, with optional boolean `enabled`. Tool names must
+`publication_mode: source-only`, with optional boolean `enabled` and a `dispatch`
+mapping. Dispatch policy accepts boolean `enabled`, an event string of 1–100
+characters, and an array of destination repository names. Missing or null
+dispatch fields inherit the next policy level. Registration, inspection,
+configuration validation and publication share the same typed admission.
+Tool names must
 match the source-only publisher's letters, digits, underscores and hyphens
 (starting with a letter or digit). Binary settings, inheritance, language and
 targets are rejected. `--source-config` cannot be combined with `--build-config`
