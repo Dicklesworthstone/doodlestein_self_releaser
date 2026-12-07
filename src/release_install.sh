@@ -209,9 +209,51 @@ def runtime_file_mode(item):
     return 0o755 if item["path"].startswith("libexec/") else 0o644
 
 
+def check_runtime_paths(items):
+    destinations = {}
+    for item in items:
+        parts = item["path"].split("/")
+        for i in range(1, len(parts) + 1):
+            path = "/".join(parts[:i])
+            kind = "leaf" if i == len(parts) else "dir"
+            previous = destinations.get(path.casefold())
+            need(previous is None or (kind == "dir" and previous == (path, kind)),
+                 "colliding runtime file destinations: " + item["path"], 4)
+            destinations[path.casefold()] = (path, kind)
+
+
+def expand_data_trees(selected, extracted):
+    files = list(selected.get("files", []))
+    visited = 0
+    for tree in selected.get("trees", []):
+        archive = extracted[tree["artifact"]]
+        root = plain(archive / tree["member"], "dir")
+        start = len(files)
+        pending = [root]
+        while pending:
+            with os.scandir(plain(pending.pop(), "dir")) as entries:
+                for entry in entries:
+                    visited += 1
+                    need(visited <= 32768, "runtime trees exceed 32768 entries", 4)
+                    source = Path(entry.path)
+                    suffix = source.relative_to(root).as_posix()
+                    destination = tree["path"] + "/" + suffix
+                    archive_member = tree["member"] + "/" + suffix
+                    need(member(destination) and member(archive_member), "invalid runtime tree entry: " + suffix, 4)
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(source)
+                    else:
+                        need(entry.is_file(follow_symlinks=False), "runtime tree entry is not a regular file: " + suffix)
+                        need(len(files) < 4096, "runtime selection exceeds 4096 files", 4)
+                        files.append(dict(path=destination, artifact=tree["artifact"], member=archive_member))
+        need(len(files) > start, "selected runtime tree contains no files: " + tree["member"], 4)
+    check_runtime_paths(files)
+    return sorted(files, key=lambda item: item["path"])
+
+
 def recipe(value, contract=None):
     fields = {"schema_version", "target", "executables"}
-    need(isinstance(value, dict) and fields <= set(value) <= fields | {"target_triple", "files"} and
+    need(isinstance(value, dict) and fields <= set(value) <= fields | {"target_triple", "files", "trees"} and
          type(value["schema_version"]) is int and value["schema_version"] == 1 and
          isinstance(value["target"], str) and re.fullmatch(PLATFORM_PATTERN, value["target"]) and
          not value["target"].startswith("windows/") and
@@ -225,25 +267,28 @@ def recipe(value, contract=None):
     need(len({e["name"].lower() for e in value["executables"]}) == len(value["executables"]), "colliding executable names", 4)
     if "files" in value:
         need(isinstance(value["files"], list) and len(value["files"]) <= 256, "invalid runtime file selections", 4)
-        destinations = {}
         for item in value["files"]:
             need(isinstance(item, dict) and {"path", "artifact"} <= set(item) <= {"path", "artifact", "member"} and
                  member(item["path"]) and item["path"].startswith(("share/", "lib/", "libexec/")) and name(item["artifact"]) and
                  ("member" not in item or member(item["member"])), "invalid runtime file selection", 4)
-            parts = item["path"].split("/")
-            for i in range(1, len(parts) + 1):
-                path = "/".join(parts[:i])
-                kind = "file" if i == len(parts) else "dir"
-                previous = destinations.get(path.casefold())
-                need(previous is None or (kind == "dir" and previous == (path, kind)),
-                     "colliding runtime file destinations: " + item["path"], 4)
-                destinations[path.casefold()] = (path, kind)
         if value["files"]:
             value["files"].sort(key=lambda item: item["path"])
         else:
             # An explicitly empty data selection is the existing executable-
             # only recipe, including its canonical receipt and generation ID.
             del value["files"]
+    if "trees" in value:
+        need(isinstance(value["trees"], list) and len(value["trees"]) <= 64, "invalid runtime tree selections", 4)
+        for item in value["trees"]:
+            need(isinstance(item, dict) and set(item) == {"path", "artifact", "member"} and
+                 member(item["path"]) and item["path"].startswith("share/") and
+                 name(item["artifact"]) and member(item["member"]), "invalid runtime tree selection", 4)
+        if value["trees"]:
+            value["trees"].sort(key=lambda item: item["path"])
+        else:
+            del value["trees"]
+    # Reserve each whole destination tree before consulting archive contents.
+    check_runtime_paths(value.get("files", []) + value.get("trees", []))
     if contract is not None:
         # Independent output policy is checked before network acquisition. It
         # cannot authenticate bytes; the complete signed snapshot still must.
@@ -259,7 +304,7 @@ def recipe(value, contract=None):
             need("target_triple" not in value or "target_triple" not in asset or
                  value["target_triple"] == asset["target_triple"],
                  "recipe compiler differs from the independent asset contract", 4)
-        for item in value.get("files", []):
+        for item in value.get("files", []) + value.get("trees", []):
             asset = assets.get(item["artifact"])
             need(asset is not None and runtime_target_matches(item, asset["target"], value["target"]) and
                  ((asset["archive_format"] in ("binary", "none")) == ("member" not in item)),
@@ -551,7 +596,8 @@ try:
                      "executable artifact differs from the selected compiler variant: " + item["artifact"], 4)
             need((records[item["artifact"]]["archive_format"] in ("binary", "none")) == ("member" not in item),
                  "raw artifacts forbid member; archives require member", 4)
-        for item in selected.get("files", []):
+        runtime = selected.get("files", []) + selected.get("trees", [])
+        for item in runtime:
             record = records.get(item["artifact"])
             need(record is not None and runtime_target_matches(item, record["target"], selected["target"]),
                  "runtime file has no signed payload for its destination and target: " + item["path"], 4)
@@ -567,7 +613,7 @@ try:
         copy_pinned(snapshot / "release.intoto.jsonl", staged / "release.intoto.jsonl", verified["statement_sha256"])
         copy_pinned(snapshot / "release.intoto.jsonl.minisig", staged / "release.intoto.jsonl.minisig", verified["signature_sha256"])
         extracted = {}
-        selections = selected["executables"] + selected.get("files", [])
+        selections = selected["executables"] + runtime
         for number, artifact in enumerate(sorted({e["artifact"] for e in selections})):
             record = records[artifact]
             local = work / ("artifact-%d" % number)
@@ -595,11 +641,12 @@ try:
             if "target_triple" in selected:
                 installed[-1]["target_triple"] = selected["target_triple"]
         installed_files = []
-        for path in sorted(data_directories(selected.get("files", [])), key=lambda p: (p.count("/"), p)):
+        runtime_files = expand_data_trees(selected, extracted)
+        for path in sorted(data_directories(runtime_files), key=lambda p: (p.count("/"), p)):
             folder = staged / path
             folder.mkdir(mode=0o755)
             folder.chmod(0o755)
-        for item in selected.get("files", []):
+        for item in runtime_files:
             source = extracted[item["artifact"]]
             if "member" in item:
                 source /= item["member"]

@@ -86,9 +86,12 @@ with `$ORIGIN/../lib` can load it. Data files and libraries receive mode
 **0644**. A helper under `libexec/` follows the same signed platform and
 compiler selection as a library and receives mode **0755**. Applications
 can invoke the helper by its generation-relative path. Required directories
-and public executables receive **0755**. Select each file explicitly;
-the installer does not copy unlisted archive content, generate configuration,
-run hooks or provide a runtime destination override.
+and public executables receive **0755**. To ship a directory of assets together, add a `trees` entry
+such as `{"path":"share/demo/ui","artifact":"demo-linux.tar.gz","member":"dist/ui"}`.
+The installer copies the regular files beneath that signed archive directory,
+preserves relative paths, and records a digest for each installed file.
+See [runtime data directories](RELEASE_INSTALLATION.md#install-a-directory-of-runtime-data)
+for selection limits and collision rules.
 
 Every destination is a safe relative path beneath `share/`, `lib/` or `libexec/`, with at most 256
 files per recipe. The captured installation engine rejects traversal, duplicate

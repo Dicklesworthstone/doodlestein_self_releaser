@@ -133,7 +133,8 @@ def sign(proof):
                         "-t", "dsr installer variant test"], check=True, capture_output=True, timeout=30)
 
 
-def make_snapshot(label, variants=(gnu, musl), explicit=True, with_data=False, workflow=False, legacy=False, libraries=False):
+def make_snapshot(label, variants=(gnu, musl), explicit=True, with_data=False, workflow=False, legacy=False, libraries=False,
+                  web_assets=False):
     base = work / label
     base.mkdir()
     snapshot = base / "snapshot"
@@ -203,9 +204,19 @@ def make_snapshot(label, variants=(gnu, musl), explicit=True, with_data=False, w
         shared = base / "shared-members"
         (shared / "texts").mkdir(parents=True)
         (shared / "texts/shared.txt").write_text("Owned shared archive data\n")
-        subprocess.run(["bash", "-c", 'source "$1"; packaging_build_archive tar.gz "$2" "$3" texts/shared.txt', "_",
-                        str(runtime / "packaging.sh"), str(assets / "resources.tar.gz"), str(shared)],
-                       env=env, check=True, capture_output=True, timeout=30)
+        if web_assets:
+            ui = shared / "ui/assets"
+            ui.mkdir(parents=True)
+            for index in range(257):
+                (ui / f"chunk-{index:03d}.js").write_text(f"export default {index};\n")
+            with tarfile.open(assets / "resources.tar.gz", "w:gz") as archive:
+                for path in sorted(shared.rglob("*")):
+                    if path.is_file():
+                        archive.add(path, arcname=path.relative_to(shared).as_posix(), recursive=False)
+        else:
+            subprocess.run(["bash", "-c", 'source "$1"; packaging_build_archive tar.gz "$2" "$3" texts/shared.txt', "_",
+                            str(runtime / "packaging.sh"), str(assets / "resources.tar.gz"), str(shared)],
+                           env=env, check=True, capture_output=True, timeout=30)
         file = assets / "resources.tar.gz"
         rows.append(dict(name=file.name, target="additional", archive_format="tar.gz", sha256=digest(file), size_bytes=file.stat().st_size))
         foreign = assets / "foreign.json"
@@ -617,6 +628,55 @@ def private_helper_cases(snapshot, matrix, library):
     check("changed private helper permissions block generation reuse", data_state(prefix) == drift)
 
 
+def runtime_tree_cases():
+    snapshot, _ = make_snapshot("runtime-trees", with_data=True, web_assets=True)
+    targets = [target, "windows/arm64"]
+    selected = recipe_for(0, gnu)
+    shared = dict(path="share/app/web", artifact="resources.tar.gz", member="ui")
+    docs = dict(path="share/app/docs", artifact="payload-0.tar.gz", member="docs")
+    selected["trees"] = [shared, docs]
+    installed, prefix = install("runtime-tree", snapshot, selected, policy_targets=targets)
+    files = {row["path"]: row for row in installed.get("files", [])}
+    check("two directory selections install 259 authenticated files", len(files) == 259)
+    for name, row in files.items():
+        path = prefix / "current" / name
+        assert stat.S_IMODE(path.stat().st_mode) == 0o644 and row["sha256"] == digest(path)
+    chunk = "share/app/web/assets/chunk-256.js"
+    check("nested UI chunks keep their exact relative paths, signed origin and bytes",
+          (prefix / "current" / chunk).read_text() == "export default 256;\n" and
+          files[chunk]["member"] == "ui/assets/chunk-256.js" and files[chunk]["target"] == "additional")
+    check("platform tree retains its signed compiler variant and empty data file",
+          files["share/app/docs/EMPTY"]["size_bytes"] == 0 and files["share/app/docs/help.txt"]["target_triple"] == gnu)
+    check("a sibling directory in the same signed archive is excluded", not (prefix / "current/share/app/texts").exists() and
+          all("shared.txt" not in row["member"] for row in files.values()))
+    before = data_state(prefix)
+    selected["trees"].reverse()
+    reused, _ = install("runtime-tree-reordered", snapshot, selected, prefix, policy_targets=targets)
+    check("tree reordering preserves exact installed generation", reused["generation"] == installed["generation"] and
+          not reused["activated"] and data_state(prefix) == before)
+    for label, tree, extra_files, status in (
+            ("wrong-variant", dict(docs, artifact="payload-1.tar.xz"), [], 4),
+            ("raw", dict(shared, artifact="runtime.json"), [], 4),
+            ("missing", dict(shared, member="missing"), [], 7),
+            ("file-overlap", shared, [dict(path="share/app/web/icon", artifact="runtime.json")], 4),
+            ("library", dict(shared, path="lib/private"), [], 4)):
+        bad = dict(selected, trees=[tree], files=extra_files)
+        install("runtime-tree-" + label, snapshot, bad, prefix, status, ("--replace",), targets)
+        check(label + " refusal preserves the active generation", data_state(prefix) == before)
+    oversized = dict(selected, trees=[dict(shared, path=f"share/copy-{index}") for index in range(16)])
+    install("runtime-tree-file-limit", snapshot, oversized, prefix, 4, ("--replace",), targets)
+    check("the combined file limit applies across separate destinations", data_state(prefix) == before)
+    (prefix / "current" / chunk).write_text("changed")
+    install("runtime-tree-drift", snapshot, selected, prefix, 7, policy_targets=targets)
+    check("retained tree drift is refused without repair", (prefix / "current" / chunk).read_text() == "changed")
+
+
+if os.environ.get("DSR_INSTALL_TREES_ONLY") == "1":
+    runtime_tree_cases()
+    print("Results: %d passed, %d failed\nEvidence: %s" % (passed, failed, work), flush=True)
+    sys.exit(1 if failed else 0)
+if not any(os.environ.get(key) == "1" for key in ("DSR_INSTALL_DATA_ONLY", "DSR_INSTALL_LIBRARIES_ONLY")):
+    runtime_tree_cases()
 if os.environ.get("DSR_INSTALL_DATA_ONLY") != "1":
     runtime_library_cases()
 if os.environ.get("DSR_INSTALL_LIBRARIES_ONLY") == "1":

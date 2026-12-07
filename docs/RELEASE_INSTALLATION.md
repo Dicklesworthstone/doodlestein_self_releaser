@@ -242,6 +242,38 @@ The application must know how to locate its data under the generation's
 application configuration. Treat these installed files as immutable release
 content; keep mutable application state outside the managed generations.
 
+### Install a directory of runtime data
+
+Use `trees` when a release contains a directory of data whose filenames vary
+with each build, such as compiled JavaScript and CSS. The following recipe
+selects every regular file under `dist/ui/` in the signed archive:
+
+```json
+{
+  "schema_version": 1,
+  "target": "linux/amd64",
+  "executables": [{"name": "demo", "artifact": "demo-linux.tar.gz", "member": "bin/demo"}],
+  "trees": [{"path": "share/demo/ui", "artifact": "demo-linux.tar.gz", "member": "dist/ui"}]
+}
+```
+
+For example, `dist/ui/assets/main.ef9c.js` is installed as
+`current/share/demo/ui/assets/main.ef9c.js`. Each entry names an archive
+directory and reserves its entire destination under `share/`. Files and
+other trees may occupy sibling paths. Overlapping selections, case-aliased
+destinations, invalid member names, links and trees containing no files are
+rejected. Empty files are included and empty directories are omitted.
+All files receive mode 0644 and the directories needed to reach them receive
+mode 0755.
+
+A recipe may select up to 64 trees and 4096 runtime files after expansion,
+including any entries in `files`. Tree traversal visits at most 32768 files and
+subdirectories across all selections. Archives may be release-wide or selected
+for the installation platform and compiler variant. The installation receipt
+lists each file's exact member, destination, digest and size. Generation
+reuse and rollback verify that expanded inventory. Generated release
+installers accept `trees` in their embedded recipes using the same rules.
+
 ## Authenticate and install
 
 First fetch a complete snapshot using the independent trust policy documented in
