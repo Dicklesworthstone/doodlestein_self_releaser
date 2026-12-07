@@ -210,10 +210,15 @@ XWIN_TARGETS = {"windows/amd64": "x86_64-pc-windows-msvc", "windows/arm64": "aar
 def xwin_target(job):
     return XWIN_TARGETS[job["targets"][0]]
 
+def xwin_names(job):
+    if "library" in job:
+        return [job["library"]]
+    return job["binaries"] if "binaries" in job else [job["binary"]]
+
 def xwin_assets(job):
-    binaries = job["binaries"] if "binaries" in job else [job["binary"]]
-    return sorted([{"name": job.get("asset_name", binary + "-" + xwin_target(job) + ".exe"),
-                    "target": job["targets"][0], "archive_format": "binary"} for binary in binaries],
+    suffix = ".dll" if "library" in job else ".exe"
+    return sorted([{"name": job.get("asset_name", item + "-" + xwin_target(job) + suffix),
+                    "target": job["targets"][0], "archive_format": "binary"} for item in xwin_names(job)],
                   key=lambda a: a["name"])
 
 def validate(value, plan_dir=None):
@@ -260,10 +265,12 @@ def validate(value, plan_dir=None):
             require(type(job.get("resume", False)) is bool, "native resume must be boolean", 4)
         elif kind == "xwin":
             require({"project", "toolchain_manifest", "toolchain_sha256"} <= set(job) and
-                    set(job) <= base | {"project", "toolchain_manifest", "toolchain_sha256", "binary", "binaries", "package", "asset_name", "siblings", "cargo_cache", "cache_dir", "offline", "features", "all_features", "no_default_features", "profile"} and
-                    ("binary" in job) != ("binaries" in job), "xwin requires exactly one of binary or binaries", 4)
+                    set(job) <= base | {"project", "toolchain_manifest", "toolchain_sha256", "binary", "binaries", "library", "package", "asset_name", "siblings", "cargo_cache", "cache_dir", "offline", "features", "all_features", "no_default_features", "profile"} and
+                    len(set(job) & {"binary", "binaries", "library"}) == 1, "select xwin binary, binaries or library", 4)
             path(job["project"]); path(job["toolchain_manifest"])
-            binaries = job["binaries"] if "binaries" in job else [job["binary"]]
+            binaries = xwin_names(job)
+            if "library" in job:
+                require(matches(job["library"], r"[A-Za-z][A-Za-z0-9_]{0,127}"), "invalid Rust cdylib target name", 4)
             require(sha(job["toolchain_sha256"]) and isinstance(binaries, list) and 1 <= len(binaries) <= 32 and
                     all(matches(b, r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}") for b in binaries) and
                     len({b.casefold() for b in binaries}) == len(binaries), "invalid toolchain pin or binary set", 4)
@@ -296,8 +303,9 @@ def validate(value, plan_dir=None):
                     if not job[key]:
                         del job[key]
             if "asset_name" in job:
-                require(len(binaries) == 1 and name(job["asset_name"]) and job["asset_name"].endswith(".exe"),
-                        "asset_name can rename only one executable", 4)
+                suffix = ".dll" if "library" in job else ".exe"
+                require(len(binaries) == 1 and name(job["asset_name"]) and job["asset_name"].endswith(suffix),
+                        "asset_name must match the single selected output kind", 4)
             if "required_assets" in value:
                 expected_assets = [a for a in value["required_assets"] if a["target"] == job["targets"][0]]
                 if explicit_variants and sum(v["target"] == job["targets"][0] for v in value["required_variants"]) > 1:
@@ -478,7 +486,7 @@ def require_xwin_inventory(job, manifest, pin):
             "invalid xwin artifact inventory")
     actual = sorted([{k: a.get(k) for k in ("name", "target", "archive_format")} for a in value["artifacts"]],
                     key=lambda a: a["name"])
-    require(actual == xwin_assets(job), "xwin output omits or changes selected executables")
+    require(actual == xwin_assets(job), "xwin output omits or changes selected assets")
     require(all(a.get("target_triple") == xwin_target(job) for a in value["artifacts"]),
             "xwin artifact target triple differs from the build plan")
     environments = value.get("build_environments", [])
@@ -502,6 +510,13 @@ def require_xwin_inventory(job, manifest, pin):
                     for arg in argv[1 + len(prefix):]),
             "xwin build command does not attest the selected Cargo profile")
     has_selection = "feature_selection" in environment
+    if "library" in job:
+        selected = environment.get("cargo_metadata")
+        require(isinstance(selected, dict) and selected.get("target_kind") == "cdylib" and
+                selected.get("binary") == job["library"] and
+                ("package" not in job or selected.get("package") == job["package"]) and
+                argv.count("--lib") == 1 and "--bin" not in argv,
+                "xwin build does not attest the selected Rust cdylib", 7)
     if has_selection or job.get("features") or job.get("all_features") or job.get("no_default_features"):
         expected = {"features": job.get("features", []), "all_features": job.get("all_features", False),
                     "no_default_features": job.get("no_default_features", False)}
@@ -583,8 +598,8 @@ def xwin_command(job, attempt):
                "--project", job["project"], "--run-dir", str(attempt / "run"),
                "--release-repo", plan["repo"], "--release-tag", plan["tag"], "--source-sha", plan["source_sha"],
                "--tool", plan["tool"], "--timeout", str(job["timeout"])]
-    for binary in job["binaries"] if "binaries" in job else [job["binary"]]:
-        command += ["--bin", binary]
+    for item in xwin_names(job):
+        command += ["--lib" if "library" in job else "--bin", item]
     for key, option in (("package", "--package"), ("profile", "--profile"), ("asset_name", "--asset-name"),
                         ("cargo_cache", "--cargo-cache"), ("cache_dir", "--cache-dir")):
         if key in job:

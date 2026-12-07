@@ -93,6 +93,9 @@ if role == 'cargo':
         selected = [b for b, p in spec if p == package]
         version = '9.9.9' if mode == 'bad-version' and 'client' in selected else '1.2.3'
         binaries = [{'name':b, 'kind':['bin'], 'src_path':str(root/b/'main.rs')} for b in selected]
+        if mode.startswith('library-') and 'server' in selected:
+            crate = 'rlib' if mode == 'library-wrong-crate' else 'cdylib'
+            binaries.append({'name':'plugin', 'kind':[crate], 'crate_types':[crate], 'src_path':str(root/'server/lib.rs')})
         if mode == 'metadata-missing': binaries = [b for b in binaries if b['name'] != 'client']
         if mode == 'inactive-feature':
             for b in binaries:
@@ -119,13 +122,27 @@ else:
 binaries = [args[i+1] for i, v in enumerate(args) if v == '--bin']
 packages = [args[i+1] for i, v in enumerate(args) if v == '--package']
 release = '--message-format=json' in args
-if release: assert sorted(packages) == sorted({p for b, p in spec if b in binaries})
+if '--lib' in args:
+    assert not binaries and packages == ['server-package']
+elif release: assert sorted(packages) == sorted({p for b, p in spec if b in binaries})
 assert os.environ['XWIN_CROSS_COMPILER'] == 'clang' and not os.environ.get('UNRELATED_SECRET')
 profile_dir = {'dev':'debug', 'test':'debug', 'bench':'release'}.get(profile, profile)
 if mode == 'wrong-output-profile': profile_dir = 'release'
 output = Path(os.environ['CARGO_TARGET_DIR'])/'aarch64-pc-windows-msvc'/profile_dir
 output.mkdir(parents=True)
 messages = []
+if '--lib' in args:
+    dll = output/'plugin.dll'
+    obj = Path(os.environ['TMPDIR'])/'plugin.obj'
+    subprocess.run(['clang','--target=aarch64-pc-windows-msvc','-ffreestanding','-c',str(root/'server/plugin.c'),'-o',str(obj)],check=True)
+    flags = ['/entry:value','/subsystem:console'] if mode=='library-exe' else ['/dll','/noentry','/export:value']
+    subprocess.run(['lld-link','/nodefaultlib','/machine:arm64','/out:'+str(dll),*flags,str(obj)],check=True)
+    message = {'reason':'compiler-artifact','package_id':identity('server-package'),'features':[],
+               'target':{'name':'plugin','kind':['cdylib'],'crate_types':['cdylib'],'src_path':str(root/'server/lib.rs')},
+               'profile':{'test':False},'executable':None,'filenames':[str(dll.with_suffix('.lib')),str(dll)]}
+    if mode=='library-wrong-filename': message['filenames']=[str(output/'another.dll')]
+    if mode=='library-wrong-provider': message['package_id']=identity('client-package')
+    messages.append(message)
 for binary in binaries:
     exe = output/(binary+'.exe')
     if binary == 'client' and mode == 'fail-secondary': sys.exit(42)
@@ -181,6 +198,9 @@ if release:
         write(p/'Cargo.toml', '[workspace]\nmembers=["server","client"]\n[profile.ship]\ninherits="release"\n')
         write(p/'Cargo.lock', 'version = 3\n')
         write(p/'mode', mode+'\n')
+        if mode.startswith('library-'):
+            write(p/'server/lib.rs', '// Cargo protocol fixture\n')
+            write(p/'server/plugin.c', 'int value(void) { return 42; }\n')
         for number, binary in enumerate(('server', 'client'), 1):
             write(p/binary/'Cargo.toml', f'[package]\nname="{binary}-package"\nversion="1.2.3"\n')
             write(p/binary/'main.rs', 'fn main() {}\n')
@@ -219,6 +239,17 @@ if release:
         return output, receipt
     good, receipt = build('cross-package')
     check('two binaries are retained, without a misleading single artifact', len(receipt['artifacts'])==2 and 'artifact' not in receipt)
+    libargs = ('--lib','plugin','--package','server-package')
+    libdir, lib = build('library-good', binaries=(), extra=libargs)
+    asset = lib['artifact']
+    check('linked DLL is admitted with target-qualified name and native Cargo library selection',
+          asset['target_kind']=='cdylib' and asset['library']=='plugin' and
+          asset['name']=='plugin-aarch64-pc-windows-msvc.dll' and not (libdir/'artifacts'/asset['name']).stat().st_mode & 0o111 and
+          lib['command'].count('--lib')==1 and '--bin' not in lib['command'])
+    for mode in ('library-wrong-crate','library-wrong-filename','library-wrong-provider','library-exe'):
+        build(mode, 7, binaries=(), extra=libargs)
+    build('mixed-library-and-bin', 4, binaries=('server',), extra=libargs)
+    build('wrong-library-suffix', 4, binaries=(), extra=libargs+('--asset-name','plugin.exe'))
     check('each independently linked binary has different bytes', len({a['sha256'] for a in receipt['artifacts']})==2)
     check('both executables pass ARM64 PE admission', all(a['machine_code']==0xAA64 and a['format']=='PE32+' for a in receipt['artifacts']))
     check('one Cargo invocation builds both selected packages', (good/'protocol-calls').read_text().splitlines()==['cargo','cargo-xwin','cargo'])

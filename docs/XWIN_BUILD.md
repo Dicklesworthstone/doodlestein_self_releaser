@@ -31,7 +31,15 @@ bash scripts/xwin-build.sh \
 
 `--run-dir` must be a new absolute directory with an existing parent. No prior
 run is overwritten or implicitly resumed. `--package NAME` selects a workspace
-package. `--bin NAME` is mandatory. The default Cargo profile is `release`.
+package. Select executables with `--bin NAME` or a Rust library with `--lib NAME`.
+For a DLL, use the Cargo library target name (for example `demo_plugin` from
+`[lib]` with `crate-type = ["cdylib"]`). The release runner resolves the
+workspace provider and checks Cargo's reported DLL filename, source and features.
+It verifies the PE architecture and DLL flag, accepts DLLs without a DllMain
+entry point, and copies the selected DLL with data-file permissions. Companion
+import libraries and debug symbols remain in the compiler's output directory.
+The default release asset name is `NAME-TARGET.dll`. Use `--asset-name NAME.dll`
+to choose the published filename. The default Cargo profile is `release`.
 Use `--profile NAME` to select a built-in profile or a custom profile from
 the pinned workspace, such as `--profile release-interactive`. All selected
 executables use that profile. Cargo reports executables under `debug/` for

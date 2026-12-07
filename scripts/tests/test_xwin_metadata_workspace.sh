@@ -78,6 +78,9 @@ cat > "$WORK/project/worker/Cargo.toml" <<'TOML'
 name = "worker-package"
 version = "1.2.3"
 edition = "2021"
+[lib]
+name = "worker_plugin"
+crate-type = ["rlib", "cdylib"]
 [features]
 hidden = []
 extra = []
@@ -91,12 +94,20 @@ path = "src/hidden.rs"
 required-features = ["hidden"]
 TOML
 printf 'fn main() { println!("worker-package"); }\n' > "$WORK/project/worker/src/main.rs"
+printf 'pub extern "C" fn plugin_value() -> u32 { 7 }\n' > "$WORK/project/worker/src/lib.rs"
 printf 'fn main() { println!("hidden-package"); }\n' > "$WORK/project/worker/src/hidden.rs"
 cargo generate-lockfile --offline --manifest-path "$WORK/project/Cargo.toml" > "$WORK/lock.log" 2>&1 || exit 1
 cargo metadata --locked --offline --format-version 1 --filter-platform aarch64-pc-windows-msvc \
     --manifest-path "$WORK/project/Cargo.toml" > "$WORK/metadata.json" 2> "$WORK/metadata.log" || exit 1
 check 'real metadata distinguishes all members from the one default member' jq -e \
     '(.workspace_members | length) == 3 and (.workspace_default_members | length) == 1' "$WORK/metadata.json"
+STATUS=0
+xwin_source_metadata "$WORK/metadata.json" "$WORK/project" worker_plugin worker-package \
+    "$WORK/plugin-graph.json" 1.2.3 '' '["worker_plugin"]' cdylib > "$WORK/plugin-selection.json" || STATUS=$?
+check 'Cargo metadata selects the cdylib provider outside default members' equal "$STATUS" 0
+check 'the receipt binds the library kind, source, and owning package' \
+    jq -e '.target_kind=="cdylib" and .binary_source=="worker/src/lib.rs" and .package=="worker-package"' \
+    "$WORK/plugin-selection.json"
 
 # Prove Cargo itself admits this explicit package/bin family before asking the
 # selector. These are exactly the package arguments the xwin runner emits.

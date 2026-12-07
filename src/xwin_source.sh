@@ -1255,14 +1255,15 @@ PY
 # package must come from the primary snapshot or an explicitly pinned sibling.
 # The optional seventh argument is the verified source-set receipt (or empty),
 # never a filesystem allowlist. The eighth is a JSON array of requested binary
-# names; the fourth argument optionally restricts all binaries to one package.
+# names; the fourth argument optionally restricts all targets to one package.
+# The ninth selects a Rust cdylib instead of binary targets.
 # Unlisted/absolute path escapes remain errors. All selections share one graph.
 # stdout is a small selection receipt; the full canonical graph stays in a file.
 # Resolved remote source bytes are bound in the selection too. The runner's
 # before/after selection comparison therefore gates changed dependencies even
 # when Cargo reports the same graph, versions, features and source identifiers.
 xwin_source_metadata() {
-    [[ $# == 6 || $# == 7 || $# == 8 ]] || return 4
+    (( $# >= 6 && $# <= 9 )) || return 4
     command -v python3 >/dev/null && command -v jq >/dev/null || return 3
     local selection selected_packages dependency_sources module_dir
     module_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P) || return 3
@@ -1341,7 +1342,9 @@ try:
                 local_file(target["src_path"])
     defaults = graph.get("workspace_default_members", [graph["resolve"].get("root")])
     require(isinstance(defaults, list) and set(defaults) <= set(members), "invalid default workspace selection")
-    binaries = json.loads(sys.argv[8]) if len(sys.argv) == 9 else [binary]
+    binaries = json.loads(sys.argv[8]) if len(sys.argv) >= 9 else [binary]
+    kind = sys.argv[9] if len(sys.argv) == 10 else "bin"
+    require(kind in ("bin", "cdylib") and (kind == "bin" or binaries == [binary]), "invalid Cargo target selection")
     require(isinstance(binaries, list) and 1 <= len(binaries) <= 32 and all(
         isinstance(b, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", b)
         for b in binaries) and binaries[0] == binary and
@@ -1359,7 +1362,9 @@ try:
             if package and p["name"] != package:
                 continue
             for target in p["targets"]:
-                if target["name"] == binary_name and "bin" in target["kind"]:
+                kinds = target["kind"]
+                library = "cdylib" in target.get("crate_types", []) and ("cdylib" in kinds or "lib" in kinds)
+                if target["name"] == binary_name and (library if kind == "cdylib" else "bin" in kinds):
                     candidates.append((p, target))
         require(len(candidates) == 1, "binary/package selection is missing or ambiguous: " + binary_name)
         selected, target = candidates[0]
@@ -1371,6 +1376,8 @@ try:
                            "binary": binary_name, "manifest": local_file(selected["manifest_path"], primary_only=True),
                            "binary_source": local_file(target["src_path"], primary_only=True),
                            "features": sorted(selected_nodes[0]["features"])})
+        if kind == "cdylib":
+            selections[-1]["target_kind"] = kind
     reachable, pending = set(), [s["package_id"] for s in selections]
     by_id = {node["id"]: node for node in nodes}
     while pending:

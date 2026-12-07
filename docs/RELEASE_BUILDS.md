@@ -315,7 +315,13 @@ build both architectures from the same committed project and shared prepared-vie
 cache, with independent attempt directories and architecture-specific view keys.
 The compiler result, producer environment, pinned toolchain and each artifact's
 target triple must all agree with the job before its output is admitted.
-An optional `profile` selects the Cargo build profile for all binaries in that job.
+Select a Windows Rust plugin with `"library": "demo_plugin"` in place of
+`binary` or `binaries`. The exact Cargo library target must produce a
+`cdylib`. The job emits a target-qualified DLL, or the filename chosen by
+`asset_name` ending in `.dll`. The manifest retains the library's Cargo provider
+and compiler selection. Its required asset uses `archive_format: "binary"`.
+
+An optional `profile` selects the Cargo build profile for the outputs in that job.
 For example, `"profile": "release-interactive"` selects a custom workspace
 profile. The default is `release`. The coordinator verifies the selected
 profile in the retained build command when admitting or reusing a result.

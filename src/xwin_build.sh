@@ -52,11 +52,13 @@ _xwb_feature_arguments() {
 # Validate headers AND bounded section data; a .exe suffix or MZ prefix alone
 # cannot establish the target. Never execute the candidate binary.
 xwin_validate_pe() {
-    [[ $# == 2 ]] || return 4
+    [[ $# == 2 || $# == 3 ]] || return 4
+    local kind=${3:-bin}
+    [[ "$kind" == bin || "$kind" == cdylib ]] || return 4
     command -v python3 >/dev/null || return 3
     local descriptor
     descriptor=$(_xwt_target_descriptor "$2") || return 4
-    python3 - "$1" "$descriptor" <<'PY'
+    python3 - "$1" "$descriptor" "$kind" <<'PY'
 import hashlib
 import json
 import os
@@ -66,6 +68,7 @@ import sys
 
 try:
     expected = json.loads(sys.argv[2])
+    library = sys.argv[3] == "cdylib"
     fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as image:
         before = os.fstat(image.fileno())
@@ -89,8 +92,8 @@ try:
         if pe < 64 or read(pe, 4) != b"PE\0\0":
             raise ValueError("invalid PE signature/offset")
         machine, count, _, _, _, opt_size, flags = struct.unpack("<HHIIIHH", read(pe + 4, 20))
-        if machine != expected["machine_code"] or not 1 <= count <= 96 or not flags & 2 or flags & 0x2000:
-            raise ValueError("not an executable image for " + expected["target"])
+        if machine != expected["machine_code"] or not 1 <= count <= 96 or not flags & 2 or bool(flags & 0x2000) != library:
+            raise ValueError("wrong image kind or architecture for " + expected["target"])
         opt = read(pe + 24, opt_size)
         if opt_size < 112 or struct.unpack_from("<H", opt)[0] != 0x20B:
             raise ValueError("not PE32+")
@@ -100,7 +103,7 @@ try:
         table = pe + 24 + opt_size
         if (directories > (opt_size - 112) // 8 or
                 not table + count * 40 <= headers_size <= size or
-                not 0 < entry < image_size or
+                entry >= image_size or (entry == 0 and not library) or
                 struct.unpack_from("<H", opt, 68)[0] not in (2, 3)):
             raise ValueError("invalid image/optional-header bounds")
         ranges = []
@@ -118,7 +121,8 @@ try:
             if section_flags & 0x20000000 and address <= entry < address + min(virtual_size, raw_size):
                 entry_backed = True
         ranges.sort()
-        if any(left[1] > right[0] for left, right in zip(ranges, ranges[1:])) or not entry_backed:
+        # A DLL linked without DllMain may have a zero entry point.
+        if not ranges or any(left[1] > right[0] for left, right in zip(ranges, ranges[1:])) or (entry and not entry_backed):
             raise ValueError("overlapping sections or unbacked entry point")
         image.seek(0)
         digest = hashlib.sha256()
@@ -376,13 +380,14 @@ _xwb_source_location() {
 _xwb_metadata() {
     local project="$1" run="$2" phase="$3" binary="$4" package="$5" version="$6" offline="$7" seconds="$8" argument
     local source_set_receipt="${9:-}" binaries_json="${10:-}"
-    local feature_selection="${11:-}" target="${12:-}" feature_arguments
+    local feature_selection="${11:-}" target="${12:-}" kind="${13:-bin}" feature_arguments
     _xwt_target_descriptor "$target" >/dev/null || return 4
     local -a environment=() command=("$run/bin/cargo" metadata --locked --format-version 1
         --filter-platform "$target" --manifest-path "$project/Cargo.toml")
     local -a source_args=()
     [[ -z "$source_set_receipt" ]] || source_args=("$source_set_receipt")
     [[ -z "$binaries_json" ]] || source_args=("$source_set_receipt" "$binaries_json")
+    [[ "$kind" == bin ]] || source_args=("$source_set_receipt" "$binaries_json" "$kind")
     while IFS= read -r -d '' argument; do environment+=("$argument"); done < "$run/environment.nul"
     if [[ -n "$feature_selection" ]]; then
         feature_arguments=$(_xwb_feature_arguments "$feature_selection") || return 4
@@ -401,18 +406,26 @@ _xwb_metadata() {
 _xwb_artifact_messages() {
     local messages="$1" selection="$2" project="$3" target_dir="$4"
     jq -es --slurpfile selected "$selection" --arg project "$project" --arg dir "$target_dir" '
-        ($selected[0].binaries // [$selected[0]]) as $wanted |
+        $selected[0] as $selection | ($selection.binaries // [$selection]) as $wanted |
         [.[] | select(.reason=="compiler-artifact" and .executable!=null and
             (.target.kind|type=="array" and index("bin")!=null))] as $outputs |
         all(.[];type=="object") and
         (.[-1].reason=="build-finished" and .[-1].success==true) and
         ([.[]|select(.reason=="build-finished")]|length)==1 and
-        ($outputs|length)==($wanted|length) and
+        if $selection.target_kind=="cdylib" then
+            [.[] | select(.reason=="compiler-artifact" and .package_id==$selection.package_id and
+                .target.name==$selection.binary and (.target.crate_types|index("cdylib"))!=null and
+                (.target.kind|index("cdylib")!=null or index("lib")!=null))] as $records |
+            ($outputs|length)==0 and ($records|length)==1 and
+            ($records[0] | .target.src_path==($project+"/"+$selection.binary_source) and
+                (.features|sort)==($selection.features|sort) and .profile.test==false and .executable==null and
+                ([.filenames[]|select(endswith(".dll"))]==[($dir+"/"+$selection.binary+".dll")]))
+        else ($outputs|length)==($wanted|length) and
         all($wanted[];. as $b |
             [$outputs[] | select(.package_id==$b.package_id and .target.name==$b.binary and
                 .target.src_path==($project+"/"+$b.binary_source) and
                 (.features|sort)==($b.features|sort) and .profile.test==false and
-                .executable==($dir+"/"+$b.binary+".exe"))] | length==1)
+                .executable==($dir+"/"+$b.binary+".exe"))] | length==1) end
     ' "$messages" >/dev/null || { _xwt_log 'Cargo did not attest the complete selected binary set'; return 7; }
 }
 
@@ -492,7 +505,7 @@ _xwb_build() {
     local all_features=false no_default_features=false feature_selection feature_arguments feature_hash argument
     local -a binaries=() feature_lists=() feature_args=()
     local -A seen=() binary_names=()
-    local selected_binary binaries_json
+    local selected_binary binaries_json library='' target_kind=bin suffix=exe
     while (($#)); do
         [[ -n "$1" && ( "$1" == --bin || "$1" == --features || -z "${seen[$1]:-}" ) ]] || return 4
         seen[$1]=1
@@ -500,11 +513,11 @@ _xwb_build() {
             --offline) offline=true; shift ;;
             --all-features) all_features=true; shift ;;
             --no-default-features) no_default_features=true; shift ;;
-            --manifest|--project|--run-dir|--bin|--package|--cache-dir|--cargo-cache|--timeout|--release-repo|--release-tag|--source-sha|--tool|--asset-name|--sibling-crates|--features|--profile)
+            --manifest|--project|--run-dir|--bin|--lib|--package|--cache-dir|--cargo-cache|--timeout|--release-repo|--release-tag|--source-sha|--tool|--asset-name|--sibling-crates|--features|--profile)
                 [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || return 4
                 case "$1" in
                     --manifest) manifest=$2 ;; --project) project=$2 ;; --run-dir) run=$2 ;;
-                    --bin) binaries+=("$2") ;; --package) package=$2 ;; --cache-dir) cache=$2 ;;
+                    --bin) binaries+=("$2") ;; --lib) library=$2 ;; --package) package=$2 ;; --cache-dir) cache=$2 ;;
                     --cargo-cache) cargo_cache=$2 ;; --timeout) seconds=$2 ;;
                     --release-repo) release_repo=$2 ;; --release-tag) release_tag=$2 ;;
                     --source-sha) source_sha=$2 ;; --tool) release_tool=$2 ;; --asset-name) asset_name=$2 ;;
@@ -526,6 +539,12 @@ _xwb_build() {
     feature_selection=$(_xwb_feature_selection "$all_features" "$no_default_features" "${feature_lists[@]}") || return $?
     feature_arguments=$(_xwb_feature_arguments "$feature_selection") || return 4
     while IFS= read -r argument; do [[ -z "$argument" ]] || feature_args+=("$argument"); done <<< "$feature_arguments"
+    if [[ -n "$library" ]]; then
+        [[ ${#binaries[@]} == 0 && "$library" =~ ^[A-Za-z][A-Za-z0-9_]{0,127}$ ]] || return 4
+        binaries=("$library")
+        target_kind=cdylib
+        suffix=dll
+    fi
     (( ${#binaries[@]} >= 1 && ${#binaries[@]} <= 32 )) || return 4
     for selected_binary in "${binaries[@]}"; do
         [[ "$selected_binary" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$ &&
@@ -553,14 +572,14 @@ _xwb_build() {
         [[ ${#binaries[@]} == 1 || -n "$release_tool" ]] || return 4
         [[ -n "$release_tool" ]] || release_tool=$binary
         [[ "$release_tool" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ && "$release_tool" != *..* ]] || return 4
-        [[ -n "$asset_name" ]] || asset_name="$binary-$target.exe"
-        [[ "$asset_name" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*\.exe$ && "$asset_name" != *..* ]] || return 4
+        [[ -n "$asset_name" ]] || asset_name="$binary-$target.$suffix"
+        [[ "$asset_name" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ && "$asset_name" == *."$suffix" && "$asset_name" != *..* ]] || return 4
         # shellcheck source=src/xwin_source.sh
         source "$_XWIN_BUILD_DIR/xwin_source.sh" || return 3
         python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' || return 3
         [[ -z "$sibling_crates" || ( -f "$sibling_crates" && ! -L "$sibling_crates" ) ]] || return 4
     else
-        asset_name="$binary.exe"
+        asset_name="$binary.$suffix"
     fi
     binaries_json=$(jq -cn --args '$ARGS.positional' -- "${binaries[@]}") || return 1
     local source_hash='' metadata_hash='' selection_hash='' controls='' uuid='' started cargo_seed_controls
@@ -673,7 +692,7 @@ _xwb_build() {
     _xwb_source_inputs "$project" > "$run/source-before.json" || return $?
     _xwb_versions "$plan" "$project" "$run/versions-before" "$run/environment.nul" > "$run/versions-before.json" || return $?
     if [[ "$release" == true ]]; then
-        _xwb_metadata "$project" "$run" before "$binary" "$package" "${release_tag#v}" "$offline" "$seconds" "$source_set_receipt" "$binaries_json" "$feature_selection" "$target" || return $?
+        _xwb_metadata "$project" "$run" before "$binary" "$package" "${release_tag#v}" "$offline" "$seconds" "$source_set_receipt" "$binaries_json" "$feature_selection" "$target" "$target_kind" || return $?
         metadata_hash=$(_xwt_hash "$run/metadata-before.json") || return $?
         selection_hash=$(_xwt_hash "$run/selection-before.json") || return $?
         xwin_source_verify "$run/source" "$run/release-source.json" || return $?
@@ -683,7 +702,11 @@ _xwb_build() {
     # must not substitute a different executable for the attested plugin.
     local -a command=("$run/bin/cargo-xwin" xwin build "${profile_args[@]}" --locked --target "$target"
         --manifest-path "$project/Cargo.toml" --target-dir "$run/target")
-    for selected_binary in "${binaries[@]}"; do command+=(--bin "$selected_binary"); done
+    if [[ "$target_kind" == cdylib ]]; then
+        command+=(--lib)
+    else
+        for selected_binary in "${binaries[@]}"; do command+=(--bin "$selected_binary"); done
+    fi
     if [[ "$release" == true ]]; then
         local selected_packages selected_package
         selected_packages=$(jq -r '[.binaries[].package]|unique[]' "$run/selection-before.json") || return 7
@@ -719,7 +742,7 @@ _xwb_build() {
            "$metadata_hash" == "$(_xwt_hash "$run/metadata-before.json")" &&
            "$selection_hash" == "$(_xwt_hash "$run/selection-before.json")" ]] || return 7
         [[ -z "$sibling_hash" || "$(_xwt_hash "$run/sibling-crates.json")" == "$sibling_hash" ]] || return 7
-        _xwb_metadata "$project" "$run" after "$binary" "$package" "${release_tag#v}" "$offline" "$seconds" "$source_set_receipt" "$binaries_json" "$feature_selection" "$target" || return $?
+        _xwb_metadata "$project" "$run" after "$binary" "$package" "${release_tag#v}" "$offline" "$seconds" "$source_set_receipt" "$binaries_json" "$feature_selection" "$target" "$target_kind" || return $?
         cmp -s "$run/metadata-before.json" "$run/metadata-after.json" || { _xwt_log 'Cargo dependency graph changed'; return 7; }
         cmp -s "$run/selection-before.json" "$run/selection-after.json" || return 7
         xwin_source_verify "$run/source" "$run/release-source.json" || return $?
@@ -743,17 +766,19 @@ _xwb_build() {
         bash "$_XWIN_BUILD_DIR/cargo_cache.sh" inventory "$run/cargo-home" "$run/cargo-cache-final.json" || return $?
     : > "$run/artifacts.jsonl" || return 1
     for selected_binary in "${binaries[@]}"; do
-        _pkg_path_has_no_links "$run/target" "$target/$profile_dir/$selected_binary.exe" || return 7
-        path="$run/target/$target/$profile_dir/$selected_binary.exe"
+        _pkg_path_has_no_links "$run/target" "$target/$profile_dir/$selected_binary.$suffix" || return 7
+        path="$run/target/$target/$profile_dir/$selected_binary.$suffix"
         [[ -f "$path" && ! -L "$path" ]] || return 7
         if [[ ${#binaries[@]} -gt 1 ]]; then
             asset_name="$selected_binary.exe"
             [[ "$release" == false ]] || asset_name="$selected_binary-$target.exe"
         fi
         cp -- "$path" "$run/artifacts/$asset_name" || return 1
-        xwin_validate_pe "$run/artifacts/$asset_name" "$target" > "$run/artifact.json" || return $?
-        jq -c --arg name "$asset_name" --arg bin "$selected_binary" --arg path "$run/artifacts/$asset_name" \
-            '.+{name:$name,binary:$bin,path:$path}' "$run/artifact.json" >> "$run/artifacts.jsonl" || return 1
+        if [[ "$target_kind" == cdylib ]]; then chmod 644 "$run/artifacts/$asset_name" || return 1; fi
+        xwin_validate_pe "$run/artifacts/$asset_name" "$target" "$target_kind" > "$run/artifact.json" || return $?
+        jq -c --arg name "$asset_name" --arg bin "$selected_binary" --arg kind "$target_kind" --arg path "$run/artifacts/$asset_name" \
+            '.+{name:$name,path:$path} + (if $kind=="cdylib" then {library:$bin,target_kind:$kind} else {binary:$bin} end)' \
+            "$run/artifact.json" >> "$run/artifacts.jsonl" || return 1
     done
     [[ "$controls" == "$(sha256sum -- "$run/environment.nul" "$run/environment.json" "$run/command.json" \
         "$run/source-before.json" "$run/versions-before.json" "$run/manifest.json" "$run/feature-selection.json" \
