@@ -4293,6 +4293,9 @@ cmd_build() {
         GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_QUARANTINE_PATH \
         GIT_NAMESPACE GIT_GRAFT_FILE GIT_SHALLOW_FILE GIT_REPLACE_REF_BASE \
         GIT_PREFIX GIT_INTERNAL_SUPER_PREFIX GIT_ATTR_SOURCE
+    # The staged Git context contains original objects. Use those same
+    # objects for cleanliness checks, tag peeling, and source identity.
+    export GIT_NO_REPLACE_OBJECTS=1
 
     # Keep this projection within the build command so callers that load that
     # command alone retain its complete public receipt handling.
@@ -4716,10 +4719,6 @@ EOF
 
     # Strict releases and source-pinned plans refer to original Git objects.
     local plan_source_sha="${DSR_BUILD_PLAN_SOURCE_SHA-}"
-    if $build_release_contract_enabled || [[ -n "${DSR_BUILD_PLAN_SOURCE_SHA+x}" ]]; then
-        local GIT_NO_REPLACE_OBJECTS=1
-        export GIT_NO_REPLACE_OBJECTS
-    fi
 
     # Check the selected checkout before staging sources, acquiring a build
     # lock or reserving an output directory. Keep the observed SHA for the

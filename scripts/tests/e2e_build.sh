@@ -349,6 +349,57 @@ test_build_dry_run_json_valid() {
     harness_teardown
 }
 
+check_build_original_git_objects() {
+    local checkout="$1" original="$2" replacement="$3" tag_object shadow_object
+    local -a preview=("$DSR_CMD" --json --dry-run build checkout-tool)
+    git -C "$checkout" replace "$original" "$replacement" &&
+        git -C "$checkout" reset -q --hard HEAD || {
+            fail "prepare Git replacement source"
+            return
+        }
+    if [[ -n "$(git -C "$checkout" status --porcelain)" ||
+          -z "$(GIT_NO_REPLACE_OBJECTS=1 git -C "$checkout" status --porcelain)" ]]; then
+        fail "replacement fixture must hide different tracked bytes from normal Git status"
+    fi
+    exec_run "${preview[@]}" --version 1.0.0
+    if [[ "$(exec_status)" == 1 ]] && exec_stderr_contains 'uncommitted changes'; then
+        pass "ordinary release detects tracked bytes hidden by a Git replacement"
+    else
+        fail "ordinary release accepted substituted contents as the original tagged source"
+        exec_stderr
+    fi
+    exec_run "${preview[@]}" --version 1.0.0 --allow-dirty
+    if [[ "$(exec_status)" == 0 ]] && exec_stdout | jq -e '.details.mode == "dry_run"' >/dev/null; then
+        pass "explicitly allowing dirty input still admits an ordinary build preview"
+    else
+        fail "ordinary build lost the explicit dirty-input option"
+        exec_stderr
+    fi
+    git -C "$checkout" replace -d "$original" >/dev/null &&
+        git -C "$checkout" reset -q --hard "$original" || {
+            fail "restore original source objects"
+            return
+        }
+
+    local -a tag=(git -C "$checkout" -c user.name=Test -c user.email=test@example.invalid tag -am fixture)
+    "${tag[@]}" v2.0.0 "$replacement" && "${tag[@]}" tag-shadow "$original" &&
+        tag_object=$(git -C "$checkout" show-ref --verify --hash refs/tags/v2.0.0) &&
+        shadow_object=$(git -C "$checkout" show-ref --verify --hash refs/tags/tag-shadow) &&
+        git -C "$checkout" replace "$tag_object" "$shadow_object" || {
+            fail "prepare replaced annotated tag"
+            return
+        }
+    exec_run "${preview[@]}" --version 2.0.0
+    if [[ "$(exec_status)" == 4 ]] && exec_stdout | jq -e --arg head "$original" --arg tag "$replacement" \
+        '.details.head_sha == $head and .details.tag_sha == $tag' >/dev/null; then
+        pass "ordinary release peels the original annotated tag to its recorded commit"
+    else
+        fail "ordinary release accepted the replacement annotated tag"
+        exec_stderr
+    fi
+    git -C "$checkout" replace -d "$tag_object" >/dev/null || fail "remove tag replacement"
+}
+
 check_build_source_read_errors() {
     local checkout="$1" sha="$2" output_dir="$3" real_git="$4"
     local mode run_id=00000000-0000-4000-8000-000000000037 status_file
@@ -581,6 +632,7 @@ GIT
         return
     }
 
+    check_build_original_git_objects "$selected" "$selected_sha" "$next_sha"
     check_build_source_read_errors "$selected" "$selected_sha" "$preserved" "$real_git"
 
     git -C "$selected" -c user.name=Test -c user.email=test@example.invalid commit -qm advance --allow-empty
