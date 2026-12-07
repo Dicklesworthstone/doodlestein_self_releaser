@@ -349,6 +349,68 @@ test_build_dry_run_json_valid() {
     harness_teardown
 }
 
+check_build_source_read_errors() {
+    local checkout="$1" sha="$2" output_dir="$3" real_git="$4"
+    local mode run_id=00000000-0000-4000-8000-000000000037 status_file
+    local -a args
+    cp "$checkout/.git/index" "$TEST_TMPDIR/original-index" || { fail "save fixture index"; return; }
+    printf 'broken index\n' > "$checkout/.git/index"
+    for mode in live preview; do
+        args=(--json)
+        [[ "$mode" == live ]] || args+=(--dry-run)
+        exec_run "$DSR_CMD" "${args[@]}" build checkout-tool --version 1.0.0 --no-sync --output-dir "$output_dir"
+        if [[ "$(exec_status)" == 4 ]] && exec_stdout | jq -e '
+            .details.git_exit_code == 128 and (.details.error | contains("tracked source changes"))
+        ' >/dev/null; then
+            pass "$mode build rejects an unreadable index with the actual Git status"
+        else
+            fail "$mode build confused an unreadable index with source changes"
+            exec_stderr
+        fi
+    done
+    cp "$TEST_TMPDIR/original-index" "$checkout/.git/index" || { fail "restore fixture index"; return; }
+
+    mkdir -p "$TEST_TMPDIR/source-read-git"
+    cat > "$TEST_TMPDIR/source-read-git/git" <<'GIT'
+#!/usr/bin/env bash
+case "$READ_STEP" in
+    tree) [[ " $* " == *" status --porcelain --untracked-files=no "* ]] && { echo ' M partial'; exit 143; } ;;
+    resume) [[ " $* " == *" rev-parse --verify HEAD " ]] && { echo "$EXPECTED_SHA"; exit 130; } ;;
+esac
+exec "$REAL_GIT" "$@"
+GIT
+    chmod +x "$TEST_TMPDIR/source-read-git/git"
+    exec_run env "PATH=$TEST_TMPDIR/source-read-git:$PATH" "REAL_GIT=$real_git" READ_STEP=tree \
+        "$DSR_CMD" --json build checkout-tool --version 1.0.0 --no-sync --output-dir "$output_dir"
+    if [[ "$(exec_status)" == 5 ]] && exec_stdout | jq -e '.details.git_exit_code == 143' >/dev/null; then
+        pass "live build preserves interrupted tracked-source inspection"
+    else
+        fail "live build lost cancellation during tracked-source inspection"
+        exec_stderr
+    fi
+
+    if ! (
+        source "$PROJECT_ROOT/src/logging.sh" && source "$PROJECT_ROOT/src/build_state.sh" &&
+        build_state_init && DSR_RUN_ID="$run_id" build_state_create checkout-tool 1.0.0 linux/amd64 >/dev/null &&
+        build_state_set_context checkout-tool 1.0.0 "$run_id" "$sha" main '{}' "$output_dir" 1 '{}' release '' '' null \
+            "$(_build_state_sha256 "$DSR_CONFIG_DIR/repos.d/checkout-tool.yaml")"
+    ); then
+        fail "create a resumable build with its saved Git identity"
+        return
+    fi
+    status_file="$DSR_STATE_DIR/builds/checkout-tool/1.0.0/$run_id/state.json"
+    cp "$status_file" "$TEST_TMPDIR/checkpoint-before-read" || { fail "save original checkpoint"; return; }
+    exec_run env "PATH=$TEST_TMPDIR/source-read-git:$PATH" "REAL_GIT=$real_git" READ_STEP=resume "EXPECTED_SHA=$sha" \
+        "$DSR_CMD" --json build checkout-tool --version 1.0.0 "--resume=$run_id" --output-dir "$output_dir"
+    if [[ "$(exec_status)" == 5 ]] && exec_stdout | jq -e '.details.git_exit_code == 130' >/dev/null &&
+       cmp -s "$status_file" "$TEST_TMPDIR/checkpoint-before-read"; then
+        pass "resume preserves cancellation even when Git emitted the matching saved SHA"
+    else
+        fail "resume lost interrupted HEAD evidence or changed the original checkpoint"
+        exec_stderr
+    fi
+}
+
 test_build_uses_selected_checkout() {
     ((TESTS_RUN++))
     if [[ "$HAS_YQ" != true ]]; then
@@ -518,6 +580,8 @@ GIT
         harness_teardown
         return
     }
+
+    check_build_source_read_errors "$selected" "$selected_sha" "$preserved" "$real_git"
 
     git -C "$selected" -c user.name=Test -c user.email=test@example.invalid commit -qm advance --allow-empty
     advanced_sha=$(git -C "$selected" rev-parse HEAD)

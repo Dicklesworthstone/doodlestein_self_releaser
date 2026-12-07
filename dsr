@@ -4612,21 +4612,31 @@ EOF
         return 4
     fi
 
-    # Check for dirty working tree. The live helper explicitly refreshes
-    # the index, so a preview uses Git's read-only status projection instead.
-    if ! $allow_dirty; then
-        local source_is_dirty=false
-        if $dry_run; then
-            local dry_source_status
-            if ! dry_source_status=$(git -C "$local_path" status --porcelain --untracked-files=no 2>/dev/null); then
-                log_error "Could not inspect source tree for the build plan"
-                return 4
-            fi
-            [[ -z "$dry_source_status" ]] || source_is_dirty=true
-        elif git_ops_is_dirty "$local_path"; then
-            source_is_dirty=true
+    local tag=""
+    _dsr_build_source_read_error() {
+        local message="$1" raw_status="$2" observed_head="${3:-}" exit_status="${4:-4}"
+        if _act_artifact_transfer_interrupted "$raw_status"; then
+            exit_status=5
         fi
-        if $source_is_dirty; then
+        log_error "$message (git exit $raw_status)"
+        if $JSON_MODE; then
+            json_envelope "build" "error" "$exit_status" "$(jq -nc --arg tool "$tool_name" \
+                --arg version "${tag:-$version}" --arg message "$message" --arg head "$observed_head" \
+                --argjson code "$raw_status" '{tool:$tool,version:$version,error:$message,
+                    head_sha:(if $head == "" then null else $head end),tag_sha:null,git_exit_code:$code}')"
+        fi
+        return "$exit_status"
+    }
+
+    # Inspect tracked changes in one read. A command error must not be
+    # interpreted as a clean worktree, a dirty worktree, or a retryable build.
+    if ! $allow_dirty; then
+        local source_changes
+        source_changes=$(GIT_OPTIONAL_LOCKS=0 git -C "$local_path" status --porcelain --untracked-files=no 2>/dev/null) || {
+            _dsr_build_source_read_error "Could not inspect tracked source changes in $local_path" "$?"
+            return $?
+        }
+        if [[ -n "$source_changes" ]]; then
             log_error "Working tree has uncommitted changes in $local_path"
             log_info "Commit changes or use --allow-dirty to override"
             return 1
@@ -4649,7 +4659,6 @@ EOF
     fi
 
     # Normalize version (ensure it has 'v' prefix for tag)
-    local tag
     tag=$(git_ops_version_to_tag "$version")
 
     local build_release_contract_json="null"
@@ -4752,27 +4761,10 @@ EOF
         return 4
     fi
 
-    # Preserve a failed observation of the tag. Only a confirmed absence can
-    # take the ordinary build's version-file-only path.
-    _dsr_build_tag_read_error() {
-        local message="$1" raw_status="$2" observed_head="${3:-}" exit_status=4
-        if _act_artifact_transfer_interrupted "$raw_status"; then
-            exit_status=5
-        fi
-        log_error "$message (git exit $raw_status)"
-        if $JSON_MODE; then
-            json_envelope "build" "error" "$exit_status" "$(jq -nc --arg tool "$tool_name" \
-                --arg version "$tag" --arg message "$message" --arg head "$observed_head" \
-                --argjson code "$raw_status" '{tool:$tool,version:$version,error:$message,
-                    head_sha:(if $head == "" then null else $head end),tag_sha:null,git_exit_code:$code}')"
-        fi
-        return "$exit_status"
-    }
-
     local tag_lookup_status=0
     git_ops_tag_exists "$local_path" "$tag" || tag_lookup_status=$?
     if ((tag_lookup_status > 1)); then
-        _dsr_build_tag_read_error "Could not inspect local release tag $tag" "$tag_lookup_status"
+        _dsr_build_source_read_error "Could not inspect local release tag $tag" "$tag_lookup_status"
         return $?
     fi
 
@@ -4785,21 +4777,24 @@ EOF
         fi
         local strict_source_status
         strict_source_status=$(git -C "$local_path" status --porcelain --untracked-files=all 2>/dev/null) || {
-            log_error "Could not inspect strict release source tree"
-            return 4
+            _dsr_build_source_read_error "Could not inspect strict release source tree" "$?"
+            return $?
         }
         if [[ -n "$strict_source_status" ]]; then
             log_error "Strict release contract requires a clean source tree (tracked and untracked files)"
             return 4
         fi
-        build_source_sha=$(git -C "$local_path" rev-parse --verify HEAD 2>/dev/null) || return 4
+        build_source_sha=$(git -C "$local_path" rev-parse --verify HEAD 2>/dev/null) || {
+            _dsr_build_source_read_error "Could not resolve the strict release checkout" "$?"
+            return $?
+        }
         if [[ -n "$plan_source_sha" && "$build_source_sha" != "$plan_source_sha" ]]; then
             log_error "Release build checkout changed during strict source admission"
             return 4
         fi
         local build_tag_sha
         build_tag_sha=$(git_ops_tag_sha "$local_path" "$tag" 2>/dev/null) || {
-            _dsr_build_tag_read_error "Could not resolve local release tag $tag to a commit" "$?" "$build_source_sha"
+            _dsr_build_source_read_error "Could not resolve local release tag $tag to a commit" "$?" "$build_source_sha"
             return $?
         }
         if [[ ! "$build_source_sha" =~ ^[0-9a-f]{40}$ || "$build_source_sha" != "$build_tag_sha" ]]; then
@@ -4818,11 +4813,11 @@ EOF
         # (dsr release refuses that manifest; fail here, before building).
         local ordinary_head_sha ordinary_tag_sha
         ordinary_head_sha=$(git -C "$local_path" rev-parse --verify 'HEAD^{commit}' 2>/dev/null) || {
-            _dsr_build_tag_read_error "Could not resolve the checkout commit for $tag" "$?"
+            _dsr_build_source_read_error "Could not resolve the checkout commit for $tag" "$?"
             return $?
         }
         ordinary_tag_sha=$(git_ops_tag_sha "$local_path" "$tag" 2>/dev/null) || {
-            _dsr_build_tag_read_error "Could not resolve local release tag $tag to a commit" "$?" "$ordinary_head_sha"
+            _dsr_build_source_read_error "Could not resolve local release tag $tag to a commit" "$?" "$ordinary_head_sha"
             return $?
         }
         if [[ -z "$ordinary_tag_sha" || "$ordinary_head_sha" != "$ordinary_tag_sha" ]]; then
@@ -5013,7 +5008,10 @@ EOF
         resume_sha=$(jq -r '.git_sha // empty' <<< "$resume_state")
         resume_ref=$(jq -r '.git_ref // empty' <<< "$resume_state")
         resume_output=$(jq -r '.context.output_dir // empty' <<< "$resume_state")
-        current_sha=$(git -C "$local_path" rev-parse --verify HEAD 2>/dev/null || true)
+        current_sha=$(git -C "$local_path" rev-parse --verify HEAD 2>/dev/null) || {
+            _dsr_build_source_read_error "Could not resolve the checkout commit for resume" "$?"
+            return $?
+        }
         if ! $output_dir_explicit && [[ -n "$resume_output" ]]; then
             output_dir="$resume_output"
         fi
@@ -5248,7 +5246,7 @@ EOF
     if ! $sync_only; then
         local reservation_sha
         reservation_sha=$(git -C "$local_path" rev-parse --verify 'HEAD^{commit}' 2>/dev/null) || {
-            _dsr_build_tag_read_error "Could not verify the checkout before reserving build output" "$?"
+            _dsr_build_source_read_error "Could not verify the checkout before reserving build output" "$?"
             return $?
         }
         if [[ -n "$build_source_sha" && "$reservation_sha" != "$build_source_sha" ]]; then
@@ -7088,8 +7086,8 @@ EOF
         if $build_release_contract_enabled; then
             local post_build_source_status
             post_build_source_status=$(git -C "$local_path" status --porcelain --untracked-files=all 2>/dev/null) || {
-                log_error "Could not re-inspect strict release source tree after build"
-                return 6
+                _dsr_build_source_read_error "Could not re-inspect strict release source tree after build" "$?" "$build_source_sha" 6
+                return $?
             }
             if [[ -n "$post_build_source_status" ]]; then
                 log_error "Strict release build changed tracked or untracked source; refusing tag-bound manifest"
