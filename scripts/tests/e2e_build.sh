@@ -349,6 +349,90 @@ test_build_dry_run_json_valid() {
     harness_teardown
 }
 
+test_build_uses_selected_checkout() {
+    ((TESTS_RUN++))
+    if [[ "$HAS_YQ" != true ]]; then
+        skip "yq required for build checkout identity"
+        return
+    fi
+    harness_setup
+
+    local selected="$TEST_TMPDIR/selected" caller="$TEST_TMPDIR/hook-caller" repo
+    local selected_sha caller_sha advanced_sha
+    for repo in "$selected" "$caller"; do
+        git init -q "$repo" &&
+            printf '%s\n' "${repo##*/}" > "$repo/input" &&
+            git -C "$repo" add input &&
+            git -C "$repo" -c user.name=Test -c user.email=test@example.invalid commit -qm initial &&
+            git -C "$repo" tag v1.0.0 || {
+                fail "initialize checkout identity fixture"
+                harness_teardown
+                return
+            }
+    done
+    selected_sha=$(git -C "$selected" rev-parse HEAD)
+    caller_sha=$(git -C "$caller" rev-parse HEAD)
+    mkdir -p "$DSR_CONFIG_DIR/repos.d"
+    jq -n --arg path "$selected" '{
+        tool_name: "checkout-tool", repo: "testuser/checkout-tool", local_path: $path,
+        language: "go", build_cmd: "go build", binary_name: "checkout-tool", targets: ["linux/amd64"]
+    }' > "$DSR_CONFIG_DIR/repos.d/checkout-tool.yaml"
+
+    local -a hook=(env "GIT_DIR=$caller/.git" "GIT_WORK_TREE=$caller" "GIT_INDEX_FILE=$caller/.git/index")
+    local -a build=("$DSR_CMD" --json --dry-run build checkout-tool --version 1.0.0)
+    local trace="$TEST_TMPDIR/build-git-trace"
+    exec_run "${hook[@]}" "DSR_BUILD_PLAN_SOURCE_SHA=$selected_sha" \
+        "GIT_TRACE2_EVENT=$trace" GIT_TRACE2_CONFIG_PARAMS=http.extraheader \
+        GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader "GIT_CONFIG_VALUE_0=X-DSR-Test: fixture" "${build[@]}"
+    if [[ "$(exec_status)" == 0 ]] && exec_stdout | jq -e '.details.mode == "dry_run"' >/dev/null; then
+        pass "build accepts a plan pinned to the selected checkout from a foreign Git hook"
+    else
+        fail "build rejected the selected checkout's source pin"
+        exec_stderr
+    fi
+    # The same Git process that validates the source pin should retain the
+    # caller's transport configuration. Trace only this synthetic header.
+    if jq -se --arg path "$selected" '
+        [.[] | select(.event == "start" and
+                      (.argv[-5:] == ["-C", $path, "rev-parse", "--verify", "HEAD^{commit}"])) | .sid] as $pins |
+        any(.[]; .event == "def_param" and .param == "http.extraheader" and
+                 .value == "X-DSR-Test: fixture" and (.sid as $s | $pins | index($s) != null))
+    ' "$trace" >/dev/null; then
+        pass "build preserves caller-provided Git transport configuration"
+    else
+        fail "build discarded transport configuration during source verification"
+    fi
+    exec_run "${hook[@]}" "DSR_BUILD_PLAN_SOURCE_SHA=$caller_sha" "${build[@]}"
+    if [[ "$(exec_status)" == 4 ]] && exec_stdout | jq -e --arg selected "$selected_sha" --arg caller "$caller_sha" \
+        '.details.head_sha == $selected and .details.expected_sha == $caller' >/dev/null; then
+        pass "build reports the selected HEAD when rejecting a foreign source pin"
+    else
+        fail "build accepted the caller's source pin or reported the wrong HEAD"
+        exec_stderr
+    fi
+
+    git -C "$selected" -c user.name=Test -c user.email=test@example.invalid commit -qm advance --allow-empty
+    advanced_sha=$(git -C "$selected" rev-parse HEAD)
+    exec_run "${hook[@]}" "${build[@]}"
+    if [[ "$(exec_status)" == 4 ]] && exec_stdout | jq -e --arg selected "$advanced_sha" --arg tag "$selected_sha" \
+        '.details.head_sha == $selected and .details.tag_sha == $tag' >/dev/null; then
+        pass "build rejects a moved checkout even when the caller is at its own tag"
+    else
+        fail "build ignored the selected checkout's release tag mismatch"
+        exec_stderr
+    fi
+
+    printf 'uncommitted bytes\n' >> "$selected/input"
+    exec_run "${hook[@]}" "${build[@]}"
+    if [[ "$(exec_status)" == 1 ]] && exec_stderr_contains "uncommitted changes"; then
+        pass "build checks dirtiness in the selected worktree"
+    else
+        fail "build ignored the selected checkout's modified input"
+        exec_stderr
+    fi
+    harness_teardown
+}
+
 test_build_dry_run_has_no_build_side_effects() {
     ((TESTS_RUN++))
 
@@ -2506,6 +2590,13 @@ PY
     harness_teardown
 }
 
+if [[ "${1:-}" == --git-checkout-only ]]; then
+    test_build_uses_selected_checkout
+    printf '\nBuild checkout identity: %s passed, %s failed, %s skipped\n' "$TESTS_PASSED" "$TESTS_FAILED" "$TESTS_SKIPPED"
+    [[ "$TESTS_FAILED" == 0 && "$TESTS_SKIPPED" == 0 ]]
+    exit $?
+fi
+
 if [[ "${1:-}" == --cross-platform-workflow-only ]]; then
     test_build_archive_format_policies
     test_build_packages_cross_platform_workflow_outputs
@@ -2587,6 +2678,7 @@ echo "Dry-Run Mode:"
 test_build_dry_run
 test_build_dry_run_shows_plan
 test_build_dry_run_json_valid
+test_build_uses_selected_checkout
 test_build_dry_run_has_no_build_side_effects
 
 echo ""

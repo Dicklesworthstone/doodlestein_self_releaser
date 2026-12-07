@@ -4286,6 +4286,14 @@ EOF
 
 cmd_build() {
     (
+    # Git hooks export paths into the invoking checkout. Every build phase must
+    # resolve its own worktree, index and objects. Keep authentication and
+    # transport settings available to commands that fetch dependencies.
+    unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_IMPLICIT_WORK_TREE GIT_INDEX_FILE \
+        GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_QUARANTINE_PATH \
+        GIT_NAMESPACE GIT_GRAFT_FILE GIT_SHALLOW_FILE GIT_REPLACE_REF_BASE \
+        GIT_PREFIX GIT_INTERNAL_SUPER_PREFIX GIT_ATTR_SOURCE
+
     # Keep this projection within the build command so callers that load that
     # command alone retain its complete public receipt handling.
     _dsr_build_target_details() {
