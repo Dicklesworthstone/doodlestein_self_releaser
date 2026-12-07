@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # test_act_runner.sh - Unit tests for act_runner.sh module
 #
-# Usage: ./test_act_runner.sh [--tag-event-only | --workflow-isolation-only | --workflow-backend-cancellation-only | --worker-admission-cancel-only | --typed-companions-only | --shared-matrix-only | --workflow-variants-only | --variant-companions-only | --workflow-raw-only]
+# Usage: ./test_act_runner.sh [--workflow-results-only | --tag-event-only | --workflow-isolation-only | --workflow-backend-cancellation-only | --worker-admission-cancel-only | --typed-companions-only | --shared-matrix-only | --workflow-variants-only | --variant-companions-only | --workflow-raw-only]
 #
 # Tests act integration functions without actually running Docker
 
@@ -3787,8 +3787,119 @@ PY
     fi
 }
 
+test_workflow_result_admission() {
+    log_test "complete workflow source and event admission"
+    local fixture status=0
+    fixture=$(mktemp -d) || return 1
+    (
+        local plan result changed payload validator failure_code
+        local fault='' calls="$fixture/source-plans" event_calls="$fixture/event-plans"
+        local checks=0
+        check_status() {
+            local label="$1" expected="$2" code=0
+            shift 2
+            "$@" > "$fixture/stdout" 2> "$fixture/stderr" || code=$?
+            if [[ "$code" != "$expected" ]]; then
+                printf 'FAIL %s: expected %s, got %s\n' "$label" "$expected" "$code" >&2
+                cat "$fixture/stderr" >&2
+                exit 1
+            fi
+            checks=$((checks + 1))
+        }
+        # Freeze configuration responses while retaining the real event planner
+        # and both per-result admission functions. Source custody is optional
+        # for this configuration, so its exact expected identity is null.
+        _act_source_plan_for_tool() {
+            printf '%s\n' "$2" >> "$calls"
+            [[ "$2" != "${refused_source_target:-}" ]] || return 4
+            printf '{"identity":null}\n'
+        }
+        _act_workflow_event_plan_json() {
+            printf '%s\n' "$2" >> "$event_calls"
+            _act_workflow_event_plan_from_json "$2" <<< '{"workflow_event":"release"}'
+        }
+        plan=$(_act_workflow_event_plan_from_json v1.2.3 <<< '{"workflow_event":"release"}') || exit 1
+        result=$(jq -nc --argjson event "$plan" '
+            {version:"v1.2.3",targets:[
+                {method:"native",platform:"native",status:"success",workflow_event:{event:"other"}},
+                {method:"act",platform:"first",status:"success",workflow_event:$event},
+                {method:"act",platform:"second",status:"ok",workflow_event:$event},
+                {method:"act",platform:"third",status:"passed",workflow_event:$event},
+                {method:"act",platform:"failed",status:"failed",workflow_event:{event:"other"}}]}') || exit 1
+        check_status "all successful act event receipts match in a mixed result" 0 \
+            _act_validate_workflow_event_results fixture "$result"
+        check_status "all successful act source receipts are admitted in order" 0 \
+            _act_validate_workflow_source_results fixture "$result"
+        [[ "$(cat "$calls")" == $'first\nsecond\nthird' ]] || exit 1
+        changed=$(jq '.targets[3].workflow_event.event="push"' <<< "$result") || exit 1
+        check_status "later successful event mismatch is refused" 4 \
+            _act_validate_workflow_event_results fixture "$changed"
+        changed=$(jq '.targets[3].source_layout={identity:{unexpected:true}}' <<< "$result") || exit 1
+        check_status "later successful source mismatch is refused" 4 \
+            _act_validate_workflow_source_results fixture "$changed"
+        refused_source_target=second
+        check_status "later source-plan refusal is terminal" 4 \
+            _act_validate_workflow_source_results fixture "$result"
+        unset refused_source_target
+        : > "$calls"
+        : > "$event_calls"
+        for payload in '{"targets":[]}' '{"targets":[{"method":"native","status":"success"}]}'; do
+            for validator in _act_validate_workflow_source_results _act_validate_workflow_event_results; do
+                check_status "valid no-act inventory skips $validator" 0 "$validator" fixture "$payload"
+            done
+        done
+        [[ ! -s "$calls" && ! -s "$event_calls" ]] || exit 1
+        payload='{"version":"v1.2.3","targets":[{"method":"act","status":"failed"}]}'
+        check_status "failed act targets require no source receipt" 0 _act_validate_workflow_source_results fixture "$payload"
+        check_status "failed act targets retain event-plan admission" 0 _act_validate_workflow_event_results fixture "$payload"
+        [[ ! -s "$calls" && "$(cat "$event_calls")" == v1.2.3 ]] || exit 1
+        for payload in '{' '{}' '[]' '{"targets":null}' '{"targets":{}}' \
+                '{"targets":[null]}' $'{"targets":[]}\n{"targets":[]}'; do
+            for validator in _act_validate_workflow_source_results _act_validate_workflow_event_results; do
+                check_status "malformed or incomplete input refuses $validator" 4 "$validator" fixture "$payload"
+            done
+        done
+        jq() {
+            local caller="${FUNCNAME[1]:-}"
+            if [[ "$fault" == source && "$caller" == _act_validate_workflow_source_results && "$*" == *'.targets[]'* ]] ||
+               [[ "$fault" == event && "$caller" == _act_validate_workflow_event_results && "$*" == *'.status'* ]]; then
+                # Emit a valid prefix before a real producer failure. The
+                # aggregate checker must observe the producer's exit status.
+                command jq "$@" | head -n 1
+                return "$failure_code"
+            fi
+            if [[ "$fault" == probe && "$caller" == _act_validate_workflow_event_results && "$*" == *'any('* ]]; then
+                printf 'false\n'
+                return "$failure_code"
+            fi
+            command jq "$@"
+        }
+        for fault in source event probe; do
+            validator=_act_validate_workflow_event_results
+            [[ "$fault" != source ]] || validator=_act_validate_workflow_source_results
+            for failure_code in 1 5 130 137; do
+                : > "$calls"
+                check_status "$fault producer status $failure_code refuses its valid prefix" 4 "$validator" fixture "$result"
+                [[ "$fault" != source || ! -s "$calls" ]] || exit 1
+            done
+        done
+        printf 'Workflow result admission: %s checks passed\n' "$checks"
+    ) || status=$?
+    rm -rf -- "$fixture"
+    if ((status == 0)); then
+        log_pass "workflow manifests require complete source and event admission"
+    else
+        log_fail "workflow result admission regression"
+    fi
+}
+
 # Main
 main() {
+    if [[ "${1:-}" == "--workflow-results-only" ]]; then
+        test_workflow_result_admission
+        [[ "$FAIL_COUNT" -eq 0 ]]
+        return
+    fi
     if [[ "${1:-}" == "--tag-event-only" ]]; then
         test_workflow_tag_event
         [[ "$FAIL_COUNT" -eq 0 ]]
@@ -3874,6 +3985,7 @@ main() {
     test_workflow_validation
     test_act_run_workflow_injects_tag_env
     test_workflow_tag_event
+    test_workflow_result_admission
     test_act_run_workflow_requires_runner_image_mapping
     test_act_run_workflow_isolates_parent_write_workflows
     test_concurrent_workflow_isolation

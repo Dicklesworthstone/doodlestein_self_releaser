@@ -3222,14 +3222,21 @@ _act_validate_workflow_source_result() {
 }
 
 _act_validate_workflow_source_results() {
-    local tool="$1" result="$2" row target plan
+    local tool="$1" result="$2" rows row target plan
+    rows=$(jq -cs '
+        if length != 1 or (.[0] | type != "object" or (.targets | type != "array")) or
+           any(.[0].targets[]; type != "object") then
+            error("Expected one workflow result with a complete target array")
+        else .[0].targets[] | select(.method == "act" and
+            (.status | IN("success","ok","passed"))) end
+    ' <<< "$result") || return 4
+    [[ -n "$rows" ]] || return 0
     while IFS= read -r row; do
         target=$(jq -r .platform <<< "$row") || return 4
         plan=$(_act_source_plan_for_tool "$tool" "$target") || return 4
         plan=$(jq -c '.identity // null' <<< "$plan") || return 4
         _act_validate_workflow_source_result "$row" "$plan" || return 4
-    done < <(jq -c '.targets[] | select(.method == "act" and
-        (.status == "success" or .status == "ok" or .status == "passed"))' <<< "$result")
+    done <<< "$rows"
 }
 
 # Resolve the event independently of act's ambient files and defaults. The
@@ -3349,17 +3356,26 @@ _act_validate_workflow_event_result() {
 }
 
 _act_validate_workflow_event_results() {
-    local tool="$1" result="$2" version plan row
-    jq -e 'any(.targets[]; .method == "act")' <<< "$result" >/dev/null || return 0
+    local tool="$1" result="$2" version plan has_act
+    has_act=$(jq -cs '
+        if length != 1 or (.[0] | type != "object" or (.targets | type != "array")) or
+           any(.[0].targets[]; type != "object") then
+            error("Expected one workflow result with a complete target array")
+        else any(.[0].targets[]; .method == "act") end
+    ' <<< "$result") || return 4
+    [[ "$has_act" != false ]] || return 0
+    [[ "$has_act" == true ]] || return 4
     version=$(jq -er '.version | strings | select(length > 0)' <<< "$result") || return 4
     plan=$(_act_workflow_event_plan_json "$tool" "$version") || return 4
-    while IFS= read -r row; do
-        _act_validate_workflow_event_result "$row" "$plan" || {
-            _log_error "Workflow result differs from its configured event and payload"
-            return 4
-        }
-    done < <(jq -c '.targets[] | select(.method == "act" and
-        (.status | IN("success","ok","passed")))' <<< "$result")
+    jq -es --slurpfile expected /dev/fd/3 '
+        length == 1 and ($expected | length == 1) and
+        ($expected[0] == null or all(.[0].targets[] |
+            select(.method == "act" and (.status | IN("success","ok","passed")));
+            .workflow_event == $expected[0]))
+    ' 3<<< "$plan" <<< "$result" >/dev/null || {
+        _log_error "Workflow result differs from its configured event and payload"
+        return 4
+    }
 }
 
 # Run a workflow via act
