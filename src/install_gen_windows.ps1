@@ -189,7 +189,7 @@ function Get-DsrInstallPolicy {
             Stop-DsrInstall ('Unsupported configured Windows platform: ' + $platform)
         }
         $selection = $policy.platforms[$platform]
-        Assert-DsrFields $selection @('name', 'format', 'binaries', 'target_triple')
+        Assert-DsrFields $selection @('name', 'format', 'binaries', 'target_triple') @('runtime_dlls')
         if ($selection.name -isnot [string] -or
             -not (Test-DsrWindowsName $selection.name.Replace('${version}', '1.2.3')) -or
             $selection.format -cnotin @('zip', 'tar.gz', 'tar.xz', 'none') -or
@@ -206,6 +206,18 @@ function Get-DsrInstallPolicy {
             if (-not (Test-DsrWindowsName $name) -or $name.Length -gt 200 -or
                 -not $name.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase) -or
                 -not $names.Add($name)) { Stop-DsrInstall 'Invalid or colliding Windows executable family' }
+        }
+        if ($selection.Contains('runtime_dlls')) {
+            if ($selection.runtime_dlls -isnot [array] -or $selection.format -ceq 'none' -or
+                $selection.runtime_dlls.Count + $selection.binaries.Count -gt 64) {
+                Stop-DsrInstall 'Runtime DLLs require an archive with at most 64 selected files'
+            }
+            foreach ($name in $selection.runtime_dlls) {
+                if (-not (Test-DsrWindowsName $name) -or $name.Length -gt 200 -or
+                    -not $name.EndsWith('.dll', [StringComparison]::OrdinalIgnoreCase) -or -not $names.Add($name)) {
+                    Stop-DsrInstall 'Invalid or colliding Windows runtime DLL name'
+                }
+            }
         }
         $primary = $policy.binary_name
         if (-not $primary.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) { $primary += '.exe' }
@@ -810,7 +822,7 @@ function Assert-DsrSignature {
 }
 
 function Assert-DsrPeMachine {
-    param([string]$Path, [string]$Platform)
+    param([string]$Path, [string]$Platform, [switch]$Dll)
     $expected = @{ 'windows/amd64' = 0x8664; 'windows/arm64' = 0xaa64; 'windows/386' = 0x014c }[$Platform]
     $stream = Open-DsrReadFile $Path
     $reader = [IO.BinaryReader]::new($stream)
@@ -829,7 +841,7 @@ function Assert-DsrPeMachine {
         $magic = $reader.ReadUInt16()
         $expectedMagic = if ($Platform -ceq 'windows/386') { 0x10b } else { 0x20b }
         if ($optionalSize -lt 2 -or $offset + 24 + $optionalSize -gt $stream.Length -or
-            ($characteristics -band 2) -eq 0 -or ($characteristics -band 0x2000) -ne 0 -or $magic -ne $expectedMagic) {
+            ($characteristics -band 2) -eq 0 -or ([bool]($characteristics -band 0x2000) -ne [bool]$Dll) -or $magic -ne $expectedMagic) {
             Stop-DsrInstall 'Invalid executable PE image or incompatible optional header' 7
         }
     } finally { $reader.Dispose(); $stream.Dispose() }
@@ -1094,8 +1106,15 @@ public sealed class DsrWindowsXzReadStream : Stream {
     return [DsrWindowsXzReadStream]::new($command.Source, $Stream, $script:DsrXzTimeoutSeconds)
 }
 
+function Get-DsrReleaseFileNames {
+    param($Selection)
+    $Selection.binaries
+    if ($Selection.Contains('runtime_dlls')) { $Selection.runtime_dlls }
+}
+
 function Expand-DsrTarPayload {
     param([string]$Payload, $Selection, [string]$Destination)
+    $members = @(Get-DsrReleaseFileNames $Selection)
     $stream = Open-DsrReadFile $Payload
     $decoded = $null; $bounded = $null; $archive = $null
     try {
@@ -1143,7 +1162,7 @@ function Expand-DsrTarPayload {
                 Stop-DsrInstall 'TAR expanded size exceeds admission limits' 7
             }
             if ($directory) { continue }
-            foreach ($binary in $Selection.binaries) {
+            foreach ($binary in $members) {
                 if (-not $parts[-1].Equals($binary, [StringComparison]::OrdinalIgnoreCase)) { continue }
                 if (-not $selected.Add($binary) -or $entry.Length -eq 0 -or $null -eq $entry.DataStream) {
                     Stop-DsrInstall 'Missing or ambiguous executable TAR member' 7
@@ -1181,7 +1200,7 @@ function Expand-DsrTarPayload {
                 }
             } finally { $footer.Dispose() }
         }
-        if ($selected.Count -ne $Selection.binaries.Count) { Stop-DsrInstall 'TAR does not contain every selected executable' 7 }
+        if ($selected.Count -ne $members.Count) { Stop-DsrInstall 'TAR does not contain every selected executable' 7 }
     } finally {
         if ($null -ne $archive) { $archive.Dispose() }
         if ($null -ne $bounded) { $bounded.Dispose() }
@@ -1192,9 +1211,10 @@ function Expand-DsrTarPayload {
 
 function Expand-DsrPayload {
     param([string]$Payload, $Selection, [string]$Platform, [string]$Destination)
+    $members = @(Get-DsrReleaseFileNames $Selection)
     $null = New-DsrPrivateDirectory $Destination
     if ($Selection.format -ceq 'none') {
-        Copy-DsrNewFile $Payload ([IO.Path]::Combine($Destination, $Selection.binaries[0]))
+        Copy-DsrNewFile $Payload ([IO.Path]::Combine($Destination, $members[0]))
     } elseif ($Selection.format -cin @('tar.gz', 'tar.xz')) {
         Expand-DsrTarPayload $Payload $Selection $Destination
     } else {
@@ -1223,7 +1243,7 @@ function Expand-DsrPayload {
                     Stop-DsrInstall 'ZIP expanded size exceeds admission limits' 7
                 }
                 if (-not $directory) {
-                    foreach ($binary in $Selection.binaries) {
+                    foreach ($binary in $members) {
                         if ($parts[-1].Equals($binary, [StringComparison]::OrdinalIgnoreCase)) {
                             if ($selected.ContainsKey($binary) -or $entry.Length -eq 0) { Stop-DsrInstall 'Missing or ambiguous executable ZIP member' 7 }
                             $selected[$binary] = $entry
@@ -1231,8 +1251,8 @@ function Expand-DsrPayload {
                     }
                 }
             }
-            if ($selected.Count -ne $Selection.binaries.Count) { Stop-DsrInstall 'ZIP does not contain every selected executable' 7 }
-            foreach ($binary in $Selection.binaries) {
+            if ($selected.Count -ne $members.Count) { Stop-DsrInstall 'ZIP does not contain every selected executable' 7 }
+            foreach ($binary in $members) {
                 $entry = $selected[$binary]
                 $incoming = $entry.Open()
                 try {
@@ -1255,7 +1275,9 @@ function Expand-DsrPayload {
             $stream.Dispose()
         }
     }
-    foreach ($binary in $Selection.binaries) { Assert-DsrPeMachine ([IO.Path]::Combine($Destination, $binary)) $Platform }
+    foreach ($binary in $members) {
+        Assert-DsrPeMachine ([IO.Path]::Combine($Destination, $binary)) $Platform -Dll:($binary.EndsWith('.dll', [StringComparison]::OrdinalIgnoreCase))
+    }
 }
 
 function Get-DsrCacheReceipt {
@@ -1386,8 +1408,8 @@ function Get-DsrInstallTransaction {
         foreach ($row in $journal.binaries) {
             Assert-DsrFields $row @('name', 'previous', 'installed')
             if (-not (Test-DsrWindowsName $row.name) -or $row.name.Length -gt 200 -or
-                -not $row.name.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase) -or -not $names.Add($row.name)) {
-                Stop-DsrInstall 'Invalid or colliding interrupted-installation executable names' 7
+                $row.name -inotmatch '\.(?:exe|dll)\z' -or -not $names.Add($row.name)) {
+                Stop-DsrInstall 'Invalid or colliding interrupted-installation file names' 7
             }
             Assert-DsrTransactionEvidence $row.installed
             if ($null -ne $row.previous) { Assert-DsrTransactionEvidence $row.previous }
@@ -1672,6 +1694,9 @@ function Install-DsrExecutableFamily {
 function Install-DsrSourceFamily {
     param($Policy, $Selection, [string]$Platform, [string]$Reference, [string]$Work, [int]$Timeout,
           [string]$CacheRoot, [string]$PrefixPath, $TransactionIdentity, [switch]$Yes, [switch]$InstallToolchain)
+    if ($Selection.Contains('runtime_dlls') -and $Selection.runtime_dlls.Count) {
+        Stop-DsrInstall 'This release requires runtime DLLs. The source builder only produces executables.' 4
+    }
     Write-DsrInstallLog ('Building ' + $Policy.repo + ' at ' + $Reference + '; this is a local source build, not a signed release')
     $built = Build-DsrSourceFamily $Policy $Selection $Platform $Reference $Work $Timeout -InstallToolchain:$InstallToolchain
     # Persist byte evidence before activation. This is a build receipt, not an
@@ -2008,15 +2033,19 @@ explicit source fetches use the same token at that repository's HTTPS Git URL.
             if ($freshness.status -ceq 'unknown') { Write-DsrInstallLog 'Freshness unknown; keeping the verified release' }
             else { Write-DsrInstallVerbose 'Latest release is within the requested commit-distance threshold' }
         }
-        $installed = Install-DsrExecutableFamily $expanded $prefixPath $selection.binaries $transactionIdentity -Yes:$Yes
+        $installed = Install-DsrExecutableFamily $expanded $prefixPath @(Get-DsrReleaseFileNames $selection) $transactionIdentity -Yes:$Yes
         $primary = $policy.binary_name
         if (-not $primary.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) { $primary += '.exe' }
         $primaryRow = @($installed | Where-Object { $_.name.Equals($primary, [StringComparison]::OrdinalIgnoreCase) })[0]
         $result = @{ tool = $tool; repository = $policy.repo; status = 'success'; version = $tag; platform = $platform;
             target_triple = $selection.target_triple; path = $primaryRow.path; binaries = @($installed);
             cache = @{ path = $cache; offline = [bool]$Offline }; signature_verified = [bool]$policy.public_key; exit_code = 0 }
+        if ($selection.Contains('runtime_dlls')) {
+            $result.runtime_dlls = @($installed | Where-Object { $_.name -iin $selection.runtime_dlls })
+            $result.binaries = @($installed | Where-Object { $_.name -iin $selection.binaries })
+        }
         if ($null -ne $freshness) { $result.freshness = $freshness }
-        Write-DsrInstallLog ('Installed ' + $tool + ' ' + $tag + ' (' + $installed.Count + ' executable(s))')
+        Write-DsrInstallLog ('Installed ' + $tool + ' ' + $tag + ' (' + $installed.Count + ' file(s))')
         if ($Json) { [Console]::Out.WriteLine(($result | ConvertTo-Json -Depth 12 -Compress)) }
         else { [Console]::Out.WriteLine($primaryRow.path) }
         return 0

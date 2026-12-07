@@ -18,6 +18,7 @@ import argparse
 import base64
 import copy
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -25,12 +26,14 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import zipfile
 
 arguments = argparse.ArgumentParser(description="Genuine generated Windows installer regression")
 arguments.add_argument("project")
+arguments.add_argument("--dlls-only", action="store_true", help="Run signed runtime DLL installation and recovery controls")
 arguments.add_argument("--recovery-only", action="store_true", help="Run signed install and interruption/recovery controls")
 arguments.add_argument("--baseline-project", type=Path, help="Optional frozen pre-recovery checkout for a paired functional comparison")
 arguments.add_argument("--shipped-ntm-only", action="store_true", help="Exercise the checked-in NTM Windows installer and its verified offline cache")
@@ -349,7 +352,7 @@ def asset_for(selected=policy, version="1.2.3"):
 asset = asset_for()
 base_url = "https://github.com/fixture/win-demo/releases/download/v1.2.3/"
 
-def release(label, *, kind="good", checksum="SHA256SUMS", signed=True, selected=policy, raw=False, version="v1.2.3"):
+def release(label, *, kind="good", checksum="SHA256SUMS", signed=True, selected=policy, raw=False, version="v1.2.3", extra_files=()):
     directory = root / ("release-" + label)
     directory.mkdir()
     chosen = asset_for(selected, version.removeprefix("v"))
@@ -365,9 +368,17 @@ def release(label, *, kind="good", checksum="SHA256SUMS", signed=True, selected=
         app = b"This payload is not an executable.\n"
     if raw:
         payload.write_bytes(app)
+    elif selected["platforms"]["windows/amd64"]["format"] == "tar.gz":
+        with tarfile.open(payload, "w:gz") as archive:
+            for name, data in [("bin/app.exe", app), ("bin/worker.exe", worker), *extra_files]:
+                member = tarfile.TarInfo(name)
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
     else:
         with zipfile.ZipFile(payload, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             archive.writestr("bin/app.exe", app)
+            for name, data in extra_files:
+                archive.writestr(name, data)
             if kind != "missing-member":
                 archive.writestr("libexec/worker.exe", worker)
             archive.writestr("README.txt", "Fixture payloads are never executed.\n")
@@ -770,6 +781,95 @@ if options.shipped_ntm_only:
     print(f"Windows shipped NTM installer checks: {passed} passed, {failed} failed", flush=True)
     print("Exact checked-in client, genuine PowerShell/Go PE and local recovery; host/HTTP delivery are explicit adapters.", flush=True)
     print("NTM has no configured signing key. Native Windows ACL/NTFS and live GitHub are not qualified here.", flush=True)
+    raise SystemExit(1 if failed else 0)
+
+
+def runtime_dll_cases():
+    tool = "win-dll"
+    document = config(tool)
+    config_file = root / "config/repos.d" / (tool + ".yaml")
+    document["windows_runtime_dlls_by_target"] = {"windows/amd64": ["DemoRuntime.dll"]}
+    config_file.write_text(json.dumps(document))
+    made, installer = generate(tool, "generate-dll")
+    check("public generator includes explicitly configured runtime DLL", made.returncode == 0, made.stderr.decode())
+    if made.returncode:
+        return
+    encoded = re.search(r"\$script:DsrWindowsInstallPolicyBase64 = '([^']+)'", installer.read_text())
+    selected = json.loads(base64.b64decode(encoded.group(1)))
+    check("DLL policy preserves the separate executable list",
+          selected["platforms"]["windows/amd64"]["runtime_dlls"] == ["DemoRuntime.dll"] and
+          selected["platforms"]["windows/amd64"]["binaries"] == ["app.exe", "worker.exe"])
+    dll = root / "DemoRuntime.dll"
+    compile_dll = command(["pwsh", "-NoProfile", "-Command",
+        'Add-Type -TypeDefinition "public static class DemoRuntime {public static int Answer(){return 42;}}" '
+        '-CompilerOptions /platform:x64 -OutputAssembly ./DemoRuntime.dll'], "compile-dll", cwd=root)
+    if compile_dll.returncode:
+        raise RuntimeError(compile_dll.stderr.decode())
+    dll_bytes = dll.read_bytes()
+    downloads = release("dll", selected=selected, extra_files=[("bin/DemoRuntime.dll", dll_bytes)])
+    installed, details, cache, prefix, _ = run_case("dll-install", downloads, selected_runtime=installer)
+    check("signed ZIP installs EXEs and a DLL with independent byte evidence", installed.returncode == 0 and
+          details.get("signature_verified") is True and {r["name"] for r in details["binaries"]} == {"app.exe", "worker.exe"} and
+          [(r["name"], r["sha256"]) for r in details["runtime_dlls"]] ==
+          [("DemoRuntime.dll", hashlib.sha256(dll_bytes).hexdigest())], installed.stderr.decode())
+    if installed.returncode:
+        return
+    loaded = command(["pwsh", "-NoProfile", "-Command", 'Add-Type -Path ./DemoRuntime.dll; [DemoRuntime]::Answer()'],
+                     "load-installed-dll", cwd=prefix)
+    check("external process loads the installed x64 DLL beside the application", loaded.returncode == 0 and loaded.stdout.strip() == b"42")
+    wrong_arch = bytearray(dll_bytes)
+    pe_offset = int.from_bytes(wrong_arch[0x3c:0x40], "little")
+    wrong_arch[pe_offset+4:pe_offset+6] = (0xaa64).to_bytes(2, "little")
+    for label, files in (("missing-dll", []), ("wrong-dll-arch", [("DemoRuntime.dll", wrong_arch)]),
+            ("exe-as-dll", [("DemoRuntime.dll", (root / "app.exe").read_bytes())]),
+            ("ambiguous-dll", [("a/DemoRuntime.dll", dll_bytes), ("b/demoruntime.dll", dll_bytes)])):
+        bad = release(label, selected=selected, extra_files=files)
+        refusal(label, downloads=bad, selected_runtime=installer)
+    source_prefix = root / "source-needs-dll"
+    source, result, _, _, _ = run_case("dll-source", selected_runtime=installer,
+        options={"parameters": {"Json": True, "Yes": True, "Prefix": str(source_prefix), "FromSource": True,
+                                "SourceRef": "1" * 40, "CacheDir": str(root / "source-cache")}})
+    check("source fallback cannot report a partial executable-only installation", source.returncode == 4 and
+          "runtime DLLs" in result.get("error", "") and not source_prefix.exists(), source.stderr.decode())
+    old = {name: ("original-" + name).encode() for name in ("app.exe", "worker.exe", "DemoRuntime.dll")}
+    for name, value in old.items():
+        (prefix / name).write_bytes(value)
+    marker = root / "dll-interrupt.marker"
+    stopped, _, _, _, _ = run_case("dll-interrupt", selected_runtime=installer, cache=cache, prefix=prefix,
+                                    offline=True, options={"pause_marker": str(marker), "pause_after_move": 3})
+    check("hard interruption after DLL replacement leaves a recoverable transaction", stopped.returncode != 0 and
+          marker.is_file() and (prefix / "DemoRuntime.dll").read_bytes() == dll_bytes)
+    restored, _, _, _, _ = run_case("dll-recover", selected_runtime=installer, prefix=prefix, recover=True)
+    check("offline recovery restores all previous EXEs and DLL bytes", restored.returncode == 0 and
+          all((prefix / name).read_bytes() == data for name, data in old.items()), restored.stderr.decode())
+    document["archive_format"] = "tar.gz"
+    config_file.write_text(json.dumps(document))
+    made, tar_installer = generate(tool, "generate-dll-tar")
+    if made.returncode:
+        raise RuntimeError(made.stderr.decode())
+    tar_policy = json.loads(base64.b64decode(re.search(r"InstallPolicyBase64 = '([^']+)'", tar_installer.read_text()).group(1)))
+    tar_download = release("dll-tar", selected=tar_policy, extra_files=[("lib/DemoRuntime.dll", dll_bytes)])
+    tar_installed, tar_result, _, tar_prefix, _ = run_case("dll-tar", tar_download, selected_runtime=tar_installer)
+    check("signed tar.gz admits the same DLL and both executable members", tar_installed.returncode == 0 and
+          tar_result.get("signature_verified") is True and (tar_prefix / "DemoRuntime.dll").read_bytes() == dll_bytes,
+          tar_installed.stderr.decode())
+    for label, invalid in (("case-alias", ["App.dll","app.DLL"]), ("traversal", ["../lib.dll"]),
+                           ("nonlibrary", ["app.exe"]), ("reserved-device", ["NUL.dll"])):
+        document["windows_runtime_dlls_by_target"]["windows/amd64"] = invalid
+        config_file.write_text(json.dumps(document))
+        rejected, _ = generate(tool, "dll-config-" + label)
+        check("invalid DLL selection is refused: " + label, rejected.returncode == 4)
+    document.update(archive_format="binary", workspace_binaries=["app"],
+                    windows_runtime_dlls_by_target={"windows/amd64": ["DemoRuntime.dll"]})
+    config_file.write_text(json.dumps(document))
+    rejected, _ = generate(tool, "dll-config-raw")
+    check("raw EXE cannot claim a runtime DLL", rejected.returncode == 4)
+
+
+if options.dlls_only or not options.recovery_only:
+    runtime_dll_cases()
+if options.dlls_only:
+    print(f"Windows runtime DLL checks: {passed} passed, {failed} failed", flush=True)
     raise SystemExit(1 if failed else 0)
 
 

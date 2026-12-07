@@ -348,11 +348,28 @@ workspace_binaries_by_target:
   windows/arm64: [tool]
 ```
 
+If an executable needs DLLs beside it, list their filenames for each Windows
+target in the tool configuration:
+
+```yaml
+windows_runtime_dlls_by_target:
+  windows/amd64: [sqlite3.dll, demo_backend.dll]
+  windows/arm64: [sqlite3.dll]
+```
+
+The installer takes each selected DLL from the same verified archive as the
+executables, checks its PE machine and DLL characteristic, and installs it in
+the same prefix. Missing or ambiguous filenames prevent the entire installation.
+`-Json` reports DLL paths, sizes and SHA-256 hashes in `runtime_dlls` and
+executables in `binaries`. Offline cache installation and interrupted-update
+recovery cover both. Tools declaring DLLs for the current platform require an
+archive release because the source builders produce only executables.
+
 ZIP, tar.gz, tar.xz and raw executable assets are supported. A raw asset supplies exactly one
 executable; its strict release basename can differ from the installed `.exe`
 name. Archives must contain exactly one regular member for every selected executable.
 Per-target workspace lists replace the global family, and an empty list selects
-the primary. The generated family is bounded to 64 executables. Duplicate or
+the primary. The generated family is bounded to 64 files across executables and DLLs. Duplicate or
 case-colliding names, reserved Windows device names, unsafe paths, reparse/link
 entries, and a wrong PE machine type are refused before installation. Unselected
 archive members are not installed as additional executables.

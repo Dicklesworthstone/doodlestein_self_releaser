@@ -4699,7 +4699,7 @@ install_gen_create() {
 _install_gen_windows_policy() (
     local config_file="$1" requested="$2" identities tool repo binary config_dir config_tool
     local document targets platform triple format archive_formats local_path key contract_model
-    local names row plan name source_policy cargo_selection go_tags policy='{}' version_marker='0.0.0-DSRINSTALLERVERSION'
+    local names dll_map dlls row plan name source_policy cargo_selection go_tags policy='{}' version_marker='0.0.0-DSRINSTALLERVERSION'
     command -v yq >/dev/null && command -v jq >/dev/null || {
         log_error 'yq and jq are required to generate a PowerShell installer'; return 3;
     }
@@ -4745,6 +4745,16 @@ _install_gen_windows_policy() (
     config_validate_target_triples "$config_tool" || return 4
     contract_model=$(_install_gen_contract_model "$config_file") || return $?
     archive_formats=$(_install_gen_archive_formats "$config_file") || return $?
+    dll_map=$(jq -ce --argjson targets "$targets" '
+        if has("windows_runtime_dlls_by_target") then .windows_runtime_dlls_by_target else {} end |
+        if type=="object" and all(to_entries[];
+            (.key as $platform | ($targets|index($platform)) != null and ($platform|startswith("windows/"))) and
+            (.value | type=="array" and length<=64 and
+                all(.[]; type=="string" and length<=200 and test("^[A-Za-z0-9][A-Za-z0-9._+-]*\\.dll$"; "i") and
+                    (test("[[:cntrl:]]")|not) and (contains("..")|not) and
+                    (test("^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\\.|$)"; "i")|not)) and
+                (map(ascii_downcase)|unique|length)==length))
+        then . else error("invalid per-target Windows runtime DLL list") end' <<< "$document") || return 4
     local_path=$(jq -r '.local_path // ""' <<< "$document") || return 4
     key=$(_install_gen_resolve_pubkey "$config_file" "$local_path") || return $?
     key="${key#*$'\t'}"
@@ -4794,18 +4804,23 @@ _install_gen_windows_policy() (
             log_error "PowerShell installers support ZIP, tar.gz, tar.xz and raw Windows executables: $platform uses $format"
             return 4 ;;
         esac
-        if [[ "$format" == none && "$(jq length <<< "$names")" != 1 ]]; then
-            log_error "Raw Windows assets cannot contain multiple workspace executables"; return 4
+        dlls=$(jq -c --arg platform "$platform" '.[$platform] // []' <<< "$dll_map") || return 4
+        if ! jq -en --argjson bins "$names" --argjson dlls "$dlls" '($bins + $dlls | length) <= 64' >/dev/null; then
+            log_error "Windows release family exceeds 64 files"; return 4
+        fi
+        if [[ "$format" == none && ( "$(jq length <<< "$names")" != 1 || "$dlls" != '[]' ) ]]; then
+            log_error "A raw Windows asset can install only one executable and no runtime DLLs"; return 4
         fi
         policy=$(jq -c --arg platform "$platform" --arg name "$name" --arg format "$format" \
-            --arg triple "$triple" --slurpfile binaries /dev/fd/3 '
+            --arg triple "$triple" --argjson dlls "$dlls" --slurpfile binaries /dev/fd/3 '
             if ($name | gsub("\\$\\{version\\}"; "1.2.3") |
                 test("^[A-Za-z0-9][A-Za-z0-9._+-]{0,239}$") and
                 (contains("..") | not) and
                 (endswith(".") | not) and
                 (test("(?i)^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\\.|$)") | not) and
                 (test("(?i)^(cache\\.json|SHA256SUMS(?:\\.txt)?|checksums\\.(?:sha256|txt))$|(?i)-SHA256SUMS\\.txt$") | not))
-            then .[$platform]={name:$name,format:$format,binaries:$binaries[0],target_triple:$triple}
+            then .[$platform]=({name:$name,format:$format,binaries:$binaries[0],target_triple:$triple} +
+                (if ($dlls|length)>0 then {runtime_dlls:$dlls} else {} end))
             else error("unsafe Windows release basename") end
         ' 3<<< "$names" <<< "$policy") || return 4
     done < <(jq -r '.[] | select(startswith("windows/"))' <<< "$targets")
