@@ -531,16 +531,35 @@ fn main() {
              if cfg!(debug_assertions) { "wrapper" } else { "daemon" });
 }
 RUST
+mkdir -p "$WORK/workspace-source/scripts" || exit 1
+for helper in cargo-rabs install-rabs; do
+    printf '#!/bin/sh\nprintf "%%s\\n" "%s fixture"\n' "$helper" > "$WORK/workspace-source/scripts/$helper" || exit 1
+done
+cat > "$WORK/workspace-source/worker/build.rs" <<'RUST'
+use std::{env, fs, path::PathBuf};
+fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let profile = out.ancestors().nth(3).unwrap();
+    for name in ["cargo-rabs", "install-rabs"] {
+        fs::copy(format!("../scripts/{name}"), profile.join(name)).unwrap();
+    }
+    fs::write(profile.join("release-layout.json"), b"{\"suite\":\"rabs\"}\n").unwrap();
+}
+RUST
 cargo generate-lockfile --offline --manifest-path "$WORK/workspace-source/Cargo.toml" || exit 1
 git -C "$WORK/workspace-source" init -q -b main || exit 1
 git -C "$WORK/workspace-source" add Cargo.toml Cargo.lock src/main.rs build.rs LICENSE \
-    src/bin/dev-only.rs helper/Cargo.toml helper/src/main.rs worker/Cargo.toml worker/src/main.rs || exit 1
+    src/bin/dev-only.rs helper/Cargo.toml helper/src/main.rs worker/Cargo.toml worker/src/main.rs \
+    worker/build.rs scripts/cargo-rabs scripts/install-rabs || exit 1
 git -C "$WORK/workspace-source" -c user.name=Fixture -c user.email=fixture@example.invalid \
     commit -qm 'real three-binary native workspace with a CLI-only default member' || exit 1
-WORKSPACE_SOURCE="$WORK/workspace-source" MUSL_KEY="$PLATFORM@$MUSL_TRIPLE" yq \
+WORKSPACE_SOURCE="$WORK/workspace-source" MUSL_KEY="$PLATFORM@$MUSL_TRIPLE" GNU_KEY="$PLATFORM@$GNU_TRIPLE" yq \
     '.tool_name = "nativeworkspace" | .repo = "example/nativeworkspace" |
      .local_path = strenv(WORKSPACE_SOURCE) | .workspace_binaries = ["nativevariants","nativehelper","nativeworker"] |
      .workspace_binaries_by_target[strenv(MUSL_KEY)] = ["nativevariants","nativehelper"] |
+     .workspace_archive_files[strenv(GNU_KEY)] = [
+        {"name":"cargo-rabs","executable":true},{"name":"install-rabs","executable":true},
+        {"name":"release-layout.json","executable":false}] |
      .build_profile = "daemon-release" | .workspace_binary_profiles = {"nativevariants":"wrapper-release"} |
      .env.CARGO_NET_OFFLINE = "true" | del(.build_cmd)' \
     "$WORK/reviewed-config.yaml" > "$ACT_REPOS_DIR/nativeworkspace.yaml" || exit 1
@@ -558,8 +577,8 @@ check 'Windows release names select Cargo target names without their suffix' tes
     'cargo build --locked --message-format=json-render-diagnostics --profile daemon-release --workspace --bin nativeworker'
 check 'an explicit platform command keeps its existing selection' test "$(act_get_build_cmd overridefamily linux/amd64)" = \
     'cargo build --locked --bin explicit'
-MUSL_KEY="$PLATFORM@$MUSL_TRIPLE" PLATFORM="$PLATFORM" yq \
-    '.workspace_binaries_by_target[strenv(PLATFORM)] = ["nativeworker"] |
+MUSL_KEY="$PLATFORM@$MUSL_TRIPLE" DSR_FIXTURE_PLATFORM="$PLATFORM" yq \
+    '.workspace_binaries_by_target[strenv(DSR_FIXTURE_PLATFORM)] = ["nativeworker"] |
      .workspace_binaries_by_target[strenv(MUSL_KEY)] = []' \
     "$ACT_REPOS_DIR/nativeworkspace.yaml" > "$ACT_REPOS_DIR/emptyfamily.yaml" || exit 1
 check 'an exact empty variant selects only the primary above its platform and global families' test \
@@ -573,6 +592,20 @@ yq '.workspace_binaries_by_target."linux/amd64@misspelled" = ["nativevariants"]'
 status=0
 act_get_build_cmd invalidfamily "$PLATFORM" "" "$GNU_TRIPLE" > /dev/null 2>&1 || status=$?
 check 'an undeclared variant family fails admission' test "$status" -eq 4
+PLATFORM="$PLATFORM" MUSL_TRIPLE="$MUSL_TRIPLE" yq \
+    '.workspace_archive_files[strenv(PLATFORM)] = [{"name":"platform-helper","executable":true}] |
+     .workspace_archive_files[strenv(PLATFORM)+"@"+strenv(MUSL_TRIPLE)] = []' \
+    "$ACT_REPOS_DIR/nativeworkspace.yaml" > "$ACT_REPOS_DIR/overridefiles.yaml" || exit 1
+check 'an explicit empty companion list clears the platform default' test \
+    "$(_act_workspace_archive_files_json "$ACT_REPOS_DIR/overridefiles.yaml" "$PLATFORM" "$MUSL_TRIPLE")" = '[]'
+PLATFORM="$PLATFORM" GNU_TRIPLE="$GNU_TRIPLE" yq -i \
+    'del(.workspace_archive_files[strenv(PLATFORM)+"@"+strenv(GNU_TRIPLE)])' "$ACT_REPOS_DIR/overridefiles.yaml" || exit 1
+check 'a variant without an exact companion entry keeps the platform list' test \
+    "$(_act_workspace_archive_files_json "$ACT_REPOS_DIR/overridefiles.yaml" "$PLATFORM" "$GNU_TRIPLE" | jq -r '.[].name')" = platform-helper
+yq -i '.workspace_archive_files."linux/amd64@misspelled" = []' "$ACT_REPOS_DIR/overridefiles.yaml" || exit 1
+STATUS=0
+_act_workspace_archive_files_json "$ACT_REPOS_DIR/overridefiles.yaml" "$PLATFORM" "$GNU_TRIPLE" > /dev/null 2>&1 || STATUS=$?
+check 'an undeclared companion-file variant is rejected' test "$STATUS" -eq 4
 WORKSPACE_OUTPUT="$WORK/workspace-output"
 STATUS=0
 cmd_build nativeworkspace --version 1.2.8 --no-sync --jobs 2 --output-dir "$WORKSPACE_OUTPUT" \
@@ -596,8 +629,10 @@ if [[ -f "$WORKSPACE_MANIFEST" ]]; then
              length == 2 and all(.[]; .target_triple == $triple and .archive_format == "tar.gz")' "$WORKSPACE_MANIFEST"
         expected_bins=(nativevariants nativehelper)
         [[ "$variant" != gnu ]] || expected_bins+=(nativeworker)
-        check "workspace $variant archive contains exactly its declared executables and license" test \
-            "$(tar -tzf "$WORKSPACE_OUTPUT/$archive" | sort)" = "$(printf '%s\n' LICENSE "${expected_bins[@]}" | sort)"
+        companions=()
+        [[ "$variant" != gnu ]] || companions=(cargo-rabs install-rabs release-layout.json)
+        check "workspace $variant archive contains exactly its declared family, companions and license" test \
+            "$(tar -tzf "$WORKSPACE_OUTPUT/$archive" | sort)" = "$(printf '%s\n' LICENSE "${expected_bins[@]}" "${companions[@]}" | sort)"
         for binary in "${expected_bins[@]}"; do
             tar -xOzf "$WORKSPACE_OUTPUT/$archive" "$binary" > "$WORK/workspace-$variant-$binary" || exit 1
             chmod +x "$WORK/workspace-$variant-$binary" || exit 1
@@ -670,7 +705,7 @@ for variant in gnu musl; do
     triple="$TRIPLE_ARCH-unknown-linux-$variant"
     archive="strictworkspace-1.3.0-$triple.tar.gz"
     expected_bins=(nativehelper nativevariants)
-    [[ "$variant" != gnu ]] || expected_bins+=(nativeworker)
+    [[ "$variant" != gnu ]] || expected_bins+=(nativeworker cargo-rabs install-rabs release-layout.json)
     check "strict $variant inventory selects its exact family" test \
         "$(tar -tzf "$STRICT_OUTPUT/$archive" | sort)" = "$(printf '%s\n' LICENSE "${expected_bins[@]}" | sort)"
     check "strict $variant manifest authenticates the final archive" jq -e --arg name "$archive" \
@@ -683,6 +718,51 @@ for variant in gnu musl; do
         "$STRICT_OUTPUT/$archive" tar.gz "$PLATFORM" "$ACT_REPOS_DIR/strictworkspace.yaml" > /dev/null 2>&1 || STATUS=$?
     check "native admission rejects $variant bytes under the sibling's family" test "$STATUS" -eq 4
 done
+
+# Both helper scripts retain their literal names and executable modes. Plain
+# data remains non-executable and none of these entries is treated as ELF.
+strict_gnu="$STRICT_OUTPUT/strictworkspace-1.3.0-$GNU_TRIPLE.tar.gz"
+mkdir "$WORK/gnu-package" || exit 1
+tar -xzf "$strict_gnu" -C "$WORK/gnu-package" || exit 1
+for helper in cargo-rabs install-rabs; do
+    check "strict GNU ships a runnable $helper companion" test \
+        "$("$WORK/gnu-package/$helper")" = "$helper fixture"
+    check "strict $helper contains the exact producer's script bytes" cmp -s \
+        "$WORK/workspace-source/scripts/$helper" "$WORK/gnu-package/$helper"
+done
+check 'GNU data manifest has its declared content' jq -e '.suite == "rabs"' "$WORK/gnu-package/release-layout.json"
+check 'GNU data manifest is non-executable' test ! -x "$WORK/gnu-package/release-layout.json"
+
+mapfile -t strict_members < <(tar -tzf "$strict_gnu")
+check_companion_rejection() {
+    local label="$1" archive="$2" code=0
+    _ACT_STRICT_TARGET_TRIPLE="$GNU_TRIPLE" _act_validate_workspace_archive \
+        "$archive" tar.gz "$PLATFORM" "$ACT_REPOS_DIR/strictworkspace.yaml" > /dev/null 2>&1 || code=$?
+    check "$label" test "$code" -eq 4
+}
+tar -czf "$WORK/missing-helper.tar.gz" --exclude=cargo-rabs -C "$WORK/gnu-package" "${strict_members[@]}" || exit 1
+check_companion_rejection 'strict GNU admission rejects a missing script' "$WORK/missing-helper.tar.gz"
+touch "$WORK/gnu-package/unexpected-data" || exit 1
+tar -czf "$WORK/extra-helper.tar.gz" -C "$WORK/gnu-package" "${strict_members[@]}" unexpected-data || exit 1
+check_companion_rejection 'strict GNU admission rejects undeclared data' "$WORK/extra-helper.tar.gz"
+chmod +x "$WORK/gnu-package/release-layout.json" || exit 1
+tar -czf "$WORK/executable-data.tar.gz" -C "$WORK/gnu-package" "${strict_members[@]}" || exit 1
+check_companion_rejection 'strict GNU admission rejects executable mode on plain data' "$WORK/executable-data.tar.gz"
+chmod -x "$WORK/gnu-package/release-layout.json" || exit 1
+printf '#!/bin/sh\nexit 42\n' > "$WORK/gnu-package/install-rabs" || exit 1
+tar -czf "$WORK/altered-script.tar.gz" -C "$WORK/gnu-package" "${strict_members[@]}" || exit 1
+saved_result=$(jq -er --arg triple "$GNU_TRIPLE" '.details.targets[] | select(.target_triple == $triple) | .result_path' \
+    "$WORK/strict-build.json") || exit 1
+result=$(cat "$saved_result") || exit 1
+staged_gnu=$(jq -er '.artifact_path' <<< "$result") || exit 1
+check 'unchanged strict GNU worker result is reusable' _act_target_result_available "$result" release true
+cp "$staged_gnu" "$WORK/frozen-gnu.tar.gz" || exit 1
+cat "$WORK/altered-script.tar.gz" > "$staged_gnu" || exit 1
+STATUS=0
+_act_target_result_available "$result" release true || STATUS=$?
+check 'recovery rejects changed script bytes despite complete names and correct modes' test "$STATUS" -eq 1
+cat "$WORK/frozen-gnu.tar.gz" > "$staged_gnu" || exit 1
+check 'restoring the original archive bytes satisfies its frozen worker receipt' _act_target_result_available "$result" release true
 
 # Two different Cargo packages can compile the same binary successfully while
 # racing for the same output filename. The generated recipe must reject it.

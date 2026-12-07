@@ -1106,7 +1106,28 @@ The build and archive checks select the first declared list in this order:
 `platform@triple`, `platform`, then `workspace_binaries`. Each override
 replaces the complete list. An empty list selects only `binary_name`.
 Qualified keys must use a triple declared for their platform in
-`target_triples`. Use `workspace_archive_files` for companion files.
+`target_triples`.
+
+Native workspace archives can also carry scripts and data produced by the
+build. Declare their literal archive-root names and executable modes in
+`workspace_archive_files`. An exact `platform@triple` list replaces the
+platform list. Use `[]` to clear the platform's companions for a variant.
+
+```yaml
+workspace_archive_files:
+  linux/amd64@x86_64-unknown-linux-gnu:
+    - {name: cargo-rabs, executable: true}
+    - {name: install-rabs, executable: true}
+    - {name: release-layout.json, executable: false}
+```
+
+The producer must stage these files in its build output directory. For native
+Cargo builds with a selected triple, that is the effective
+`CARGO_TARGET_DIR/<target-triple>/<build-profile-directory>/`. Companion files
+use the configured `build_profile` even when individual binaries use other
+profiles. For example, a recipe shipping `scripts/cargo-rabs` must copy it
+there as `cargo-rabs`. Collection verifies the archive's selected members
+and modes and binds their bytes to the build receipts.
 
 ### Pinned Windows builds from Linux
 

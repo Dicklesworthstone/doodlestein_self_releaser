@@ -5062,11 +5062,17 @@ yq() {
     # These command-construction fixtures are single-binary repositories.
     if [[ "${1:-}" == -o=json && "${2:-}" == -I=0 ]]; then
         case "${3:-}" in
-            .) printf '{}\n'; return 0 ;;
+            .)
+                jq -nc --arg language "${MOCK_LANGUAGE:-go}" --arg command "${MOCK_BUILD_CMD:-go build}" \
+                    --arg binary "${MOCK_BINARY_NAME:-tool}" --arg profile "${MOCK_BUILD_PROFILE:-release}" \
+                    --arg target "${DSR_TARGET_PLATFORM:-windows/amd64}" \
+                    --argjson triples "${MOCK_ADDITIONAL_TARGET_TRIPLES:-null}" \
+                    --argjson files "${MOCK_WORKSPACE_ARCHIVE_FILES:-[]}" \
+                    '{language:$language,build_cmd:$command,binary_name:$binary,build_profile:$profile,
+                      target_triples:$triples,workspace_archive_files:{($target):$files}}'
+                return $? ;;
             '.hosts[strenv(DSR_STORAGE_HOST)].windows_storage')
                 printf 'null\n'; return 0 ;;
-            '.workspace_archive_files[strenv(DSR_TARGET_PLATFORM)] // []')
-                printf '%s\n' "${MOCK_WORKSPACE_ARCHIVE_FILES:-[]}"; return 0 ;;
         esac
     fi
 

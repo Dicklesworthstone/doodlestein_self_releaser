@@ -331,6 +331,30 @@ _act_workspace_archive_format() {
     esac
 }
 
+# Resolve the same platform and compiler identity for executable families
+# and build-produced archive companions, including during receipt replay.
+_act_workspace_target_setting_json() {
+    local config_file="$1" field="$2" target="$3" triple="$4" document
+    [[ -f "$config_file" && ! -L "$config_file" ]] || return 4
+    document=$(yq -o=json -I=0 '.' "$config_file" 2>/dev/null) || return 4
+    jq -ces --arg field "$field" --arg target "$target" --arg triple "$triple" '
+        if length == 1 and (.[0] | type == "object") then .[0]
+        else error("expected one repository configuration") end |
+        (.[$field] // {}) as $overrides | (.target_triples // {}) as $declared |
+        def triples($p): $declared[$p] | if type == "array" then . else [.] end;
+        if .[$field] != null and (.[$field] | type) != "object" then error($field + " must be a mapping")
+        elif any($overrides | keys[] | select(contains("@")) | split("@");
+            length != 2 or .[1] == "" or (.[1] as $t | triples(.[0]) | index($t) == null))
+        then error($field + " variant requires a declared target triple") else . end |
+        (if $triple != "" then $triple
+         else triples($target) | if length == 1 then .[0] // "" else "" end end) as $variant |
+        {config:., override:
+            (if $variant != "" and ($overrides | has($target + "@" + $variant))
+             then $overrides[$target + "@" + $variant]
+             else $overrides[$target] end)}
+    ' <<< "$document" || return 4
+}
+
 # A target override replaces the complete executable list. Use this same
 # selection for collection, archive validation and final manifest validation.
 # Without a workspace list, an archived release primary is a singleton archive
@@ -347,33 +371,21 @@ _act_workspace_binaries_for_target() {
     local purpose="${3:-${build_purpose:-release}}"
     local selected_triple="${4:-${_ACT_STRICT_TARGET_TRIPLE:-}}"
     [[ "$purpose" == release || "$purpose" == diagnostic-native ]] || return 4
-    [[ -f "$config_file" && ! -L "$config_file" ]] || return 4
-    config_json=$(yq -o=json -I=0 '.' "$config_file" 2>/dev/null) || return 4
-    selected=$(jq -ces --arg target "$target" --arg purpose "$purpose" \
+    config_json=$(_act_workspace_target_setting_json "$config_file" workspace_binaries_by_target \
+        "$target" "$selected_triple") || return 4
+    selected=$(jq -ce --arg target "$target" --arg purpose "$purpose" \
         --arg triple "$selected_triple" '
         def names: type == "array" and all(.[];
             type == "string" and test("^[A-Za-z0-9][A-Za-z0-9._+\\-]*$")
             and (contains("\n") | not));
-        if length == 1 then .[0] else error("expected one repository configuration") end |
-        if type != "object" then error("invalid repository config")
-        elif (has("workspace_binaries") and (.workspace_binaries | names | not))
+        .override as $override | .config |
+        if (has("workspace_binaries") and (.workspace_binaries | names | not))
             then error("invalid workspace_binaries")
         elif (has("workspace_binaries_by_target") and
             (.workspace_binaries_by_target |
                 (type == "object" and all(.[]; names)) | not))
             then error("invalid workspace_binaries_by_target")
-        else (.workspace_binaries_by_target // {}) as $overrides |
-            (.target_triples // {}) as $declared |
-            def triples($p): $declared[$p] | if type == "array" then . else [.] end;
-            if any($overrides | keys[] | select(contains("@")) | split("@");
-                length != 2 or .[1] == "" or (.[1] as $t | triples(.[0]) | index($t) == null))
-            then error("workspace_binaries_by_target variant requires a declared target triple") else . end |
-            (if $triple != "" then $triple
-             else triples($target) | if length == 1 then .[0] // "" else "" end end) as $variant |
-            (if $variant != "" and ($overrides | has($target + "@" + $variant))
-             then $overrides[$target + "@" + $variant]
-             elif ($overrides | has($target)) then $overrides[$target]
-             else (.workspace_binaries // []) end) as $binaries |
+        else ($override // .workspace_binaries // []) as $binaries |
             if ($binaries | length) > 0 then $binaries
             elif $purpose != "release" then []
             elif .release_contract == null then []
@@ -416,13 +428,13 @@ _act_workspace_binaries_for_target() {
 # Scripts and manifests are separate from native executables and must never
 # bypass native architecture validation by being used to declare a binary.
 _act_workspace_archive_files_json() {
-    local config_file="$1"
-    local target="$2"
-    [[ -f "$config_file" && ! -L "$config_file" ]] || return 4
-    command -v yq &>/dev/null || return 3
-    DSR_TARGET_PLATFORM="$target" yq -o=json -I=0 \
-        '.workspace_archive_files[strenv(DSR_TARGET_PLATFORM)] // []' \
-        "$config_file" 2>/dev/null
+    local config_file="$1" target="$2" triple="${3:-${_ACT_STRICT_TARGET_TRIPLE:-}}" setting
+    setting=$(_act_workspace_target_setting_json "$config_file" workspace_archive_files "$target" "$triple") || return 4
+    jq -ce 'def files: type == "array" and all(.[]; type == "object" and
+        (keys | sort) == ["executable","name"] and (.name | type == "string") and
+        (.executable | type == "boolean"));
+        if all(.config.workspace_archive_files[]?; files) then .override // []
+        else error("invalid workspace_archive_files declaration") end' <<< "$setting" || return 4
 }
 
 _act_workspace_additional_artifacts_json() {
@@ -2211,17 +2223,6 @@ _act_validate_workspace_archive() {
 
     local archive_files_json archive_file_json archive_file executable
     archive_files_json=$(_act_workspace_archive_files_json "$config_file" "$target") || return $?
-    if ! jq -e '
-        type == "array" and
-        all(.[];
-            type == "object" and
-            (keys | sort) == ["executable", "name"] and
-            (.name | type == "string") and
-            (.executable | type == "boolean")
-        )
-    ' <<< "$archive_files_json" >/dev/null 2>&1; then
-        return 4
-    fi
     while IFS= read -r archive_file_json; do
         [[ -n "$archive_file_json" ]] || continue
         archive_file=$(jq -r '.name' <<< "$archive_file_json") || return 4
@@ -16177,6 +16178,8 @@ act_run_native_build() {
     # Check for workspace_binaries (multi-binary Rust workspaces)
     local workspace_binaries
     workspace_binaries=$(_act_workspace_binaries_for_target "$config_file" "$platform") || return 4
+    local workspace_archive_files_json
+    workspace_archive_files_json=$(_act_workspace_archive_files_json "$config_file" "$platform") || return 4
 
     if [[ -z "$local_path" || -z "$build_cmd" ]]; then
         _log_error "Missing local_path or build_cmd in config"
@@ -18106,23 +18109,6 @@ EOF
         # produce a verifier and detached component manifest beside its native
         # binaries; both must be copied through a fresh held destination inode
         # before they can enter the exact archive closure.
-        local workspace_archive_files_json="[]"
-        workspace_archive_files_json=$(_act_workspace_archive_files_json \
-            "$config_file" "$platform") || download_failed=true
-        if ! jq -e '
-            type == "array" and
-            all(.[];
-                type == "object" and
-                (keys | sort) == ["executable", "name"] and
-                (.name | type == "string") and
-                (.executable | type == "boolean")
-            )
-        ' <<< "$workspace_archive_files_json" >/dev/null 2>&1; then
-            _log_error "Invalid workspace_archive_files configuration for $platform"
-            download_failed=true
-            workspace_archive_files_json='[]'
-        fi
-
         local archive_file_json archive_file archive_file_executable
         local archive_file_remote archive_file_local archive_file_receipt archive_file_mode
         local coordinator_windows_family=false
