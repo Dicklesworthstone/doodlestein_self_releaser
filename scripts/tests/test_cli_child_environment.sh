@@ -11,17 +11,20 @@
 #    The probe records the environment of every jq exec. Started from a clean
 #    environment, no child may receive any exported Bash function: the CLI
 #    exports none, so any byte here is a module that lost its guard.
-# 2. Control: a function the caller exports still reaches those children
-#    (dsr leaves its caller's environment alone) and is the only one they
-#    receive; the probe measures it, so a silent probe cannot pass check 1.
+# 2. Control: functions the caller exports still reach those children (dsr
+#    leaves its caller's environment alone) and are the only ones they
+#    receive; the probe measures them, so a silent probe cannot pass check 1.
 # 3. Every module with export statements, sourced together the way the CLI
 #    loads them, exports no function; sourced as a library, the same modules
-#    still export their functions for callers' fresh Bash children.
+#    still export every function their export statements name, for callers'
+#    fresh Bash children.
 set -uo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
-# Size of the caller's exported function in the control (above 256 KiB: with
-# the old exports, a caller environment like this made dsr itself fail E2BIG).
-CONTROL_BYTES=266240
+# Size of each of the control's two caller-exported functions. Together they
+# exceed the room the old exports left on macOS (dsr itself failed E2BIG
+# there); each stays under Linux's 128 KiB limit on a single argument or
+# environment string (no caller can pass a longer one to any program).
+CONTROL_BYTES=102400
 for tool in git jq yq python3; do
     if ! command -v "$tool" >/dev/null; then
         printf 'SKIP: %s is required for the CLI child-environment checks\n' "$tool"
@@ -106,19 +109,20 @@ printf '# dry-run build: %s jq execs, max %s exported function bytes, max %s env
     "$(wc -l < "$WORK/plan.jsonl")" "$(max_function_bytes plan)" \
     "$("$REAL_JQ" -s 'map(.env_bytes) | max // 0' "$WORK/plan.jsonl")"
 
-# A large caller-exported function, carried by the caller's environment the
-# way Bash encodes it. (Before the CLI kept its own functions private, this
+# Two large caller-exported functions, carried by the caller's environment the
+# way Bash encodes them. (Before the CLI kept its own functions private, this
 # caller environment alone made dsr fail with E2BIG on macOS while it was
-# still loading its modules.) Every child must receive it, and only it.
+# still loading its modules.) Every child must receive both, and only them.
 filler=$(printf '%*s' "$CONTROL_BYTES" '' | tr ' ' x)
 control_rc=0
-run_build control "BASH_FUNC_dsr_test_caller_function%%=() { : $filler; }" || control_rc=$?
+run_build control "BASH_FUNC_dsr_test_caller_function_a%%=() { : $filler; }" \
+    "BASH_FUNC_dsr_test_caller_function_b%%=() { : $filler; }" || control_rc=$?
 control_measured() {
     [[ $control_rc == 0 ]] && planned control && probed control &&
-        (( $(min_functions control) == 1 && $(max_functions control) == 1 &&
-           $(max_function_bytes control) >= CONTROL_BYTES ))
+        (( $(min_functions control) == 2 && $(max_functions control) == 2 &&
+           $(max_function_bytes control) >= 2 * CONTROL_BYTES ))
 }
-check 'a caller-exported function reaches the children as the only one and is measured' control_measured
+check "the caller's exported functions reach the children as the only ones and are measured" control_measured
 
 # --- modules: CLI loading versus library loading -----------------------------
 mapfile -t modules < <(grep -l '^export -f' "$ROOT"/src/*.sh | sort)
@@ -153,9 +157,29 @@ printf '# %s modules with export statements: %s exported function bytes as loade
 cli_exports_none() {
     [[ ${#modules[@]} -gt 0 && "$cli_bytes" =~ ^[0-9]+$ ]] && (( cli_bytes == 0 ))
 }
-library_exports() { [[ "$library_bytes" =~ ^[0-9]+$ ]] && (( library_bytes > 0 )); }
+# Library mode is a contract with callers: every function a module names on an
+# export line (up to a redirection or `||`) must reach their Bash children.
+awk '/^export -f/ { for (i = 3; i <= NF && $i ~ /^[A-Za-z_][A-Za-z0-9_]*$/; i++) print $i }' \
+    "${modules[@]}" | LC_ALL=C sort -u > "$WORK/listed-exports"
+env -i PATH="$PATH" HOME="$WORK/home" TMPDIR="${TMPDIR:-/tmp}" LANG=C \
+    bash --noprofile --norc -c '
+    for module in "$@"; do
+        source "$module" >/dev/null || exit 3
+    done
+    declare -Fx | while read -r _ _ name; do printf "%s\n" "$name"; done
+' library-names "${modules[@]}" | LC_ALL=C sort -u > "$WORK/library-exports"
+library_names_rc=${PIPESTATUS[0]}
+missing_exports=$(LC_ALL=C comm -23 "$WORK/listed-exports" "$WORK/library-exports")
+printf '# loaded as a library: %s of the %s functions named on export lines are exported\n' \
+    "$(LC_ALL=C comm -12 "$WORK/listed-exports" "$WORK/library-exports" | wc -l | tr -d ' ')" \
+    "$(wc -l < "$WORK/listed-exports" | tr -d ' ')"
+[[ -z "$missing_exports" ]] || printf '# not exported as a library: %s\n' "${missing_exports//$'\n'/ }"
+library_exports_all() {
+    [[ $library_names_rc == 0 && -s "$WORK/listed-exports" && -z "$missing_exports" &&
+       "$library_bytes" =~ ^[0-9]+$ ]] && (( library_bytes > 0 ))
+}
 check "no module loaded the CLI's way exports a function" cli_exports_none
-check 'the same modules loaded as a library still export their functions' library_exports
+check 'the same modules loaded as a library export every function they name for export' library_exports_all
 
 printf '%s checks, %s failures\n' "$checks" "$failures"
 ((failures == 0))
