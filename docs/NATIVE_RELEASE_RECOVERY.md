@@ -351,6 +351,36 @@ macOS/Windows execution, signing or live release publication.
 
 ## Resume an interrupted strict fallback publication
 
+### Prepare isolated release sources
+
+Watch-triggered fallback prepares an isolated checkout for the selected workflow
+commit. Manual fallback uses the same source preparation with
+`dsr fallback TOOL --version VERSION --expected-sha FULL_TAG_COMMIT --isolate-source`.
+The configured checkout may contain user changes, have advanced beyond the
+release, or be absent. Local Git objects are preferred. If the release root is
+unavailable locally, the configured GitHub repository and release tag supply it,
+and the fetched tag must resolve to the selected commit.
+
+The private checkout also includes recursive submodules pinned by the committed
+gitlinks. A complete local object graph requires no credential lookup or network
+access. When a child graph or its complete history is unavailable, the selected
+GitHub repository authorizes acquisition from the pinned commits' `.gitmodules`.
+Declarations must select GitHub HTTPS repositories, either explicitly or through
+`../repository` and `../../owner/repository` relative URLs. Each child is fetched
+at its immutable gitlink commit and receives independent Git storage. Committed
+paths and URLs are validated at every level before that level's children are
+requested, and the complete resulting graph is verified before staging.
+
+Developer working files, indexes and Git configuration remain unchanged. A
+missing repository identity, unsupported declaration, unavailable pin or failed
+verification stops source preparation. Credential discovery and child acquisition
+share the `DSR_SYNC_TIMEOUT` deadline, defaulting to 1800 seconds. Cancellation
+stops owned acquisition processes and returns a failure without a success receipt.
+Retry uses a new private checkout. This acquisition behavior applies to the
+isolated-source paths above; ordinary builds retain their existing source policy.
+
+### Continue publication
+
 `dsr fallback --resume=RUN_UUID` now continues its own interrupted strict release
 after the build has completed. Select the original build UUID, version, source
 commit and output directory:

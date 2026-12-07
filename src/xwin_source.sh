@@ -48,11 +48,33 @@ source_archive_matches_git() {
 # Populate only the authenticated gitlink children of an already materialized
 # private root. Each child receives independent objects/configuration and the
 # commit selected by its parent, regardless of the developer child's HEAD.
-source_git_materialize_submodules() {
-    [[ $# == 3 ]] || return 4
+# An explicit fourth argument selects the GitHub repository whose committed
+# .gitmodules may acquire an unavailable local graph into the private root.
+source_git_materialize_submodules() (
+    [[ $# == 3 || $# == 4 ]] || return 4
     command -v python3 >/dev/null && command -v git >/dev/null || return 3
-    _xws_source materialize-submodules "$@"
-}
+    local status=0 seconds="${DSR_SYNC_TIMEOUT:-1800}" module_dir
+    _xws_source materialize-submodules "$@" || status=$?
+    [[ "$status" == 10 && $# == 4 && -n "$4" ]] || return "$status"
+    [[ "$seconds" =~ ^[1-9][0-9]{0,5}$ ]] && (( seconds <= 604800 )) || return 4
+    if ! declare -F run_with_timeout >/dev/null; then
+        module_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd) || return 3
+        # shellcheck source=SCRIPTDIR/guardrails.sh
+        source "$module_dir/guardrails.sh" || return 3
+    fi
+    _source_git_acquire() {
+        local token="" token_status=0
+        if declare -F _gh_resolve_token >/dev/null; then
+            token=$(_gh_resolve_token 2>/dev/null) || token_status=$?
+            case "$token_status" in 0|3) ;; *) return "$token_status" ;; esac
+            [[ -z "$token" ]] || export GH_TOKEN="$token"
+        fi
+        _xws_source acquire-submodules "$@"
+    }
+    # Credential discovery and all network work share an owned deadline.
+    # A complete local graph returns above without invoking a credential helper.
+    run_with_timeout "$seconds" _source_git_acquire "$3" "$2" "$4"
+)
 
 # Verify committed bytes and storage for a complete private repository graph.
 # Return root/child paths and pins for Git-context and Cargo-path consumers.
@@ -73,13 +95,23 @@ import os
 from pathlib import Path
 import re
 import select
+import signal
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 
 class Rejected(Exception):
+    pass
+
+class SourceAcquisitionFailure(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+class SourceAcquisitionRequired(Exception):
     pass
 
 def require(condition, message):
@@ -396,7 +428,7 @@ def verify_links(files, expected, git_blobs):
         by_path[name]["symlink"] = link
     return files
 
-def inspect_repository(project, commit, environment, budget, parent_admin=None, depth=0, active=None, native=False):
+def inspect_repository(project, commit, environment, budget, parent_admin=None, depth=0, active=None, native=False, descend=True):
     require(depth <= MAX_DEPTH, "source submodule nesting exceeds verification limit")
     active = set() if active is None else active
     require(commit not in active, "cyclic source submodule ancestry")
@@ -407,7 +439,7 @@ def inspect_repository(project, commit, environment, budget, parent_admin=None, 
     stores.add(str(admin))
     command = ["git", "-c", "protocol.allow=never", "-c", "core.fsmonitor=false",
                "-c", "core.hooksPath=" + os.devnull, "--git-dir=" + str(admin)]
-    selection = {"project": str(project), "command": command, "environment": environment,
+    selection = {"project": str(project), "admin": str(admin), "command": command, "environment": environment,
                  "entries": [], "directories": [], "children": [], "commit": commit}
     active.add(commit)
     try:
@@ -450,7 +482,8 @@ def inspect_repository(project, commit, environment, budget, parent_admin=None, 
                         selection["entries"].append((name, mode.decode("ascii"), child_oid))
         selection["entries"].sort()
         selection["links"] = source_links(selection, native)
-        for name, child_oid in sorted(gitlinks):
+        selection["gitlinks"] = sorted(gitlinks)
+        for name, child_oid in selection["gitlinks"] if descend else []:
             child = inspect_repository(project / name, child_oid, environment, budget, admin, depth + 1, active, native)
             selection["children"].append((name, child))
         return selection
@@ -478,8 +511,154 @@ def private_repository_graph(project, commit):
             "expected an explicit SHA-1 source commit")
     return inspect_repository(plain_directory(project), commit, git_environment(), {}, native=True)
 
-def materialize_submodules(project, commit, destination):
-    selection = private_repository_graph(project, commit)
+def acquire_submodules(destination, commit, repository):
+    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+", repository)
+            and repository.split("/")[1] not in (".", ".."),
+            "remote submodules require an explicit GitHub repository")
+    budget_value = os.environ.get("DSR_SYNC_TIMEOUT", "1800")
+    require(re.fullmatch(r"[1-9][0-9]{0,5}", budget_value) and int(budget_value) <= 604800,
+            "DSR_SYNC_TIMEOUT must be 1..604800 seconds")
+    deadline = time.monotonic() + int(budget_value)
+    environment, budget = git_environment(), {}
+    signals = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+    original_handlers = {number: signal.getsignal(number) for number in signals}
+
+    def interrupted(number, _frame):
+        for caught in signals:
+            signal.signal(caught, signal.SIG_IGN)
+        raise SourceAcquisitionFailure(128 + number, "submodule acquisition interrupted")
+
+    def run_git(path, *arguments, failure=4):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise SourceAcquisitionFailure(124, "submodule acquisition deadline exceeded")
+        command = ["git", "-c", "protocol.allow=never", "-c", "core.hooksPath=" + os.devnull,
+                   "-c", "core.fsmonitor=false", "-C", str(path), *arguments]
+        process = subprocess.Popen(command, env=environment, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        try:
+            output, error = process.communicate(timeout=remaining)
+        except BaseException as error:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.communicate()
+            if isinstance(error, subprocess.TimeoutExpired):
+                raise SourceAcquisitionFailure(124, "submodule acquisition deadline exceeded") from error
+            raise
+        if process.returncode:
+            status = process.returncode
+            if status < 0:
+                status = 128 - status
+            elif status not in (130, 131, 141, 143):
+                status = failure
+            raise SourceAcquisitionFailure(status, "submodule Git operation failed: " +
+                                           error[-4096:].decode(errors="replace"))
+        return output
+
+    def declarations(selected, parent):
+        links = dict(selected["gitlinks"])
+        if not links:
+            return {}
+        modules = [row for row in selected["entries"] if row[0] == ".gitmodules"]
+        require(len(modules) == 1 and modules[0][1] in ("100644", "100755"),
+                "pinned submodules require a committed regular .gitmodules")
+        with blob_reader(selected) as reader:
+            read_object(reader, modules[0][2], "blob", MAX_COMMIT_BYTES)
+        raw = run_git(selected["project"], "config", "--no-includes", "--null",
+                      "--blob=" + selected["commit"] + ":.gitmodules",
+                      "--get-regexp", r"^submodule\..*\.(path|url)$")
+        records, paths = {}, {}
+        for entry in raw.split(b"\0"):
+            if not entry:
+                continue
+            key, value = entry.decode("utf-8").split("\n", 1)
+            match = re.fullmatch(r"submodule\.([A-Za-z0-9_][A-Za-z0-9._/-]*)\.(path|url)", key)
+            require(match is not None, "unsupported submodule declaration")
+            name, field = match.groups()
+            record = records.setdefault(name, {})
+            require(field not in record, "duplicate submodule " + field)
+            record[field] = value
+        for record in records.values():
+            require(set(record) == {"path", "url"}, "submodule requires one path and one URL")
+            path, url = record["path"], record["url"]
+            safe_name(path)
+            require(path in links and path.lower() not in paths, "ambiguous or unpinned submodule path")
+            if url.startswith("https://github.com/"):
+                child_repository = url[len("https://github.com/"):]
+            elif url.startswith("../../"):
+                child_repository = url[6:]
+            elif url.startswith("../"):
+                child_repository = parent.split("/")[0] + "/" + url[3:]
+            else:
+                raise Rejected("submodule URL must select a GitHub HTTPS repository")
+            child_repository = child_repository.removesuffix(".git")
+            require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+", child_repository)
+                    and child_repository.split("/")[1] not in (".", ".."),
+                    "unsafe submodule repository")
+            paths[path.lower()] = (path, child_repository)
+        require(len(paths) == len(links), "submodule declarations must match every pinned gitlink")
+        return dict(paths.values())
+
+    def populate(root, revision, repo, depth=0, active=frozenset()):
+        require(depth <= MAX_DEPTH and revision not in active, "cyclic or excessive submodule nesting")
+        selected = inspect_repository(root, revision, environment, budget, native=True, descend=False)
+        repositories = declarations(selected, repo)
+        require(budget["repositories"] + len(repositories) <= MAX_REPOSITORIES,
+                "source graph exceeds its aggregate repositories limit")
+        for name, child_revision in selected["gitlinks"]:
+            require(depth < MAX_DEPTH, "source submodule nesting exceeds verification limit")
+            path = root / name
+            plain_directory(path)
+            require(not any(path.iterdir()), "private submodule destination is not empty: " + name)
+            child_repository = repositories[name]
+            run_git(path, "init", "-q", "--template=")
+            run_git(path, "config", "--local", "core.autocrlf", "false")
+            run_git(path, "config", "--local", "core.eol", "lf")
+            print("[source] Fetching pinned submodule " + name + " from " + child_repository, file=sys.stderr)
+            run_git(path, "-c", "protocol.https.allow=always", "-c", "credential.helper=",
+                    "-c", "credential.https://github.com.helper=!gh auth git-credential",
+                    "-c", "http.userAgent=doodlestein_self_releaser (+https://github.com/Dicklesworthstone/doodlestein_self_releaser)",
+                    "-c", "http.followRedirects=false", "-c", "http.sslVerify=true",
+                    "-c", "fetch.fsckObjects=true", "fetch", "-q", "--no-tags",
+                    "--no-write-fetch-head", "--recurse-submodules=no",
+                    "https://github.com/" + child_repository + ".git", child_revision, failure=8)
+            require(run_git(path, "rev-parse", "--verify", child_revision + "^{commit}").decode().strip() ==
+                    child_revision, "downloaded submodule differs from its pinned commit")
+            run_git(path, "update-ref", "--no-deref", "HEAD", child_revision)
+            run_git(path, "read-tree", "--reset", "-u", "HEAD")
+            run_git(path, "fsck", "--connectivity-only", "--no-reflogs", "--no-dangling")
+            populate(path, child_revision, child_repository, depth + 1, active | {revision})
+    try:
+        for number in signals:
+            signal.signal(number, interrupted)
+        populate(plain_directory(destination), commit, repository)
+        materialized_repositories(destination, commit)
+    finally:
+        for number, handler in original_handlers.items():
+            signal.signal(number, handler)
+
+def materialize_submodules(project, commit, destination, repository=""):
+    try:
+        selection = private_repository_graph(project, commit)
+        def complete_history(selected):
+            require(not os.path.lexists(Path(selected["admin"]) / "shallow"),
+                    "local submodule ancestry is shallow")
+            subprocess.run(selected["command"] + ["fsck", "--connectivity-only", "--no-reflogs",
+                "--no-dangling", selected["commit"]], env=selected["environment"], check=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            for _, child in selected["children"]:
+                complete_history(child)
+        # Establish complete object custody before writing any private child.
+        # Otherwise an incomplete local pack could leave no clean retry boundary.
+        complete_history(selection)
+    except (Rejected, OSError, subprocess.CalledProcessError) as error:
+        if isinstance(error, subprocess.CalledProcessError) and error.returncode < 0:
+            raise SourceAcquisitionFailure(128 - error.returncode, "local submodule inspection interrupted") from error
+        if not repository:
+            raise
+        raise SourceAcquisitionRequired() from error
     destination = plain_directory(destination)
     environment = git_environment()
 
@@ -1008,6 +1187,9 @@ try:
     if mode == "materialize-submodules":
         materialize_submodules(*sys.argv[2:])
         sys.exit(0)
+    if mode == "acquire-submodules":
+        acquire_submodules(*sys.argv[2:])
+        sys.exit(0)
     if mode == "materialized-repositories":
         print(json.dumps(materialized_repositories(*sys.argv[2:]), sort_keys=True, separators=(",", ":")))
         sys.exit(0)
@@ -1058,6 +1240,11 @@ try:
         evidence = write_snapshot(primary, root)
     verify(root, evidence)
     publish(receipt, evidence)
+except SourceAcquisitionRequired:
+    sys.exit(10)
+except SourceAcquisitionFailure as error:
+    print("[xwin-source] " + str(error), file=sys.stderr)
+    sys.exit(error.status)
 except (Rejected, OSError, ValueError, KeyError, TypeError, RecursionError, tarfile.TarError, subprocess.SubprocessError) as error:
     print("[xwin-source] " + str(error), file=sys.stderr)
     sys.exit(7 if sys.argv[1] == "verify" else 4)

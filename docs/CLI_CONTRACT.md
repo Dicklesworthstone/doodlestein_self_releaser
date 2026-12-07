@@ -3865,10 +3865,17 @@ committed bytes. Ordinary absorbed submodules with administration contained in
 their parent's `modules` directory and self-contained child `.git` directories
 are accepted. Private children receive independent object stores, detached
 HEADs and fresh configuration, preserving the developer's child refs, index,
-configuration and work. Submodule URLs are never fetched, including when the
-main release tag was fetched; absent child checkouts or missing pinned objects
-remain errors. External administrative pointers, alternates and linked object
-stores are refused. This uses the existing authenticated source reader with
+configuration and work. A complete local child graph requires no network or
+credential lookup. If local children or their complete ancestry are unavailable,
+the main repository's explicit GitHub identity permits acquisition into private
+storage. Every child is fetched at the immutable commit selected by its parent,
+using only HTTPS GitHub URLs or relative GitHub repository URLs from that
+parent's committed `.gitmodules`. Declarations must match the pinned gitlinks;
+working-tree declarations, branch heads, file URLs and other hosts cannot select
+source. Recursively acquired children retain complete ancestry for native Git
+context transport. Configured sibling repositories remain local-only. External
+administrative pointers, alternates and linked object stores are never copied.
+This uses the existing authenticated source reader with
 Python 3.9+ and limits of 100000 tree entries, 256 repositories and 16 nested
 submodule levels per source graph. Existing strict source and artifact admission
 rules still apply.

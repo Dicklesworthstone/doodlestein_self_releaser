@@ -259,6 +259,281 @@ sys.exit(bool(failures))
 PY
 }
 
+# Real repositories cross only an adapted HTTPS transport boundary. The source
+# reader, pinned object fetch, recursive verification and compiler stay real.
+test_acquired_submodules() {
+  python3 - "$SRC_DIR" "${DSR_TEST_GIT_OPS_MODULE:-$SRC_DIR/git_ops.sh}" <<'PY'
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+modules, module = map(Path, sys.argv[1:])
+work = Path(tempfile.mkdtemp(prefix='dsr-acquired-submodules-'))
+print('Retained acquired submodule evidence: ' + str(work), flush=True)
+real_git = shutil.which('git')
+checks = failures = 0
+
+def check(label, valid):
+    global checks, failures
+    checks += 1
+    failures += not valid
+    print(('PASS: ' if valid else 'FAIL: ') + label, flush=True)
+
+def git(root, *args):
+    environment = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+    environment.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull)
+    return subprocess.check_output([real_git, '-c', 'user.name=DSR Fixture',
+        '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+        '-c', 'core.hooksPath=/dev/null', '-C', str(root), *args],
+        env=environment, stderr=subprocess.PIPE).decode().strip()
+
+def repository(name, files):
+    root = work / 'remotes' / name
+    root.mkdir(parents=True)
+    git(root, 'init', '-q', '-b', 'main')
+    for name, text in files.items():
+        (root / name).write_text(text)
+    git(root, 'add', '.')
+    git(root, 'commit', '-qm', 'initial')
+    return root, git(root, 'rev-parse', 'HEAD')
+
+def pin(root, path, sha, url):
+    (root / '.gitmodules').write_text('[submodule "dependency"]\npath = ' + path + '\nurl = ' + url + '\n')
+    git(root, 'add', '.gitmodules')
+    git(root, 'update-index', '--add', '--cacheinfo', '160000,' + sha + ',' + path)
+    git(root, 'commit', '-qm', 'pin dependency')
+    return git(root, 'rev-parse', 'HEAD')
+
+leaf, leaf_sha = repository('leaf', {'value.h': '#define DSR_NUMBER 42\n'})
+child, _ = repository('library', {'library.txt': 'pinned library\n'})
+child_sha = pin(child, 'nested/leaf', leaf_sha, '../../support/leaf.git')
+root, _ = repository('tool', {'main.c': '#include <stdio.h>\n#include "vendor/library/nested/leaf/value.h"\nint main(void) { printf("%d\\n", DSR_NUMBER); return 0; }\n'})
+sha = pin(root, 'vendor/library', child_sha, '../library.git')
+git(root, 'tag', '-a', 'v1.2.3', '-m', 'release')
+developer = work / 'developer'
+git(work, 'clone', '-q', '--no-hardlinks', str(root), str(developer))
+(developer / 'main.c').write_text('staged developer work\n')
+git(developer, 'add', 'main.c')
+(developer / 'main.c').write_text('unstaged developer work\n')
+(developer / 'private.txt').write_text('untracked developer work\n')
+(developer / '.gitmodules').write_text('[submodule "wrong"]\npath = vendor/library\nurl = file:///must-not-read\n')
+for remote, filename in ((leaf, 'value.h'), (child, 'library.txt')):
+    (remote / filename).write_text('later branch contents\n')
+    git(remote, 'add', filename)
+    git(remote, 'commit', '-qm', 'later unrelated branch work')
+
+adapter = work / 'bin'
+adapter.mkdir()
+(adapter / 'git').write_text('''#!/usr/bin/env python3
+import json, os, signal, subprocess, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+if 'fetch' not in args:
+    os.execv(os.environ['DSR_FIXTURE_GIT'], [os.environ['DSR_FIXTURE_GIT'], *args])
+urls = [value for value in args if value.startswith('https://')]
+if len(urls) != 1 or urls[0] not in json.loads(os.environ['DSR_FIXTURE_REMOTES']):
+    sys.exit(77)
+url = urls[0]
+with open(os.environ['DSR_FIXTURE_LOG'], 'a') as stream:
+    stream.write(json.dumps({'url': url, 'ref': args[-1],
+        'isolated': os.environ.get('GIT_CONFIG_GLOBAL') == os.devnull and
+            os.environ.get('GIT_CONFIG_NOSYSTEM') == '1' and
+            not any(key in os.environ for key in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_CONFIG_COUNT')),
+        'token_resolved': os.environ.get('GH_TOKEN') == 'fixture-only-secret'}) + '\\n')
+mode = os.environ.get('DSR_FIXTURE_MODE', '')
+if mode == 'failure':
+    sys.exit(23)
+if mode == 'git-signal':
+    os.kill(os.getpid(), signal.SIGTERM)
+if mode in ('timeout', 'controller-signal'):
+    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+    Path(os.environ['DSR_FIXTURE_PID']).write_text(str(child.pid))
+    if mode == 'controller-signal':
+        os.kill(os.getppid(), signal.SIGTERM)
+    time.sleep(60)
+mapped = json.loads(os.environ['DSR_FIXTURE_REMOTES'])[url]
+args[args.index(url)] = mapped
+os.execv(os.environ['DSR_FIXTURE_GIT'], [os.environ['DSR_FIXTURE_GIT'],
+    '-c', 'protocol.file.allow=always', *args])
+''')
+(adapter / 'git').chmod(0o755)
+remotes = {'https://github.com/owner/tool.git': str(root),
+           'https://github.com/owner/library.git': str(child),
+           'https://github.com/support/leaf.git': str(leaf)}
+
+def capture(path):
+    return {str(node.relative_to(path)): (node.stat().st_mode, hashlib.sha256(node.read_bytes()).hexdigest())
+            for node in path.rglob('*') if node.is_file()}
+
+before = capture(developer)
+sequence = 0
+
+def call(label, source=developer, revision=sha, tag='v1.2.3', repository='owner/tool', mode='', token=False, timeout='30'):
+    global sequence
+    sequence += 1
+    case = work / ('%02d-' % sequence + label)
+    case.mkdir()
+    log = case / 'fetch.jsonl'
+    environment = {key: value for key, value in os.environ.items()
+                   if not key.startswith('GIT_') and key not in ('GH_TOKEN', 'GITHUB_TOKEN', 'DSR_GH_TOKEN')}
+    environment.update(PATH=str(adapter) + os.pathsep + os.environ['PATH'],
+        DSR_FIXTURE_GIT=real_git, DSR_FIXTURE_REMOTES=json.dumps(remotes), DSR_FIXTURE_LOG=str(log),
+        DSR_FIXTURE_MODE=mode, DSR_FIXTURE_PID=str(case / 'descendant.pid'), DSR_SYNC_TIMEOUT=timeout,
+        DSR_FIXTURE_CREDENTIAL_LOG=str(case / 'credentials.requested'),
+        GIT_DIR='/must-not-use', GIT_WORK_TREE='/must-not-use', GIT_CONFIG_COUNT='1',
+        GIT_CONFIG_KEY_0='core.sshCommand', GIT_CONFIG_VALUE_0='must-not-run')
+    program = 'source "$1/logging.sh"; source "$2"; shift 2\n'
+    if token == 'cancel':
+        program += '_gh_resolve_token() { printf requested > "$DSR_FIXTURE_CREDENTIAL_LOG"; return 143; }\n'
+    elif token == 'slow':
+        program += '_gh_resolve_token() { printf requested > "$DSR_FIXTURE_CREDENTIAL_LOG"; sleep 60; }\n'
+    elif token:
+        program += '_gh_resolve_token() { printf fixture-only-secret; }\n'
+    program += 'git_ops_materialize_source "$@"; status=$?; [[ -z ${GH_TOKEN+x} ]] || exit 91; exit "$status"\n'
+    result = subprocess.run(['bash', '-c', program, '_', str(modules), str(module),
+        str(source), revision, str(case / 'private'), tag, repository],
+        env=environment, text=True, capture_output=True, timeout=40)
+    (case / 'stdout').write_text(result.stdout)
+    (case / 'stderr').write_text(result.stderr)
+    (case / 'exit').write_text(str(result.returncode) + '\n')
+    fetches = [json.loads(row) for row in log.read_text().splitlines()] if log.exists() else []
+    return result, case, fetches
+
+for label, source, expected_transport, urls in (
+        ('local-root', developer, 'local-objects', ['owner/library', 'support/leaf']),
+        ('missing-root', work / 'missing-source', 'github', ['owner/tool', 'owner/library', 'support/leaf'])):
+    result, case, fetches = call(label, source=source, token=True)
+    check(label + ': fresh private source includes pinned recursive GitHub submodules', result.returncode == 0)
+    check(label + ': only canonical selected repositories cross the transport boundary',
+          [row['url'] for row in fetches] == ['https://github.com/' + name + '.git' for name in urls])
+    check(label + ': every request uses isolated Git configuration and the resolved credential',
+          bool(fetches) and all(row['isolated'] and row['token_resolved'] for row in fetches))
+    check(label + ': nested requests fetch immutable gitlink pins, independent of branch HEAD',
+          [row['ref'] for row in fetches[-2:]] == [child_sha, leaf_sha])
+    if result.returncode:
+        print(result.stderr, file=sys.stderr)
+        continue
+    receipt = json.loads(result.stdout)
+    private = case / 'private'
+    check(label + ': receipt records the complete verified source graph',
+          receipt['transport'] == expected_transport and receipt['git_sha'] == sha and
+          {(row['path'], row['git_sha']) for row in receipt['submodules']} ==
+          {('vendor/library', child_sha), ('vendor/library/nested/leaf', leaf_sha)})
+    check(label + ': acquired repositories have independent storage and clean pinned worktrees',
+          all((private / name / '.git').is_dir() and git(private / name, 'rev-parse', 'HEAD') == pin_sha
+              and not git(private / name, 'status', '--porcelain')
+              for name, pin_sha in (('', sha), ('vendor/library', child_sha), ('vendor/library/nested/leaf', leaf_sha))))
+    check(label + ': credentials are absent from structured output and all repository configuration',
+          'fixture-only-secret' not in result.stdout + result.stderr +
+          ''.join(path.read_text() for path in private.rglob('config') if path.is_file()))
+    compiled = subprocess.run(['cc', str(private / 'main.c'), '-o', str(case / 'built-tool')],
+                              text=True, capture_output=True, timeout=20)
+    check(label + ': a real native compiler consumes the pinned nested dependency',
+          compiled.returncode == 0 and subprocess.check_output([str(case / 'built-tool')]) == b'42\n')
+    exported = subprocess.run(['bash', '-c', 'source "$1/xwin_source.sh"; source_archive_export "$2" "$3" archive',
+                              '_', str(modules), str(private), sha], capture_output=True, timeout=20)
+    valid_archive = False
+    if exported.returncode == 0:
+        with tarfile.open(fileobj=io.BytesIO(exported.stdout), mode='r:') as archive:
+            valid_archive = archive.extractfile('vendor/library/nested/leaf/value.h').read() == b'#define DSR_NUMBER 42\n'
+    check(label + ': native source transport exports exact acquired recursive source bytes', valid_archive)
+    offline, offline_case, offline_fetches = call(label + '-offline', source=private, token='cancel')
+    check(label + ': complete local graph bypasses network and even a cancelled credential helper',
+          offline.returncode == 0 and not offline_fetches and not (offline_case / 'credentials.requested').exists())
+
+check('dirty developer checkout, index, objects and configuration remain byte-for-byte unchanged', capture(developer) == before)
+result, _, fetches = call('identity-required', repository='')
+check('missing local children cannot authorize a network request without a selected repository',
+      result.returncode == 4 and not fetches and not result.stdout)
+
+declarations = (root / '.gitmodules').read_text()
+for label, contents in (
+        ('file-url', declarations.replace('../library.git', 'file:///must-not-read')),
+        ('foreign-host', declarations.replace('../library.git', 'https://example.invalid/library.git')),
+        ('ambiguous-path', declarations + '[submodule "duplicate"]\npath = vendor/library\nurl = ../library.git\n'),
+        ('unpinned-path', declarations + '[submodule "extra"]\npath = vendor/extra\nurl = ../library.git\n'),
+        ('missing-declaration', '[submodule "dependency"]\npath = vendor/library\n')):
+    (root / '.gitmodules').write_text(contents)
+    git(root, 'add', '.gitmodules')
+    git(root, 'commit', '-qm', label)
+    result, _, fetches = call(label, source=root, revision=git(root, 'rev-parse', 'HEAD'), tag='')
+    check(label + ': committed declarations are rejected before child acquisition',
+          result.returncode == 4 and not fetches and not result.stdout)
+
+for label, expected in (('failure', 8), ('git-signal', 143), ('controller-signal', 143), ('timeout', 124)):
+    result, case, fetches = call(label, mode=label, timeout='2' if label == 'timeout' else '30')
+    check(label + ': transfer error or cancellation stays terminal without a success receipt',
+          result.returncode == expected and not result.stdout and len(fetches) == 1)
+    if label in ('controller-signal', 'timeout'):
+        marker = case / 'descendant.pid'
+        stopped = False
+        if marker.exists():
+            pid = int(marker.read_text())
+            for _ in range(20):
+                proc = Path('/proc') / str(pid) / 'stat'
+                if not proc.exists() or proc.read_text().split(') ', 1)[1].startswith('Z'):
+                    stopped = True
+                    break
+                time.sleep(0.05)
+            if not stopped:
+                os.kill(pid, signal.SIGKILL)
+        check(label + ': owned fetch descendants stop before the operation returns', stopped)
+
+for mode, expected in (('cancel', 143), ('slow', 124)):
+    result, case, fetches = call('credential-' + mode, token=mode, timeout='2')
+    check('credential-' + mode + ': credential interruption or deadline stops before any fetch',
+          result.returncode == expected and not result.stdout and not fetches and
+          (case / 'credentials.requested').exists())
+
+git(child, 'tag', 'fixture-pin', child_sha)
+for mode in ('shallow-child', 'missing-ancestor'):
+    original = work / mode
+    git(work, 'clone', '-q', '--no-hardlinks', str(root), str(original))
+    selected_child = original / 'vendor/library'
+    if mode == 'shallow-child':
+        git(work, 'clone', '-q', '--depth', '1', '--branch', 'fixture-pin',
+            child.as_uri(), str(selected_child))
+    else:
+        git(work, 'clone', '-q', '--no-hardlinks', str(child), str(selected_child))
+        ancestor = git(child, 'rev-parse', child_sha + '^')
+        (selected_child / '.git/objects' / ancestor[:2] / ancestor[2:]).rename(work / 'retained-ancestor-object')
+    git(work, 'clone', '-q', '--no-hardlinks', str(leaf), str(selected_child / 'nested/leaf'))
+    original_bytes = capture(original)
+    result, _, fetches = call(mode, source=original)
+    check(mode + ': incomplete local ancestry is reacquired before private child mutation',
+          result.returncode == 0 and [row['ref'] for row in fetches] == [child_sha, leaf_sha] and
+          capture(original) == original_bytes)
+
+remotes['https://github.com/owner/.github.git'] = str(root)
+result, _, fetches = call('dot-prefixed-repository', source=work / 'missing-source', repository='owner/.github')
+check('legitimate dot-prefixed GitHub repository names are accepted for remote source identity',
+      result.returncode == 0 and fetches[0]['url'] == 'https://github.com/owner/.github.git')
+
+result, _, fetches = call('root-git-signal', source=work / 'missing-source', mode='git-signal')
+check('root fetch preserves cancellation and does not proceed to child acquisition',
+      result.returncode == 143 and not result.stdout and len(fetches) == 1)
+result, _, _ = call('retry-after-cancellation')
+check('retry into a new private directory succeeds after failed and cancelled transfers', result.returncode == 0)
+check('all negative cases preserve the original dirty developer source', capture(developer) == before)
+print('Acquired submodules: checks=%d failures=%d' % (checks, failures), flush=True)
+sys.exit(bool(failures))
+PY
+}
+
+if [[ "${1:-}" == --acquired-source-tests ]]; then
+  test_acquired_submodules
+  exit $?
+fi
+
 if [[ "${1:-}" == --materialized-source-tests ]]; then
   test_materialized_submodules
   exit $?
@@ -684,6 +959,7 @@ main() {
 
   echo ""
   run_test "materialized_submodules" test_materialized_submodules
+  run_test "acquired_submodules" test_acquired_submodules
 
   teardown
 

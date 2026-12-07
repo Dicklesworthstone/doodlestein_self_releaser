@@ -550,10 +550,11 @@ git_ops_remove_build_worktree() {
 git_ops_materialize_source() (
   [[ $# -ge 3 && $# -le 5 ]] || return 4
   local source="$1" sha="$2" destination="$3" tag="${4:-}" repo="${5:-}"
-  local object="" local_source=false transport=local-objects observed="" token="" submodules repositories
+  local object="" local_source=false transport=local-objects observed="" token="" token_status=0 submodules repositories
   [[ "$sha" =~ ^[0-9a-f]{40}$ && "$sha" != 0000000000000000000000000000000000000000 &&
      "$destination" == /* && ! -e "$destination" && ! -L "$destination" ]] || return 4
-  [[ -z "$repo" || "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || return 4
+  [[ -z "$repo" || ( "$repo" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+$ &&
+     "${repo#*/}" != . && "${repo#*/}" != .. ) ]] || return 4
   if [[ -n "$tag" ]]; then
     [[ "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] &&
       _git_ops_build_git check-ref-format "refs/tags/$tag" || return 4
@@ -596,18 +597,22 @@ git_ops_materialize_source() (
   else
     transport=github
     if declare -F _gh_resolve_token >/dev/null; then
-      token=$(_gh_resolve_token 2>/dev/null) || token=""
+      token=$(_gh_resolve_token 2>/dev/null) || token_status=$?
+      case "$token_status" in 0|3) ;; *) return "$token_status" ;; esac
       [[ -z "$token" ]] || export GH_TOKEN="$token"
     fi
     # Credentials live only in this process. Do not copy the user's Git config
     # or persist a token in a remote URL, config file, command line, or receipt.
-    if ! _git_ops_build_git -C "$destination" -c protocol.allow=never -c protocol.https.allow=always \
+    local fetch_status=0
+    _git_ops_build_git -C "$destination" -c protocol.allow=never -c protocol.https.allow=always \
         -c 'http.userAgent=doodlestein_self_releaser (+https://github.com/Dicklesworthstone/doodlestein_self_releaser)' \
         -c credential.helper= -c 'credential.https://github.com.helper=!gh auth git-credential' \
         -c http.followRedirects=false -c fetch.fsckObjects=true \
         fetch -q --no-tags --no-write-fetch-head --recurse-submodules=no \
-        "https://github.com/$repo.git" "refs/tags/$tag:refs/tags/$tag"; then
+        "https://github.com/$repo.git" "refs/tags/$tag:refs/tags/$tag" || fetch_status=$?
+    if [[ "$fetch_status" != 0 ]]; then
       log_error "Could not fetch the pinned release tag into its isolated source directory"
+      case "$fetch_status" in 124|129|130|131|137|141|143) return "$fetch_status" ;; esac
       return 8
     fi
     object=$(_git_ops_build_git -C "$destination" rev-parse --verify "refs/tags/$tag") || return 4
@@ -622,10 +627,10 @@ git_ops_materialize_source() (
   _git_ops_build_git -C "$destination" read-tree --reset -u HEAD || return 4
   if [[ -n "$submodules" ]]; then
     # Reuse the native source reader's authenticated parent-gitlink graph.
-    # Child objects must already be locally available; URLs never authorize
-    # network access, and no checkout/index/ref in SOURCE is modified.
+    # Prefer the complete local object graph. With a selected GitHub repository,
+    # committed declarations can acquire missing children into the private root.
     _git_ops_load_source_reader || return 3
-    source_git_materialize_submodules "$source" "$sha" "$destination" || return 4
+    source_git_materialize_submodules "$source" "$sha" "$destination" "$repo" || return $?
   fi
   if [[ -n "$repo" ]]; then
     _git_ops_build_git -C "$destination" config --local remote.origin.url "https://github.com/$repo.git" || return 4
