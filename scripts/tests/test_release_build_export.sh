@@ -11,7 +11,7 @@ export_cli() {
         --manifest "$producer/manifest.json" --artifacts "$producer/artifacts" --output "$1" "${@:2}"
 }
 run_code 'public export help supports JSON' 0 "$ROOT/dsr" release export-build --help --json
-assert 'help uses the release export envelope' jq -e '.command=="release-export-build" and (.details.help|contains("--manifest"))' "$WORK/result.json"
+assert 'help uses the release export envelope' jq -e '.command=="release-export-build" and (.details.help|contains("--detached-manifest"))' "$WORK/result.json"
 run_code 'dry export verifies actual producer bytes' 0 export_cli "$zip" --dry-run
 assert 'dry export leaves the destination absent' test ! -e "$zip"
 assert 'dry run emits a pinned one-job import plan' jq -e '
@@ -60,6 +60,11 @@ run_code 'IDs that lose precision in JSON are refused' 4 actions_export --github
 run_code 'a malformed service digest is refused' 4 actions_export --github-run-id 91 \
     --github-artifact-id 57 --github-artifact-sha256 wrong
 run_code 'portable mode requires a local ZIP output' 4 actions_export "${actions_selection[@]}" --portable
+run_code 'detached manifest requires an Actions upload' 4 export_cli "$WORK/detached.zip" --detached-manifest
+assert 'invalid export did not create a ZIP' test ! -e "$WORK/detached.zip"
+run_code 'Actions producer emits a portable detached manifest' 0 actions_export "${actions_selection[@]}" --detached-manifest
+assert 'only the original manifest filename crosses the producer boundary' jq -e \
+    '.details.plan.builds[0].manifest=="manifest.json"' "$WORK/result.json"
 cp -p "$producer/artifacts/tool-linux" "$WORK/saved-tool-linux" || exit 1
 printf 'bad producer bytes\n' > "$producer/artifacts/tool-linux"
 run_code 'the upload locator cannot hide corrupt local producer bytes' 7 actions_export "${actions_selection[@]}"
@@ -101,7 +106,7 @@ delivery_plan() {
 }
 for layout in embedded flat; do
     manifest=''
-    if [[ "$layout" == flat ]]; then manifest="$WORK/selected-manifest.json"; fi
+    if [[ "$layout" == flat ]]; then manifest="selected-manifest.json"; fi
     delivery_plan "$layout" "$manifest" || exit 1
     run_code "import CI assets with the $layout layout" 0 "$ROOT/dsr" --json release build-plan \
         --plan "$WORK/$layout-plan.json" --output-dir "$WORK/$layout-run"
@@ -121,6 +126,15 @@ for layout in mixed unlisted corrupt; do
     assert "$layout fails before publishing a recovery candidate" jq -e \
         '.jobs.linux.candidate==null and .jobs.linux.complete==null' "$WORK/$layout-run/state.json"
 done
+for invalid in .. './selected-manifest.json' 'sub/manifest.json' 'bad\manifest.json'; do
+    jq --arg loc "$invalid" '.builds[0].manifest=$loc' "$WORK/flat-plan.json" > "$WORK/bad-locator.json" || exit 1
+    run_code "reject unsafe portable manifest $invalid" 4 "$ROOT/dsr" --json release build-plan \
+        --plan "$WORK/bad-locator.json" --output-dir "$WORK/bad-locator-run" --dry-run
+done
+jq --arg dir "$producer/artifacts" '.builds[0] |= (del(.archive,.archive_sha256)+{artifacts_dir:$dir})' \
+    "$WORK/flat-plan.json" > "$WORK/directory-plan.json" || exit 1
+run_code 'directory imports still require absolute manifest paths' 4 "$ROOT/dsr" --json release build-plan \
+    --plan "$WORK/directory-plan.json" --output-dir "$WORK/directory-run" --dry-run
 jq 'del(.builds[0].manifest_sha256)' "$WORK/flat-plan.json" > "$WORK/unpinned-detached.json" || exit 1
 run_code 'require an independent manifest pin for a detached delivery' 4 "$ROOT/dsr" --json release build-plan \
     --plan "$WORK/unpinned-detached.json" --output-dir "$WORK/unpinned-detached-run"
@@ -260,6 +274,13 @@ assert 'aggregate retains both verified ABI contracts and both successes' jq -e 
 for abi in gnu musl; do
     jq '.builds[0].archive="build.zip"' "$WORK/$abi/plan.json" > "$WORK/$abi/portable.json" || exit 1
 done
+for abi in gnu musl; do
+    jq '.builds[0].manifest="manifest.json"' "$WORK/$abi/portable.json" > "$WORK/$abi/sidecar.json" || exit 1
+done
+run_code 'joined plans resolve matching sidecar filenames at their individual origins' 0 "$ROOT/dsr" --json release build-plan \
+    --plan "$WORK/musl/sidecar.json" --add-plan "$WORK/gnu/sidecar.json" --output-dir "$WORK/sidecar-preview" --dry-run
+assert 'both detached manifest paths survive normalization' jq -e --arg base "$WORK" \
+    'all(.details.plan.builds[]; .manifest==($base+"/"+.id+"/manifest.json"))' "$WORK/result.json"
 run_code 'each portable plan resolves the same ZIP name in its own directory' 0 "$ROOT/dsr" --json release build-plan \
     --plan "$WORK/musl/portable.json" --add-plan "$WORK/gnu/portable.json" --output-dir "$WORK/joined"
 assert 'composed plan is identical to the reviewed hand-written matrix' cmp -s \

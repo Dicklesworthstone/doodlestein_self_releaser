@@ -88,7 +88,8 @@ reverified on subsequent runs, even if the ZIP has been removed. Existing
 CI producers can put `build-manifest.json` and every selected asset directly
 at the root of a ZIP. If the producer uploads only the assets, add a
 `manifest` field to the import job with the absolute path to the separately
-delivered producer manifest. This also works with `github_artifact` below.
+delivered producer manifest or its filename beside the plan. Joined plans
+resolve each filename in the directory of the plan that declared it. This also works with `github_artifact` below.
 Supply `manifest_sha256` for those exact manifest bytes and `archive_sha256`
 for the delivered ZIP. The coordinator checks the separate manifest before
 requesting an Actions artifact. Each asset must appear once under the exact
@@ -127,8 +128,10 @@ dsr release export-build --repo owner/tool --id linux \
 
 This checks the producer's local manifest and selected payloads and records the
 reported upload digest. The receiving coordinator independently checks the
-service metadata and downloaded bytes. For a payload-only upload, add the
-receiver's `manifest` path as described above. A manually assembled job uses
+service metadata and downloaded bytes. For an upload containing only payloads,
+include `--detached-manifest` in the export command. Ship the original manifest
+beside the emitted plan under its original filename. The plan contains that
+filename and the SHA-256 of the verified producer manifest. A manually assembled job uses
 the same fields.
 
 ```json

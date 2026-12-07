@@ -2751,7 +2751,11 @@ paths and an existing output parent. The JSON receipt contains `size_bytes`,
 `dry_run` and a standalone `plan` for the build-plan coordinator. Global
 `--json` wraps the receipt in `details`. A dry run verifies all input bytes
 and computes both hashes without creating the destination ZIP. A conflicting
-destination returns 2. See [release build plans](RELEASE_BUILDS.md).
+destination returns 2. To select an existing Actions upload, supply
+`--github-run-id`, `--github-artifact-id` and `--github-artifact-sha256`
+in place of `--output`. Adding `--detached-manifest` selects the original
+manifest filename beside the emitted plan for a payload-only upload.
+See [release build plans](RELEASE_BUILDS.md).
 
 ### `dsr release build-plan`
 

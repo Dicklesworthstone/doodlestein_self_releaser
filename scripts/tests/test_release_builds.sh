@@ -716,12 +716,20 @@ sys.stdout.buffer.write((root / files[endpoint]).read_bytes())
                 flat.write(artifact_dir / entry["name"], entry["name"])
         pin = sha(transport)
         encode(service / "metadata.json", dict(registry, size_in_bytes=transport.stat().st_size, digest="sha256:" + pin))
-        detached = dict(actions_job, manifest=str(sidecar), archive_sha256=pin)
+        exported_sidecar = subprocess.run([str(root / "dsr"), "--json", "release", "export-build",
+            "--repo", single["repo"], "--id", producer["id"], "--manifest", str(sidecar),
+            "--artifacts", str(artifact_dir), "--github-run-id", "91", "--github-artifact-id", "57",
+            "--github-artifact-sha256", pin, "--detached-manifest"], env=public_env,
+            capture_output=True, text=True, check=True)
+        detached_plan = json.loads(exported_sidecar.stdout)["details"]["plan"]
+        detached = detached_plan["builds"][0]
+        check("exported payload-only plan names its portable pinned manifest",
+              detached["manifest"] == sidecar.name and detached["manifest_sha256"] == sha(sidecar))
         encode(portable_plan, dict(single, builds=[dict(detached, manifest_sha256="0"*64)]))
         calls_before = (service / "calls").read_bytes()
         remote(work / "actions-wrong-manifest", exit_code=1, status="partial")
         check("wrong detached manifest stops before GitHub acquisition", (service / "calls").read_bytes() == calls_before)
-        encode(portable_plan, dict(single, builds=[detached]))
+        encode(portable_plan, detached_plan)
         detached_dest = work / "actions-detached"
         check("independent manifest admits a flat Actions delivery", remote(detached_dest)["publishable"])
         sidecar.unlink()

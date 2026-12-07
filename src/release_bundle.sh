@@ -399,7 +399,7 @@ _rb_export_plan() {
 release_export_build() (
     set -o pipefail
     umask 077
-    local repo='' id='' manifest='' artifacts='' output='' dry=${DRY_RUN:-false} portable=false
+    local repo='' id='' manifest='' artifacts='' output='' dry=${DRY_RUN:-false} portable=false detached=false
     local work parent hash size archive_hash entry rc=0 opt locator run_id='' artifact_id='' artifact_digest=''
     local -A seen=()
     while (($#)); do
@@ -417,6 +417,7 @@ release_export_build() (
                 esac
                 shift 2 ;;
             --portable) portable=true; shift ;;
+            --detached-manifest) detached=true; shift ;;
             -n|--dry-run) dry=true; shift ;;
             *) _rb_log "Unknown export option: $1"; return 4 ;;
         esac
@@ -425,6 +426,7 @@ release_export_build() (
         [[ -f "$manifest" && -d "$artifacts" ]] || {
         _rb_log 'Export requires a repository, job ID and absolute manifest and artifacts paths'; return 4; }
     if [[ -n "$output" ]]; then
+        [[ "$detached" == false ]] || { _rb_log '--detached-manifest requires a GitHub Actions artifact'; return 4; }
         [[ -z ${seen[--github-run-id]+set}${seen[--github-artifact-id]+set}${seen[--github-artifact-sha256]+set} &&
             "$output" != */ ]] && _rb_path "$output" || {
             _rb_log 'Choose one local ZIP destination or one GitHub Actions artifact'; return 4; }
@@ -473,8 +475,10 @@ release_export_build() (
     if ((rc == 10)); then _rb_log 'A selected build input is missing'; return 7; fi
     ((rc == 0)) || return "$rc"
     if [[ -z "$output" ]]; then
-        locator=$(jq -cn --argjson run "$run_id" --argjson id "$artifact_id" --arg pin "$artifact_digest" '
-            {github_artifact:{run_id:$run,artifact_id:$id},archive_sha256:$pin}') || return 1
+        locator=$(jq -cn --argjson run "$run_id" --argjson id "$artifact_id" --arg pin "$artifact_digest" \
+            --argjson detached "$detached" --arg manifest "${manifest##*/}" '
+            {github_artifact:{run_id:$run,artifact_id:$id},archive_sha256:$pin} +
+            (if $detached then {manifest:$manifest} else {} end)') || return 1
         _rb_export_plan "$work/plan.json" "$dry" "$locator"
         return $?
     fi

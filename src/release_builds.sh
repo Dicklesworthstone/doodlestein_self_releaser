@@ -59,6 +59,13 @@ def path(value):
             all(p not in ("", ".", "..") for p in value[1:].split("/")), "noncanonical absolute path", 4)
     return Path(value)
 
+def archive_input(value, plan_dir, label):
+    if isinstance(value, str) and "/" not in value:
+        require(plan_dir is not None and value not in ("", ".", ".."),
+                f"portable {label} must name a file beside its plan", 4)
+        value = str(plan_dir / value)
+    return str(path(value))
+
 def plain(p, kind=None):
     p = path(str(p))
     current = Path("/")
@@ -314,15 +321,10 @@ def validate(value, plan_dir=None):
             else:
                 require(sha(job.get("archive_sha256")), "archive import requires a transport SHA-256", 4)
                 if "manifest" in fields:
-                    path(job["manifest"])
+                    job["manifest"] = archive_input(job["manifest"], plan_dir, "manifest")
                     fields.remove("manifest")
                 if fields == {"archive", "archive_sha256", "manifest_sha256"}:
-                    archive = job["archive"]
-                    if isinstance(archive, str) and "/" not in archive:
-                        require(plan_dir is not None and archive not in ("", ".", ".."),
-                                "portable archive must name a file beside its plan", 4)
-                        job["archive"] = str(plan_dir / archive)
-                    path(job["archive"])
+                    job["archive"] = archive_input(job["archive"], plan_dir, "archive")
                 else:
                     source = job.get("github_artifact")
                     require(fields == {"github_artifact", "archive_sha256", "manifest_sha256"} and

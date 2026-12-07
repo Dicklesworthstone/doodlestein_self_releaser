@@ -23982,7 +23982,7 @@ main() {
                     shift
                     local export_result export_status=0
                     if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
-                        local usage='dsr release export-build --repo OWNER/REPO --id JOB --manifest FILE --artifacts DIR (--output ZIP [--portable] | --github-run-id ID --github-artifact-id ID --github-artifact-sha256 SHA256) [--dry-run]'
+                        local usage='dsr release export-build --repo OWNER/REPO --id JOB --manifest FILE --artifacts DIR (--output ZIP [--portable] | --github-run-id ID --github-artifact-id ID --github-artifact-sha256 SHA256 [--detached-manifest]) [--dry-run]'
                         if $JSON_MODE; then
                             json_envelope release-export-build success 0 "$(jq -nc --arg help "$usage" '{help:$help}')"
                         else
