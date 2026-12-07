@@ -315,7 +315,7 @@ _rf_build_set_execute() {
     # gates run in the shared engine, including explicit provenance admission.
     # Never infer --promote or signing.
     release_finalize "$selected_artifacts" --repo "$repo" --tag "$tag" --sha "$sha" \
-        --upload-payloads --build-manifest "$selected_manifest" \
+        --upload-payloads --build-manifest "$selected_manifest" --build-manifest-sha256 "$selected_pin" \
         "${forwarded[@]}" > "$work/finalization.json" || rc=$?
     jq -es --argjson rc "$rc" 'length==1 and (.[0]|.kind=="dsr-release-finalization-result" and
         .exit_code==$rc and (if $rc==0 then (.status=="ready" or .status=="published" or .status=="complete") else true end))' \

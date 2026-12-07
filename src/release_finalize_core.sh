@@ -809,7 +809,7 @@ _rf_execute() {
     local promote=false dry="${DRY_RUN:-false}"
     local tool='' dispatch_repos='' dispatch_run='' dispatch_root='' retry_uncertain=false
     local selected='' handoff=null dispatch_plan='' dispatch_result=null dispatch_rc=0 payload
-    local upload_payloads=false build_manifest='' upload_plan=null payload_result=null
+    local upload_payloads=false build_manifest='' expected_build_pin='' upload_plan=null payload_result=null
     local _RF_PAYLOAD_ROOT='' _RF_BUILD_MANIFEST='' _RF_BUILD_PLAN='' _RF_PAYLOAD_ASSETS=''
     local require_signatures=false public_key='' secret_key='' integrity_dir='' integrity_token=''
     local integrity_selection=null integrity_policy=null integrity_result=null integrity_hash='' integrity_key=null
@@ -828,6 +828,9 @@ _rf_execute() {
     local -a preparation_args=() provenance_args=() sbom_selection_args=()
     while [[ $# -gt 0 ]]; do
         case "$1" in
+            --build-manifest-sha256)
+                [[ $# -ge 2 && -z "$expected_build_pin" && "$2" =~ ^[0-9a-f]{64}$ ]] || return 4
+                expected_build_pin=$2; shift 2 ;;
             --provenance-builder)
                 [[ $# -ge 2 && -n "$2" && "$2" != --* && -z "$provenance_builder" ]] || return 4
                 provenance_builder=$2; shift 2 ;;
@@ -868,6 +871,9 @@ _rf_execute() {
             *) [[ -z "$root" ]] || return 4; root="$1"; shift ;;
         esac
     done
+    if [[ -n "$expected_build_pin" && -z "$build_manifest" ]]; then
+        _rf_log '--build-manifest-sha256 requires --build-manifest'; return 4
+    fi
     if [[ "$require_provenance" == true ]]; then
         [[ ( "$require_signatures" == true || "$prepared_signatures" == true ) &&
            -n "$build_manifest" && -n "$provenance_builder" && "$provenance_builder" != *[[:cntrl:]]* ]] || {
@@ -947,6 +953,16 @@ _rf_execute() {
         integrity_result=null
     elif [[ -n "$public_key$secret_key$integrity_dir" ]]; then
         _rf_log 'Signing options require --require-signatures'; return 4
+    fi
+    if [[ -n "$expected_build_pin" ]]; then
+        # Compare the admission result used by the locked snapshot and release
+        # effects. A separate read of a mutable input path could race selection.
+        local manifest_selection="$upload_plan" admitted_pin
+        [[ "$manifest_selection" != null ]] || manifest_selection="$integrity_selection"
+        admitted_pin=$(jq -ers 'select(length==1) | .[0].manifest_sha256' <<< "$manifest_selection") || return $?
+        [[ "$admitted_pin" == "$expected_build_pin" ]] || {
+            _rf_log 'Selected build manifest differs from the expected SHA-256'; return 2;
+        }
     fi
     if [[ "$require_provenance" == true ]]; then
         provenance_policy=$(_rf_provenance_plan "$build_manifest" "$repo" "$tag" "$sha" \
@@ -1042,6 +1058,21 @@ _rf_execute_locked() {
         }
         [[ "$(_rf_hash "$file")" == "$oldhash" ]] || return 2
     fi
+    # Freeze the admitted producer bytes under the session lock before looking
+    # up or creating a remote draft. The same snapshot feeds the publishers.
+    if [[ -n "$build_manifest" && ( "$upload_payloads" == true || "$require_signatures" == true ) ]]; then
+        if [[ "$require_signatures" == true ]]; then
+            build_pin=$(jq -r '.manifest_sha256' <<< "$integrity_selection") || return 1
+        else
+            build_pin=$(jq -r '.manifest_sha256' <<< "$upload_plan") || return 1
+        fi
+        [[ "$(_rf_hash "$build_manifest")" == "$build_pin" ]] || return 2
+        build_snapshot=$(mktemp "$work/build-manifest.XXXXXXXX") || return 1
+        cp -- "$build_manifest" "$build_snapshot" || return 1
+        chmod 400 "$build_snapshot" || return 1
+        [[ "$(_rf_hash "$build_snapshot")" == "$build_pin" &&
+           "$(_rf_hash "$build_manifest")" == "$build_pin" ]] || return 2
+    fi
     local context context_key initial_draft observed_context selected_inventory
     if [[ "$create_draft" == true ]]; then
         # Use the planned note bytes, not a mutable file reread after preflight.
@@ -1136,16 +1167,7 @@ _rf_execute_locked() {
     [[ "$saved" == null || "$saved" == "$upload_plan" ]] || {
         _rf_log 'Cannot change or omit the frozen build payload plan'; return 2;
     }
-    if [[ -n "$build_manifest" && ( "$upload_payloads" == true || "$require_signatures" == true ) ]]; then
-        if [[ "$require_signatures" == true ]]; then
-            build_pin=$(jq -r '.manifest_sha256' <<< "$integrity_selection") || return 1
-        else
-            build_pin=$(jq -r '.manifest_sha256' <<< "$upload_plan") || return 1
-        fi
-        [[ "$(_rf_hash "$build_manifest")" == "$build_pin" ]] || return 2
-        build_snapshot=$(mktemp "$work/build-manifest.XXXXXXXX") || return 1
-        cp -- "$build_manifest" "$build_snapshot" || return 1
-        chmod 400 "$build_snapshot" || return 1
+    if [[ -n "$build_snapshot" ]]; then
         [[ "$(_rf_hash "$build_snapshot")" == "$build_pin" &&
            "$(_rf_hash "$build_manifest")" == "$build_pin" ]] || return 2
     fi
@@ -1530,6 +1552,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
                 'Options: --promote --format spdx|cyclonedx --output-dir DIR --state-dir DIR --dry-run' \
                 'Draft creation: --create-draft --upload-payloads --build-manifest FILE [--release-name TITLE] [--release-notes-file FILE] [--prerelease] [--retry-creation]' \
                 'Payloads: --upload-payloads --build-manifest FILE (resumable uploads to an existing draft)' \
+                'Manifest identity: --build-manifest-sha256 HEX pins the exact selected build-manifest bytes.' \
                 'Signatures: --require-signatures --build-manifest FILE --public-key FILE [--secret-key FILE] [--integrity-dir DIR]' \
                 'Provenance: --require-provenance --provenance-builder ID (requires a signature policy and build manifest)' \
                 'Prepared only: --prepared-signatures --integrity-dir DIR --public-key FILE (never signs; build manifest optional unless uploading)' \

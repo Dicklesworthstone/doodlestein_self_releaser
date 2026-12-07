@@ -99,7 +99,10 @@ release_prepare_integrity() {
 _ri_documents() { _ri_file_record "$1/release-integrity.json" release-integrity.json | jq -cs .; }
 _ri_verify_set() { fixture_payloads "$1" "$(cat "$2/release-integrity.json")"; }
 _ri_matches_selection() { [[ $(jq -cS 'del(.build_manifest_sha256)' "$1") == "$(jq -cS . <<< "$2")" ]]; }
-_sbr_require() { trace auth; }
+_sbr_require() {
+    trace auth
+    if [[ "$MODE" == manifest-changed-after-preflight ]]; then printf '\n' >> "$BUILD"; fi
+}
 _sbr_context() { trace context; cat "$CASE/context.json"; }
 _sbr_inventory() { cat "$CASE/inventory.json"; }
 _sbr_inventory_sha256() { jq -cS 'sort_by(.name)' <<< "$1" | _rf_digest; }
@@ -310,7 +313,16 @@ finalize() { base --require-provenance --provenance-builder "$BUILDER" "$@"; }
 [[ "${DSR_PROVENANCE_FIXTURES_ONLY:-false}" != true ]] || return 0
 provenance_completion_cases() {
 new_case plan
-run_code 'dry run pins provenance without signing or remote access' 0 finalize --dry-run
+local reviewed_manifest
+reviewed_manifest=$(_rf_hash "$BUILD") || return 1
+printf '\n' >> "$BUILD" || return 1
+run_code 'a changed producer manifest blocks draft creation before any release effect' 2 finalize \
+    --build-manifest-sha256 "$reviewed_manifest" --create-draft --promote
+assert 'digest conflict leaves signing and release transport untouched' test ! -s "$CASE/calls"
+assert 'digest conflict creates no finalization state' test ! -e "$CASE/state"
+run_code 'malformed SHA-256 is rejected as invalid input' 4 finalize --build-manifest-sha256 xyz
+run_code 'dry run pins provenance without signing or remote access' 0 finalize --dry-run \
+    --build-manifest-sha256 "$(_rf_hash "$BUILD")"
 assert 'dry policy binds exact build and full target matrix' jq -e --arg hash "$(_rf_hash "$BUILD")" \
     '.provenance_policy.required and .provenance_policy.build_manifest_sha256==$hash and
      .provenance_policy.targets==["linux/amd64","windows/arm64"] and .provenance_policy.artifact_count==3' "$CASE/result.json"
@@ -321,6 +333,14 @@ for args in '--require-provenance' '--provenance-builder builder'; do
     # shellcheck disable=SC2086
     run_code 'partial provenance policy is rejected' 4 base $args
  done
+new_case changed-after-preflight
+MODE='manifest-changed-after-preflight'
+reviewed_manifest=$(_rf_hash "$BUILD") || return 1
+run_code 'manifest replacement between admission and lock stops finalization' 2 base \
+    --build-manifest-sha256 "$reviewed_manifest" --promote
+assert 'replacement was observed after admission' test "$(count auth)" = 1
+assert 'locked snapshot rejects replacement before the release is observed' test "$(count context)" = 0
+assert 'replacement never reaches signing or upload' test "$(count payload-publish):$(count sign-provenance)" = 0:0
 new_case success
 run_code 'signed complete provenance gates an explicit promotion' 0 finalize --promote --tool tool --dispatch-repos owner/checksums
 assert 'public result retains post-promotion authenticated provenance' jq -e \

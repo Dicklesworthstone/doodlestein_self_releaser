@@ -21,6 +21,12 @@ the remote tag against it before scanning or uploading metadata. It does not inf
 the commit from the working directory. This explicit pin is an operator assertion;
 SBOM metadata is not an authenticated build attestation.
 
+With `--build-manifest FILE`, pass `--build-manifest-sha256 HEX` to require
+the exact bytes reviewed for upload or signing. Build-plan and build-set
+finalization supply the verified aggregate digest automatically, or the packaged
+manifest digest when a packaging recipe is selected. A digest mismatch returns
+exit 2 before draft creation, signing or upload.
+
 Without `--promote`, the command generates or reuses a complete local inventory,
 publishes its SBOM documents and aggregate, verifies all selected remote payloads
 and SBOMs, and retains the release's draft/public mode. A draft result is labeled

@@ -277,6 +277,8 @@ exec "$MATRIX_REAL_JQ" "$@"
     check('only failed native target was rebuilt',calls.read_text().splitlines().count('linux/amd64')==1 and calls.read_text().splitlines().count('darwin/arm64')==2)
     args=json.loads(finalcalls.read_text().splitlines()[-1])
     check('pipeline supplies exact complete aggregate identity',args[0]==str(output/'bundle/release/artifacts') and args[args.index('--build-manifest')+1]==str(output/'bundle/release/build-manifest.json') and '--upload-payloads' in args)
+    check('publication receives the manifest digest verified by the collector',
+          args[args.index('--build-manifest-sha256')+1]==result['bundle']['manifest_sha256'])
     check('no silent signing or promotion policy',not result['promotion_attempted'] and '--promote' not in args and '--require-signatures' not in args)
     before=calls.read_bytes(); manifest_pin=result['bundle']['manifest_sha256']
     mode.write_text('fail'); result=run(['--create-draft'],7)
