@@ -1041,9 +1041,16 @@ separate, and a signature failure never authorizes source compilation.
 
 The ordinary installer uses the same effective `workspace_binaries` family for
 verified release archives and explicitly authorized source builds. A
-`workspace_binaries_by_target` entry replaces the global list for that platform;
-an empty list selects only `binary_name`. Every nonempty family must include its
-primary executable. Rust, Go, Bun, and TypeScript source builds produce every
+`workspace_binaries_by_target` entry can select a platform, such as
+`linux/amd64`, or an explicit compiler variant, such as
+`linux/amd64@x86_64-unknown-linux-gnu`. Declare the variant under
+`target_triples`. The installer checks the exact variant first, then the
+platform, then the global list. An empty override selects only `binary_name`.
+Every nonempty family must include its primary executable. If GNU acquisition
+falls back to a configured musl archive, the installer requires the musl
+family. A native source build uses the family for the native host. Installation
+updates only selected names in the destination. Files installed by an earlier
+variant can remain there. Rust, Go, Bun, and TypeScript source builds produce every
 selected member from one pinned checkout before installation begins.
 
 ```yaml

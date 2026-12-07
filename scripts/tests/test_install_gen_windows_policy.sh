@@ -124,6 +124,13 @@ check('policy selects only declared Windows targets and their complete distinct 
       result.returncode == 0 and set(platforms) == {'windows/amd64', 'windows/arm64'} and
       platforms.get('windows/amd64', {}).get('binaries') == ['example.exe', 'daemon.exe'] and
       platforms.get('windows/arm64', {}).get('binaries') == ['example.exe', 'worker.exe'], result)
+variant = configuration()
+variant['workspace_binaries_by_target']['windows/arm64@aarch64-pc-windows-msvc'] = ['example', 'exact-helper']
+exact = invoke(fresh('exact-family', variant))
+check('exact Windows triple overrides its platform family only on that target',
+      exact.returncode == 0 and document(exact)['platforms']['windows/arm64']['binaries'] ==
+      ['example.exe', 'exact-helper.exe'] and document(exact)['platforms']['windows/amd64']['binaries'] ==
+      ['example.exe', 'daemon.exe'], exact)
 check('real publication naming preserves version tokens, architecture aliases and exact triples',
       platforms.get('windows/amd64', {}).get('name') == 'example-v${version}-x64-x86_64-pc-windows-msvc.zip' and
       platforms.get('windows/arm64', {}).get('name') == 'example-v${version}-a64-aarch64-pc-windows-msvc.zip' and
@@ -191,6 +198,10 @@ check('strict contracts preserve literal ZIP and extensionless raw PE asset name
       platforms.get('windows/arm64', {}).get('name') == 'published-arm64-raw' and
       platforms.get('windows/arm64', {}).get('format') == 'none' and
       platforms.get('windows/arm64', {}).get('binaries') == ['example.exe'], result)
+
+selected['workspace_binaries_by_target']['windows/arm64@aarch64-pc-windows-msvc'] = ['example', 'worker']
+result = invoke(fresh('raw-variant-family', selected))
+check('raw asset refuses a multi-executable exact override', result.returncode == 4, result)
 
 selected = configuration()
 selected['workspace_binaries'] = ['example'] + ['worker-%d' % index for index in range(63)]

@@ -269,7 +269,7 @@ __WORKSPACE_BINARY_CASES__
 
 _select_install_family() {
     local platform="$1" names name normalized seen='' primary_key key
-    names=$(_workspace_binary_names "$platform") || return 4
+    names=$(_workspace_binary_names "$platform${2:+@$2}") || return 4
     _INSTALL_PLATFORM="$platform"
     _INSTALL_NAMES=()
     _PRIMARY_INSTALL_NAME="$BINARY_NAME"
@@ -2091,8 +2091,17 @@ _install_binaries() {
 # kernel lease between recoverers; ordinary installation remains Bash-only.
 _recover_installation() {
     command -v python3 >/dev/null 2>&1 || { _log_error 'Python 3 is required for --recover'; return 3; }
-    local result status=0
-    result=$(python3 -I - "$_INSTALL_DIR" "$TOOL_NAME" "$REPO" "$_INSTALL_PLATFORM" "$BINARY_NAME" "$_JSON_MODE" "${_INSTALL_NAMES[@]}" <<'DSR_INSTALL_RECOVERY_PY'
+    local result status=0 platform="$_INSTALL_PLATFORM" candidates triple
+    local -a families=()
+    # A previous install may have acquired a different variant (including an
+    # authorized libc fallback). Admit complete configured families, never
+    # arbitrary combinations of members drawn from different variants.
+    candidates=$(_target_triple_candidates "${platform%/*}" "${platform#*/}") || return 4
+    for triple in '' $candidates; do
+        _select_install_family "$platform" "$triple" || return 4
+        families+=("$(printf '%s\n' "${_INSTALL_NAMES[@]}")")
+    done
+    result=$(python3 -I - "$_INSTALL_DIR" "$TOOL_NAME" "$REPO" "$_INSTALL_PLATFORM" "$BINARY_NAME" "$_JSON_MODE" "${families[@]}" <<'DSR_INSTALL_RECOVERY_PY'
 import hashlib
 import json
 import os
@@ -2106,7 +2115,7 @@ import uuid
 
 os.umask(0o077)
 directory, tool, repository, platform, primary, json_mode = sys.argv[1:7]
-names = sys.argv[7:]
+families = [family.splitlines() for family in sys.argv[7:]]
 descriptors = []
 chain = []
 leases = []
@@ -2333,9 +2342,11 @@ def run():
     old = open_directory(stage, 'old', private=True)
     restore = open_directory(stage, 'restore', private=True)
     members = journal['members']
-    need(isinstance(members, list) and len(members) == len(names) and
-         all(isinstance(member, dict) and set(member) == {'name', 'original', 'backup', 'rollback', 'candidate'} for member in members) and
-         [member['name'] for member in members] == names and len(set(names)) == len(names),
+    need(isinstance(members, list) and
+         all(isinstance(member, dict) and set(member) == {'name', 'original', 'backup', 'rollback', 'candidate'} for member in members),
+         'Invalid installation journal members')
+    names = [member['name'] for member in members]
+    need(names in families,
          'Journal executable family differs from this installer')
     pins = set()
     for member in members:
@@ -2958,6 +2969,12 @@ _install_from_source() {
             return 4
         fi
     fi
+    # A fallback release ABI does not describe a native source compiler. An
+    # unmatched native host uses the platform family, as before.
+    local native_triple
+    native_triple=$(LINUX_LIBC_FALLBACK=none _select_target_triple \
+        "${_INSTALL_PLATFORM%/*}" "${_INSTALL_PLATFORM#*/}" 2>/dev/null) || native_triple=''
+    _select_install_family "$_INSTALL_PLATFORM" "$native_triple" || return 4
     if [[ -z "$ref" ]]; then
         if [[ -n "$_VERSION" ]]; then ref="refs/tags/$_VERSION"; else ref=HEAD; fi
     fi
@@ -3250,7 +3267,7 @@ main() {
         _log_error "Invalid installer identity"
         return 4
     fi
-    _select_install_family "$platform" || return $?
+    _INSTALL_PLATFORM="$platform"
     if $_RECOVER; then
         _recover_installation
         return $?
@@ -3368,6 +3385,7 @@ main() {
         _json_result "error" "No release payload available" "$_VERSION" ""
         return 1
     fi
+    _select_install_family "$platform" "$_TARGET_TRIPLE" || return 4
     # Extract
     _log_info "Extracting..."
     _extract_archive "$archive_file" "$extract_dir" "$format" || return $?
@@ -4064,7 +4082,7 @@ _install_gen_workspace_cases() {
     fi
     if ! model=$(yq -o=json -I=0 '.' "$config_file" | jq -ces --arg primary "$primary" '
         def names: type == "array" and all(.[];
-            type == "string" and test("^[A-Za-z0-9][A-Za-z0-9._+-]*$") and
+            type == "string" and test("^[A-Za-z0-9][A-Za-z0-9._+-]*\\z") and
             (contains("..") | not) and (ascii_downcase | endswith(".sha256") | not));
         def effective: if length == 0 then [$primary] else . end;
         def key($platform): if ($platform | startswith("windows/"))
@@ -4073,11 +4091,21 @@ _install_gen_workspace_cases() {
             effective | map(key($platform)) as $keys |
             ($keys | unique | length) == ($keys | length) and
             ($keys | index($primary | key($platform))) != null;
+        def override_key($config):
+            split("@") as $parts |
+            ($parts[0] | test("^[a-z0-9]+/[a-z0-9_]+\\z")) and
+            (if ($parts | length) == 1 then true
+             elif ($parts | length) == 2 then
+               ($parts[1] | test("^[A-Za-z0-9][A-Za-z0-9._-]*\\z")) and
+               ($config.target_triples[$parts[0]] | if type == "array" then . else [.] end |
+                index($parts[1]) != null)
+             else false end);
         if length != 1 or (.[0] | type != "object") then error("invalid repo config") else .[0] end |
+        . as $config |
         if (has("workspace_binaries") and (.workspace_binaries | names | not)) or
            (has("workspace_binaries_by_target") and
             (.workspace_binaries_by_target | type != "object" or
-                (all(to_entries[]; (.key | test("^[a-z0-9]+/[a-z0-9_]+$")) and (.value | names)) | not)))
+                (all(to_entries[]; (.key | override_key($config)) and (.value | names)) | not)))
         then error("invalid workspace executable family") else . end |
         (.workspace_binaries // []) as $base |
         (.workspace_binaries_by_target // {}) as $overrides |
@@ -4095,6 +4123,9 @@ _install_gen_workspace_cases() {
         while IFS= read -r name; do printf ' '\''%s'\''' "$name"; done <<< "$names"
         printf ' ;;\n'
     done < <(jq -r '.overrides | keys[]' <<< "$model")
+    if jq -e '.overrides | length > 0' <<< "$model" >/dev/null; then
+        printf '%s\n' '        *@*) _workspace_binary_names "${1%@*}" ;;'
+    fi
     names=$(jq -r '.default[]' <<< "$model") || return 4
     printf '        *) printf '\''%%s\\n'\'''
     while IFS= read -r name; do printf ' '\''%s'\''' "$name"; done <<< "$names"
@@ -4289,8 +4320,8 @@ _install_gen_contract_model() (
             log_error "Configured archive format conflicts with exact strict asset $name"
             return 4
         fi
-        if [[ "$format" == none ]] && ! jq -e --arg platform "$platform" '
-            (.workspace_binaries_by_target[$platform] // .workspace_binaries // []) | length <= 1
+        if [[ "$format" == none ]] && ! jq -e --arg platform "$platform" --arg triple "$triple" '
+            (.workspace_binaries_by_target[$platform + "@" + $triple] // .workspace_binaries_by_target[$platform] // .workspace_binaries // []) | length <= 1
         ' <<< "$document" >/dev/null; then
             log_error "Raw strict asset $name cannot install multiple workspace executables"
             return 4
@@ -4760,16 +4791,6 @@ _install_gen_windows_policy() (
     key="${key#*$'\t'}"
     while IFS= read -r platform; do
         [[ -n "$platform" ]] || continue
-        names=$(jq -ce --arg platform "$platform" --arg primary "$binary" '
-            (.workspace_binaries_by_target[$platform] // .workspace_binaries // []) |
-            if length == 0 then [$primary] else . end |
-            map(sub("(?i)\\.exe$"; "") + ".exe") |
-            if length <= 64 and all(.[]; test("^[A-Za-z0-9][A-Za-z0-9._+-]*$") and
-                (test("(?i)^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\\.|$)") | not) and
-                (contains("..") | not) and length <= 200) and
-                (map(ascii_downcase) | unique | length) == length
-            then . else error("invalid Windows executable family") end
-        ' <<< "$document") || return 4
         if [[ "$contract_model" != null ]]; then
             row=$(jq -ce --arg platform "$platform" '
                 [.[] | select(.platform == $platform)] |
@@ -4804,6 +4825,16 @@ _install_gen_windows_policy() (
             log_error "PowerShell installers support ZIP, tar.gz, tar.xz and raw Windows executables: $platform uses $format"
             return 4 ;;
         esac
+        names=$(jq -ce --arg platform "$platform" --arg primary "$binary" --arg triple "$triple" '
+            (.workspace_binaries_by_target[$platform + "@" + $triple] // .workspace_binaries_by_target[$platform] // .workspace_binaries // []) |
+            if length == 0 then [$primary] else . end |
+            map(sub("(?i)\\.exe$"; "") + ".exe") |
+            if length <= 64 and all(.[]; test("^[A-Za-z0-9][A-Za-z0-9._+-]*$") and
+                (test("(?i)^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\\.|$)") | not) and
+                (contains("..") | not) and length <= 200) and
+                (map(ascii_downcase) | unique | length) == length
+            then . else error("invalid Windows executable family") end
+        ' <<< "$document") || return 4
         dlls=$(jq -c --arg platform "$platform" '.[$platform] // []' <<< "$dll_map") || return 4
         if ! jq -en --argjson bins "$names" --argjson dlls "$dlls" '($bins + $dlls | length) <= 64' >/dev/null; then
             log_error "Windows release family exceeds 64 files"; return 4
