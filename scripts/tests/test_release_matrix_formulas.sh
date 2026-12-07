@@ -44,6 +44,10 @@ _rf_formula_cli() {
     done
     [[ "$bucket" == owner/bucket && "$skip" == true ]] || return 4
     _formulas_finalization_selection "$file" "$pin" > "$WORK/binding.json" || return $?
+    if [[ "$MODE" == timeout ]]; then
+        printf '%s\n' '{"command":"release-formulas","status":"error","exit_code":5,"details":{"operation_exit_code":124}}'
+        return 5
+    fi
     if [[ "$MODE" == package-failure ]]; then
         printf '%s\n' '{"command":"release-formulas","status":"error","exit_code":7,"details":{"error":"asset changed"}}'
         return 7
@@ -89,6 +93,26 @@ file=$(jq -er .formulas.publication_receipt "$WORK/result.json") || exit 1
 pin=$(jq -er .formulas.publication_receipt_sha256 "$WORK/result.json") || exit 1
 assert 'retained retry file still matches the original pin' test "$(_slsa_sha256 "$file")" = "$pin"
 assert 'original retained evidence is a successful publication' jq -e '.exit_code==0 and .status=="published"' "$file"
+MODE=timeout
+run_code 'matrix supervisor retains a completed publication after a package timeout' 5 pipeline --promote
+assert 'matrix timeout reports the original transport status and retained recovery pin' jq -e '
+    .status=="incomplete" and .publication_status=="published" and .formulas.status=="interrupted" and
+    .formulas.result.operation_exit_code==124 and
+    (.formulas.publication_receipt_sha256 as $pin|.formulas.recovery_command|contains($pin))' "$WORK/result.json"
+# PID-directed and foreground-group signals must override even a completed
+# receipt the worker emitted before it actually stopped.
+cp "$WORK/result.json" "$WORK/interrupted.json" || exit 1
+interrupt_waiter() {
+    cat "$WORK/interrupted.json" || return 1
+    kill -TERM "$signal_target" || return 1
+    sleep 2
+    return 5
+}
+for signal_target in "$BASHPID" 0; do
+    run_code 'actual finalizer signal overrides an emitted package receipt' 5 _rf_result build-set 2 cat interrupt_waiter
+    assert 'outer signal produces only the cancellation result' jq -e '
+        .status=="error" and .error=="Release finalization interrupted" and (has("formulas")|not)' "$WORK/result.json"
+done
 MODE=mismatched-delivery
 run_code 'unbound success from the package command is rejected' 4 pipeline --promote
 assert 'unbound success has failed package status' jq -e '.formulas.status=="failed"' "$WORK/result.json"

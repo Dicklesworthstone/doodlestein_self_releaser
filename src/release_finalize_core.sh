@@ -121,7 +121,7 @@ _rf_owned_group() {
     done
     # With terminal custody, Ctrl-C/Ctrl-Z reach this group, not its waiter.
     # Cancel rather than leave an invisible stopped job holding release locks.
-    if $_rf_group_cancelled && ! $_rf_group_done; then printf 'exit:5\n' || true; fi
+    if $_rf_group_cancelled && ! $_rf_group_done; then printf 'stopped\n' || true; fi
     trap '' HUP INT TERM PIPE TTIN TTOU TSTP
     kill -TERM -- "-$_rf_group_pid" 2>/dev/null || true
     _rf_group_started=$SECONDS
@@ -242,7 +242,9 @@ _rf_run_owned() {
             _rf_owner_message+="$_rf_owner_fragment"
             ((${#_rf_owner_message} <= 8)) || break
             if ((_rf_owner_read == 0)); then
-                if [[ "$_rf_owner_message" =~ ^exit:([0-9]{1,3})$ ]] &&
+                if [[ "$_rf_owner_message" == stopped ]]; then
+                    _rf_owner_cancelled=true
+                elif [[ "$_rf_owner_message" =~ ^exit:([0-9]{1,3})$ ]] &&
                    ((10#${BASH_REMATCH[1]} <= 255)); then
                     _rf_owner_status=$((10#${BASH_REMATCH[1]}))
                     _rf_owner_valid=true
@@ -290,6 +292,10 @@ _rf_run_owned() {
     elif ! $_rf_owner_valid; then
         _rf_owner_status=$_rf_owner_guard
         ((_rf_owner_status != 0)) || _rf_owner_status=1
+    elif [[ -n "${_rf_result_child_finished+x}" ]]; then
+        # Only an ordinary child exit authorizes inspecting its recovery
+        # receipt. A signal to the waiter or its foreground group cannot.
+        _rf_result_child_finished=true
     fi
     $_rf_owner_monitor && set -m
     trap - HUP INT TERM PIPE
@@ -1772,13 +1778,25 @@ _rf_result() {
     local _rf_result_stage="$1" _rf_result_grace="$2" _rf_result_writer="$3"
     shift 3
     local _rf_result_work _rf_result_rc=0 _rf_result_error='' _rf_result_start=$SECONDS
-    local _rf_result_traps _rf_result_cancelled=false _rf_result_emit=0
+    local _rf_result_traps _rf_result_cancelled=false _rf_result_child_finished=false _rf_result_emit=0
     command -v jq >/dev/null || return 3
     _rf_result_work=$(mktemp -d "${TMPDIR:-/tmp}/dsr-finalize-result.XXXXXXXX") || return 1
     _rf_result_traps=$(trap -p HUP INT TERM PIPE)
     trap '_rf_result_cancelled=true' HUP INT TERM PIPE
     _rf_run_owned "$_rf_result_grace" "$@" > "$_rf_result_work/result.json" 2> "$_rf_result_work/diagnostics" || _rf_result_rc=$?
     if $_rf_result_cancelled; then _rf_result_rc=5; fi
+    # A package adapter can time out after the release is published. Preserve
+    # its bound recovery receipt only if the supervised worker finished; all
+    # other exits with code 5 keep the ordinary cancellation response.
+    if ((_rf_result_rc == 5)) && { ! $_rf_result_child_finished || ! jq -es '
+        length==1 and (.[0]|.kind=="dsr-release-finalization-result" and .exit_code==5 and
+            .dry_run==false and .status=="incomplete" and (.publication_status=="published" or .publication_status=="complete") and
+            .verification.release.draft==false and (.formulas|.status=="interrupted" and .exit_code==5 and
+                (.publication_receipt|type=="string" and length>0) and
+                (.publication_receipt_sha256|type=="string" and test("\\A[0-9a-f]{64}\\z"))))
+    ' "$_rf_result_work/result.json" >/dev/null 2>&1; }; then
+        _rf_result_cancelled=true
+    fi
     if ((_rf_result_rc == 0)) &&
        ! jq -e -s 'length==1 and (.[0]|.kind=="dsr-release-finalization-result" and .exit_code==0)' \
            "$_rf_result_work/result.json" >/dev/null 2>&1; then
@@ -1803,11 +1821,11 @@ _rf_result() {
     fi
     # Formatting the public receipt may take more than one subprocess. Keep
     # its bytes private until signals observed during formatting are resolved.
-    if ! $_rf_result_cancelled && ((_rf_result_rc != 5 && _rf_result_emit == 0)); then
+    if ! $_rf_result_cancelled && ((_rf_result_emit == 0)); then
         "$_rf_result_writer" "$_rf_result_work/envelope" > "$_rf_result_work/response" || _rf_result_emit=$?
     fi
     trap '' HUP INT TERM PIPE
-    if $_rf_result_cancelled || ((_rf_result_rc == 5)); then
+    if $_rf_result_cancelled; then
         _rf_result_rc=5
         _rf_result_emit=0
         jq -nc --argjson duration "$((SECONDS-_rf_result_start))" --arg stage "$_rf_result_stage" \

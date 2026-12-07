@@ -508,6 +508,10 @@ _rf_formula_cli() {
     selected=$(_formulas_finalization_selection "$receipt" "$digest") || return $?
     trace package-delivery
     [[ "$bucket" == owner/reviewed-bucket && " $* " == *' --skip-homebrew '* ]] || return 4
+    if [[ -e "$CASE/timeout-package" ]]; then
+        printf '%s\n' '{"command":"release-formulas","status":"error","exit_code":5,"details":{"operation_exit_code":124,"error":"package transport timed out"}}'
+        return 5
+    fi
     if [[ -e "$CASE/stop-package" ]]; then
         printf '%s\n' '{"command":"release-formulas","status":"error","exit_code":7,"details":{"error":"asset changed"}}'
         return 7
@@ -541,6 +545,18 @@ assert 'standalone recovery still selects the exact original published bytes' te
 assert 'recovery metadata retains the immutable publication selection' jq -e --arg pin "$pin" --arg path "$retained" \
     '.formulas.recovery_command|contains($pin) and contains($path) and contains("owner/reviewed-bucket")' "$CASE/result.json"
 rm "$CASE/stop-package" "$CASE/change-bucket-on-promote"
+printf 'formulas:\n  scoop_bucket: owner/reviewed-bucket\n' > "$DSR_CONFIG_DIR/config.yaml"
+touch "$CASE/timeout-package"
+run_code 'a package timeout retains published status through the real supervisor' 5 from_receipt --promote --update-formulas
+assert 'timeout preserves the original transport status and usable retry command' jq -e '
+    .publication_status=="published" and .status=="incomplete" and .formulas.exit_code==5 and
+    .formulas.status=="interrupted" and .formulas.result.operation_exit_code==124 and
+    (.formulas.recovery_command as $retry|[$retry|contains("--finalized-result"),contains("--receipt-sha256")]|all)' "$CASE/result.json"
+retained=$(jq -er .formulas.publication_receipt "$CASE/result.json") || return 1
+pin=$(jq -er .formulas.publication_receipt_sha256 "$CASE/result.json") || return 1
+assert 'timeout recovery evidence survives next to the existing release state' test "${retained%/formulas.*}" = "${state_file%/state.json}"
+assert 'timeout recovery file still matches its returned SHA-256' test "$(_rf_hash "$retained")" = "$pin"
+rm "$CASE/timeout-package"
 # Replay exactly the argv emitted in the recovery command, without eval.
 python3 - "$CASE/result.json" > "$CASE/retry.argv" <<'PY'
 import json, shlex, sys
