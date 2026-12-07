@@ -478,7 +478,12 @@ cp "$WORK/reviewed-config.yaml" "$ACT_REPOS_DIR/nativevariants.yaml" || exit 1
 # and the variant identity must survive that extra archive boundary.
 mkdir -p "$WORK/workspace-source/src/bin" "$WORK/workspace-source/helper/src" \
     "$WORK/workspace-source/worker/src" || exit 1
-cp "$WORK/source/src/main.rs" "$WORK/workspace-source/src/main.rs" || exit 1
+cat > "$WORK/workspace-source/src/main.rs" <<'RUST'
+fn main() {
+    println!("nativevariants {} {}", if cfg!(target_env = "musl") { "musl" } else { "gnu" },
+             if cfg!(debug_assertions) { "wrapper" } else { "daemon" });
+}
+RUST
 cp "$WORK/source/build.rs" "$WORK/workspace-source/build.rs" || exit 1
 cp "$WORK/source/LICENSE" "$WORK/workspace-source/LICENSE" || exit 1
 cat > "$WORK/workspace-source/Cargo.toml" <<'TOML'
@@ -490,8 +495,12 @@ edition = "2021"
 members = ["helper", "worker"]
 default-members = ["."]
 resolver = "2"
-[profile.ship]
+[profile.wrapper-release]
 inherits = "release"
+debug-assertions = true
+[profile.daemon-release]
+inherits = "release"
+debug-assertions = false
 TOML
 printf 'compile_error!("this development binary is not in the release family");\n' \
     > "$WORK/workspace-source/src/bin/dev-only.rs"
@@ -503,7 +512,8 @@ edition = "2021"
 TOML
 cat > "$WORK/workspace-source/helper/src/main.rs" <<'RUST'
 fn main() {
-    println!("nativehelper {}", if cfg!(target_env = "musl") { "musl" } else { "gnu" });
+    println!("nativehelper {} {}", if cfg!(target_env = "musl") { "musl" } else { "gnu" },
+             if cfg!(debug_assertions) { "wrapper" } else { "daemon" });
 }
 RUST
 cat > "$WORK/workspace-source/worker/Cargo.toml" <<'TOML'
@@ -517,7 +527,8 @@ path = "src/main.rs"
 TOML
 cat > "$WORK/workspace-source/worker/src/main.rs" <<'RUST'
 fn main() {
-    println!("nativeworker {}", if cfg!(target_env = "musl") { "musl" } else { "gnu" });
+    println!("nativeworker {} {}", if cfg!(target_env = "musl") { "musl" } else { "gnu" },
+             if cfg!(debug_assertions) { "wrapper" } else { "daemon" });
 }
 RUST
 cargo generate-lockfile --offline --manifest-path "$WORK/workspace-source/Cargo.toml" || exit 1
@@ -529,20 +540,21 @@ git -C "$WORK/workspace-source" -c user.name=Fixture -c user.email=fixture@examp
 WORKSPACE_SOURCE="$WORK/workspace-source" yq \
     '.tool_name = "nativeworkspace" | .repo = "example/nativeworkspace" |
      .local_path = strenv(WORKSPACE_SOURCE) | .workspace_binaries = ["nativevariants","nativehelper","nativeworker"] |
-     .build_profile = "ship" | .env.CARGO_NET_OFFLINE = "true" | del(.build_cmd)' \
+     .build_profile = "daemon-release" | .workspace_binary_profiles = {"nativevariants":"wrapper-release"} |
+     .env.CARGO_NET_OFFLINE = "true" | del(.build_cmd)' \
     "$WORK/reviewed-config.yaml" > "$ACT_REPOS_DIR/nativeworkspace.yaml" || exit 1
-check 'generated recipe selects every configured target in the custom profile' test \
+check 'generated recipe groups the wrapper and daemon family by Cargo profile' test \
     "$(act_get_build_cmd nativeworkspace "$PLATFORM")" = \
-    'cargo build --locked --message-format=json-render-diagnostics --profile ship --workspace --bin nativevariants --bin nativehelper --bin nativeworker'
+    'cargo build --locked --message-format=json-render-diagnostics --profile daemon-release --workspace --bin nativehelper --bin nativeworker && cargo build --locked --message-format=json-render-diagnostics --profile wrapper-release --workspace --bin nativevariants'
 yq '.workspace_binaries_by_target = {"darwin/arm64":["nativehelper"],"windows/amd64":[],"windows/arm64":["nativeworker.exe"]} |
     .cross_compile."linux/amd64".build_cmd = "cargo build --locked --bin explicit"' \
     "$ACT_REPOS_DIR/nativeworkspace.yaml" > "$ACT_REPOS_DIR/overridefamily.yaml" || exit 1
 check 'a platform family replaces the global binary list' test "$(act_get_build_cmd overridefamily darwin/arm64)" = \
-    'cargo build --locked --message-format=json-render-diagnostics --profile ship --workspace --bin nativehelper'
+    'cargo build --locked --message-format=json-render-diagnostics --profile daemon-release --workspace --bin nativehelper'
 check 'an empty platform family builds the configured primary' test "$(act_get_build_cmd overridefamily windows/amd64)" = \
-    'cargo build --locked --message-format=json-render-diagnostics --profile ship --workspace --bin nativevariants'
+    'cargo build --locked --message-format=json-render-diagnostics --profile wrapper-release --workspace --bin nativevariants'
 check 'Windows release names select Cargo target names without their suffix' test "$(act_get_build_cmd overridefamily windows/arm64)" = \
-    'cargo build --locked --message-format=json-render-diagnostics --profile ship --workspace --bin nativeworker'
+    'cargo build --locked --message-format=json-render-diagnostics --profile daemon-release --workspace --bin nativeworker'
 check 'an explicit platform command keeps its existing selection' test "$(act_get_build_cmd overridefamily linux/amd64)" = \
     'cargo build --locked --bin explicit'
 WORKSPACE_OUTPUT="$WORK/workspace-output"
@@ -571,8 +583,10 @@ if [[ -f "$WORKSPACE_MANIFEST" ]]; then
         for binary in nativevariants nativehelper nativeworker; do
             tar -xOzf "$WORKSPACE_OUTPUT/$archive" "$binary" > "$WORK/workspace-$variant-$binary" || exit 1
             chmod +x "$WORK/workspace-$variant-$binary" || exit 1
-            check "workspace $variant $binary has the correct compiled libc" test \
-                "$("$WORK/workspace-$variant-$binary")" = "$binary $variant"
+            expected_profile=daemon
+            [[ "$binary" != nativevariants ]] || expected_profile=wrapper
+            check "workspace $variant $binary has the correct compiled libc and profile" test \
+                "$("$WORK/workspace-$variant-$binary")" = "$binary $variant $expected_profile"
         done
         check "workspace $variant includes the exact configured license" test \
             "$(tar -xOzf "$WORKSPACE_OUTPUT/$archive" LICENSE)" = "$(cat "$WORK/workspace-source/LICENSE")"

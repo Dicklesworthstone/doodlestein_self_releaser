@@ -774,6 +774,25 @@ def run(env, *args, expected=0):
 def read(path):
     return json.loads(subprocess.check_output(['yq', '-o=json', '.', str(path)], text=True))
 
+for explicit in (False, True):
+    case, env, _, source = create_case('rust-template-' + str(explicit))
+    recipe = read(project / 'config/repos.d/_template_rust.yaml')
+    recipe.update(tool_name='picked', repo='owner/source-repository', local_path=str(case / 'source'),
+                  workspace_binaries=['picked','daemon','worker'], binary_name='picked')
+    if explicit:
+        recipe['build_cmd'] = 'cargo build --locked --package custom --bin picked'
+    source.write_text(json.dumps(recipe))
+    run(env, 'add', 'owner/source-repository', '--build-config', source)
+    installed = case / 'config/repos.d/picked.yaml'
+    check('registration preserves the selected Rust template and any explicit recipe', read(installed) == recipe)
+    selected = subprocess.check_output(['bash', '-c',
+        'source "$1/src/act_runner.sh" && ACT_REPOS_DIR="$2" act_get_build_cmd picked darwin/arm64',
+        'bash', str(project), str(installed.parent)], env=env, text=True).strip()
+    expected = recipe['build_cmd'] if explicit else (
+        'cargo build --locked --message-format=json-render-diagnostics --profile release --workspace'
+        ' --bin picked --bin daemon --bin worker')
+    check('registered native family or explicit command is executable as selected', selected == expected)
+
 def guard_recipe_lease(case, env):
     binary = case / 'bin'
     binary.mkdir()

@@ -10873,7 +10873,7 @@ act_get_build_cmd() {
         return 4
     fi
 
-    local document="${3:-}" command profile binaries binary
+    local document="${3:-}" command family
     if [[ -z "$document" ]]; then
         document=$(yq -o=json -I=0 '.' "$config_file") || return 4
     fi
@@ -10886,50 +10886,58 @@ act_get_build_cmd() {
     fi
     [[ $(jq -r '.language' <<< "$document") == rust ]] || return 0
 
-    # Cargo's default members can omit the daemon or worker in a workspace.
-    # Select exactly the executable family that collection will package.
-    profile=$(jq -er '.build_profile // "release" | strings |
-        select(test("\\A[A-Za-z0-9_][A-Za-z0-9_-]*\\z"))' <<< "$document") || {
-        _log_error "Invalid Cargo profile for $tool_name"; return 4;
-    }
+    family=$(_act_generated_cargo_family "$config_file" "$platform" "$document") || return 4
+    jq -r '. as $family | [(.|map(.profile)|unique[]) as $profile |
+        "cargo build --locked --message-format=json-render-diagnostics --profile " + $profile + " --workspace" +
+        ([$family[]|select(.profile==$profile)|" --bin " + .bin]|join(""))] | join(" && ")' <<< "$family"
+}
+
+_act_generated_cargo_family() {
+    local config_file="$1" platform="$2" document="$3" binaries
     binaries=$(_act_workspace_binaries_for_target "$config_file" "$platform" diagnostic-native) || return 4
     if [[ -z "$binaries" ]]; then
         binaries=$(jq -er '.binary_name | strings |
             select(test("\\A[A-Za-z0-9][A-Za-z0-9._+-]*\\z"))' <<< "$document") || {
-            _log_error "A generated Cargo build needs binary_name or workspace_binaries for $tool_name"; return 4;
+            _log_error "A generated Cargo build needs binary_name or workspace_binaries"; return 4;
         }
     fi
-    command="cargo build --locked --message-format=json-render-diagnostics --profile $profile --workspace"
-    while IFS= read -r binary; do
-        if [[ "$platform" == windows/* && "${binary,,}" == *.exe ]]; then
-            binary="${binary:0:-4}"
-        fi
-        _act_is_safe_basename "$binary" || return 4
-        command+=" --bin $binary"
-    done <<< "$binaries"
-    printf '%s\n' "$command"
+    jq -ce --arg platform "$platform" --arg names "$binaries" '
+        def profile: type=="string" and test("\\A[A-Za-z0-9_][A-Za-z0-9_-]*\\z");
+        def binary: type=="string" and test("\\A[A-Za-z0-9][A-Za-z0-9._+-]*\\z")
+            and (contains("..")|not) and (ascii_downcase|endswith(".sha256")|not);
+        (.build_profile // "release") as $default |
+        (if has("workspace_binary_profiles") then .workspace_binary_profiles else {} end) as $profiles |
+        ([.binary_name?, .workspace_binaries[]?, .workspace_binaries_by_target[]?[]?] |
+            map(strings|sub("\\.exe$";"";"i")) | unique) as $known |
+        if ($default|profile) and ($profiles|type=="object" and all(to_entries[];
+                (.key as $name | $known|index($name)!=null) and (.value|profile))) then
+            [$names|split("\n")[] | . as $name |
+             (if $platform|startswith("windows/") then sub("\\.exe$";"";"i") else . end) as $bin |
+             if $bin|binary then {name:$name,bin:$bin,profile:($profiles[$bin] // $default)}
+             else error("invalid Cargo binary name") end]
+        else error("invalid Cargo profile or workspace_binary_profiles entry") end' <<< "$document"
 }
 
 # Cargo warns and exits successfully if multiple workspace packages own the
 # same binary name. Its JSON stream identifies each provider before either
 # one's output can enter a release under the shared filename.
 _act_generated_cargo_outputs_match() {
-    local log="$1" platform="$2" binaries="$3"
-    jq -neR --arg platform "$platform" --arg binaries "$binaries" '
-        ($platform|startswith("windows/")) as $windows |
-        ($binaries|split("\n")|map(if $windows then sub("\\.exe$";"";"i") else . end)) as $names |
+    local log="$1" family="$2" paths="$3"
+    jq -neR --argjson family "$family" --argjson paths "$paths" '
+        ($family|length) as $count |
         reduce (inputs|fromjson?|objects) as $row ({finished:0,outputs:{}};
             if $row.reason=="build-finished" and $row.success==true then .finished+=1
             elif $row.reason=="compiler-artifact" and ($row.target.kind|index("bin"))!=null and
-                 ($names|index($row.target.name))!=null then
+                 ($family|any(.bin==$row.target.name)) then
                 $row.target.name as $bin |
+                ($family[]|select(.bin==$bin)|.name) as $name |
                 if ($row.package_id|type)=="string" and ($row.package_id|length)>0 and
                    ($row.executable|type)=="string" and
-                   (($row.executable|gsub("\\\\";"/")|split("/")|last)==
-                    ($bin + (if $windows then ".exe" else "" end)))
+                   (($row.executable|gsub("\\\\";"/"))==($paths[$name]|gsub("\\\\";"/")))
                 then .outputs[$bin]+=1 else error("invalid Cargo executable record") end
             else . end) |
-        . as $result | .finished==1 and all($names[]; $result.outputs[.]==1)
+        . as $result | ($paths|length)==$count and .finished==($family|map(.profile)|unique|length) and
+        all($family[]; $result.outputs[.bin]==1)
     ' "$log" >/dev/null
 }
 
@@ -16046,12 +16054,20 @@ act_run_native_build() {
     fi
 
     local_path=$(act_get_local_path "$tool_name")
-    local recipe_document generated_cargo
+    local recipe_document generated_cargo cargo_family='[]'
     recipe_document=$(yq -o=json -I=0 '.' "$config_file") || return 4
     generated_cargo=$(jq -r --arg platform "$platform" '
         .language=="rust" and ((.cross_compile[$platform].build_cmd // .build_cmd)==null)
     ' <<< "$recipe_document") || return 4
     build_cmd=$(act_get_build_cmd "$tool_name" "$platform" "$recipe_document") || return 4
+    if [[ "$generated_cargo" == true ]]; then
+        cargo_family=$(_act_generated_cargo_family "$config_file" "$platform" "$recipe_document") || return 4
+        if [[ "$platform" == windows/* && -n "$remote_path_override" ]] &&
+           jq -e 'map(.profile)|unique|length>1' <<< "$cargo_family" >/dev/null; then
+            _log_error "Strict Windows Cargo admission requires one literal build invocation; select one profile per component"
+            return 4
+        fi
+    fi
     if ! build_env=$(act_get_build_env "$tool_name" "$platform" "$selected_triple"); then
         jq -nc --arg platform "$platform" --arg triple "$selected_triple" \
             '{platform: $platform, target_triple: $triple, status: "error", exit_code: 4,
@@ -16189,7 +16205,9 @@ act_run_native_build() {
 
     if [[ "$language" == rust ]]; then
         local cargo_profile
-        if ! cargo_profile=$(_act_cargo_output_profile "$build_cmd" "$build_env" "${declared_build_profile:-dev}"); then
+        cargo_profile=""
+        if [[ "$generated_cargo" != true ]] &&
+           ! cargo_profile=$(_act_cargo_output_profile "$build_cmd" "$build_env" "${declared_build_profile:-dev}"); then
             _log_error "Cannot resolve one native Cargo output profile; use a literal profile shared by every executable producer"
             return 4
         fi
@@ -17679,11 +17697,21 @@ EOF
         fi
     fi
 
-    if [[ $exit_code -eq 0 && "$generated_cargo" == true ]] &&
-       ! _act_generated_cargo_outputs_match "$log_file" "$platform" "${workspace_binaries:-$binary_name}"; then
-        exit_code=4
-        command_output_error="Cargo must report exactly one executable provider for each configured binary"
-        _log_error "$command_output_error"
+    if [[ $exit_code -eq 0 && "$generated_cargo" == true ]]; then
+        local cargo_paths='{}' cargo_name cargo_profile_name cargo_output_path
+        while IFS=$'\t' read -r cargo_name cargo_profile_name; do
+            cargo_output_path=$(act_get_remote_artifact_path rust "$artifact_source_root" "$build_env" \
+                "$cargo_name" "$platform" "$cargo_profile_name") || return 4
+            cargo_paths=$(jq -c --arg name "$cargo_name" --arg path "$cargo_output_path" \
+                '.[$name]=$path' <<< "$cargo_paths") || return 4
+        done < <(jq -r '.[]|[.name,.profile]|@tsv' <<< "$cargo_family")
+        if _act_generated_cargo_outputs_match "$log_file" "$cargo_family" "$cargo_paths"; then
+            command_outputs=$(jq -c '{binaries:.}' <<< "$cargo_paths") || return 4
+        else
+            exit_code=4
+            command_output_error="Cargo must report exactly one executable provider at the selected profile path for each configured binary"
+            _log_error "$command_output_error"
+        fi
     fi
     if [[ $exit_code -eq 0 && "$command_output_plan" != null ]]; then
         local command_binaries="${workspace_binaries:-$binary_name}" command_output_status=0
@@ -17816,7 +17844,7 @@ EOF
         local download_failed=false
         for bin in "${binaries_to_download[@]}"; do
             local remote_artifact_path
-            if [[ "$command_output_plan" != null ]]; then
+            if [[ "$command_outputs" != null ]]; then
                 remote_artifact_path=$(jq -er --arg name "$bin" '.binaries[$name] | strings | select(length>0)' \
                     <<< "$command_outputs") || return 4
             else
@@ -17824,7 +17852,7 @@ EOF
             fi
 
             local artifact_filename
-            if [[ "$command_output_plan" != null ]]; then
+            if [[ "$command_outputs" != null ]]; then
                 artifact_filename="$bin"
                 [[ "$platform" != windows/* ]] || artifact_filename="${bin%.[eE][xX][eE]}.exe"
             else
@@ -17841,7 +17869,7 @@ EOF
                 [[ "$platform" == windows/* ]] && collection_mode=600
                 if _act_is_local_host "$host"; then
                     local copy_src="$remote_artifact_path"
-                    if [[ "$command_output_plan" == null && ! -f "$copy_src" && "$copy_src" == *.exe && \
+                    if [[ "$command_outputs" == null && ! -f "$copy_src" && "$copy_src" == *.exe && \
                           -f "${copy_src%.exe}" && ! -L "${copy_src%.exe}" ]]; then
                         copy_src="${copy_src%.exe}"
                         _log_info "Windows artifact lacks .exe suffix; streaming $copy_src"
@@ -17867,7 +17895,7 @@ EOF
                 fi
                 if _act_stop_native_collection "$collection_status"; then return "$collection_status"; fi
 
-                if [[ "$command_output_plan" == null && -z "$collection_receipt" && "$remote_artifact_path" == *.exe ]] && \
+                if [[ "$command_outputs" == null && -z "$collection_receipt" && "$remote_artifact_path" == *.exe ]] && \
                    ! _act_is_local_host "$host"; then
                     local fallback_dir alt_remote_artifact_path="${remote_artifact_path%.exe}"
                     if fallback_dir=$(mktemp -d "$artifact_dir/retry.XXXXXXXX") && \
@@ -17949,7 +17977,7 @@ EOF
                 # returned the same (first-collected) binary for every
                 # target.
                 local copy_src="$remote_artifact_path"
-                if [[ "$command_output_plan" == null && ! -f "$copy_src" && "$copy_src" == *.exe ]]; then
+                if [[ "$command_outputs" == null && ! -f "$copy_src" && "$copy_src" == *.exe ]]; then
                     local alt_src="${copy_src%.exe}"
                     if [[ -f "$alt_src" ]]; then
                         copy_src="$alt_src"
@@ -18006,7 +18034,7 @@ EOF
                 # dest keeps its .exe suffix so downstream packaging still
                 # produces a conventional Windows bv.exe.
                 local fallback_ok=false
-                if [[ "$command_output_plan" == null && "$remote_artifact_path" == *.exe ]]; then
+                if [[ "$command_outputs" == null && "$remote_artifact_path" == *.exe ]]; then
                     local alt_remote_artifact_path="${remote_artifact_path%.exe}"
                     local alt_scp_output
                     if alt_scp_output=$(_act_run_with_timeout "$_ACT_SYNC_TIMEOUT" scp \

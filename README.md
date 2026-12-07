@@ -1061,6 +1061,24 @@ compiler target selected for each job. A singleton uses `binary_name`. DSR
 requires Cargo to report one executable provider for each selected name.
 An explicit global or platform-specific `build_cmd` still takes precedence.
 
+Set `workspace_binary_profiles` when members need different Cargo profiles.
+For example, this native build compiles a lightweight client separately from
+its daemon and worker on each configured GNU or musl target:
+
+```yaml
+workspace_binaries: [rch, rchd, rch-wkr]
+build_profile: daemon-release
+workspace_binary_profiles:
+  rch: wrapper-release
+```
+
+Define both custom profiles in the workspace Cargo.toml. DSR invokes Cargo
+once per selected profile and checks each reported executable against its
+private target and profile directory before collecting the archive. Profile
+keys are Cargo binary names, including on Windows. Generated builds select
+only the effective platform family. Strict native Windows jobs use one profile
+per component because their pinned Cargo context admits one literal invocation.
+
 Ordinary (non-strict) builds apply the same rule to archives a build lane
 already produced: an act or prebuilt archive in the configured format is
 checked for its `include_files` members rather than trusted because the

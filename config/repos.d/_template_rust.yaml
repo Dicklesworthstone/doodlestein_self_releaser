@@ -14,8 +14,12 @@ local_path: /data/projects/example-rust-tool
 # Build configuration
 language: rust
 binary_name: example-tool
-build_cmd: cargo build --release
 build_profile: release
+# For a workspace that ships several executables, declare their Cargo binary
+# names. Native builds compile this family even outside Cargo default-members.
+# workspace_binaries: [example-tool, example-daemon, example-worker]
+# Set build_cmd only when the repository needs its own Cargo recipe.
+# build_cmd: cargo build --release --locked --features example-feature
 
 # GNU Rust targets keep a plain target identity; the glibc floor is separate.
 # For example: cargo build --release --target x86_64-unknown-linux-gnu
