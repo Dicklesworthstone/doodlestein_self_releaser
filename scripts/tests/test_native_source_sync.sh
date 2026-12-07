@@ -5171,7 +5171,8 @@ IGNORE
     printf 'ignored sibling\n' > "$source_root/ignored/drop.txt"
     printf 'local-only.txt\n' > "$source_root/.git/info/exclude"
     printf 'machine-only.txt\n' > "$work/global-ignore"
-    git -C "$source_root" config core.excludesFile "$work/global-ignore" || return 1
+    export GIT_CONFIG_GLOBAL="$work/global.gitconfig"
+    git config --global core.excludesFile "$work/global-ignore" || return 1
     printf 'local ignored\n' > "$source_root/local-only.txt"
     printf 'global ignored\n' > "$source_root/machine-only.txt"
     printf 'secret\n' > "$source_root/.env"
@@ -5225,6 +5226,40 @@ IGNORE
         fi
     done
 
+    # Simulate a release invoked by a Git hook in a different checkout.
+    # Both trees have the same relative names but the caller ignores a source
+    # input that the selected project needs, and knows nothing about its
+    # private info/exclude file. A foreign index alone also changes which
+    # files below the selected project's ignored directory count as tracked.
+    local caller="$work/caller" caller_index
+    git -c init.defaultBranch=main init -q "$caller" || return 1
+    mkdir -p "$caller/nested" "$caller/src" || return 1
+    printf 'ignored caller input\n' > "$caller/nested/keep.txt"
+    printf 'nested/keep.txt\n' > "$caller/.git/info/exclude"
+    printf 'different index\n' > "$caller/src/main.go"
+    git -C "$caller" add src/main.go || return 1
+    caller_index="$caller/.git/index"
+    for mode in act fixture-source-rsync fixture-source-tar; do
+        destination="$work/foreign-$mode"
+        status=0
+        GIT_DIR="$caller/.git" GIT_WORK_TREE="$caller" GIT_INDEX_FILE="$caller_index" \
+            _act_sync_source "$mode" "$source_root" "$destination" > "$work/foreign-$mode.log" 2>&1 || status=$?
+        selection_check "$mode ignores a caller checkout during source selection" test "$status" -eq 0
+        for name in nested/keep.txt ignored/tracked-input.txt src/main.go; do
+            selection_check "$mode transfers the selected checkout's $name" cmp -s "$source_root/$name" "$destination/$name"
+        done
+        for name in local-only.txt machine-only.txt; do
+            selection_check "$mode applies selected checkout and global excludes for $name" test ! -e "$destination/$name"
+        done
+    done
+    destination="$work/index-only"
+    status=0
+    GIT_INDEX_FILE="$caller_index" _act_sync_source act "$source_root" "$destination" \
+        > "$work/index-only.log" 2>&1 || status=$?
+    selection_check 'isolated caller index does not replace the selected index' test "$status" -eq 0
+    selection_check 'a tracked file in an ignored directory survives a foreign index' \
+        cmp -s "$source_root/ignored/tracked-input.txt" "$destination/ignored/tracked-input.txt"
+
     destination="$work/ignore-opt-out"
     status=0
     _act_sync_source act "$source_root" "$destination" --no-gitignore-excludes > "$work/opt-out.log" 2>&1 || status=$?
@@ -5246,10 +5281,13 @@ IGNORE
     destination="$work/refused-index"
     mkdir -p "$destination" || return 1
     printf 'preserved receiver bytes\n' > "$destination/sentinel"
-    printf 'not a Git index\n' > "$work/bad-index"
+    local broken_source="$work/broken-source"
+    git -c init.defaultBranch=main init -q "$broken_source" || return 1
+    mkdir -p "$broken_source/src" || return 1
+    printf 'must not transfer\n' > "$broken_source/src/main.go"
+    printf 'not a Git index\n' > "$broken_source/.git/index"
     status=0
-    GIT_INDEX_FILE="$work/bad-index" _act_sync_source act "$source_root" "$destination" \
-        > "$work/bad-index.log" 2>&1 || status=$?
+    _act_sync_source act "$broken_source" "$destination" > "$work/bad-index.log" 2>&1 || status=$?
     selection_check 'unreadable Git inventory refuses transfer' test "$status" -ne 0
     selection_check 'inventory refusal preserves prior receiver bytes' \
         grep -qx 'preserved receiver bytes' "$destination/sentinel"

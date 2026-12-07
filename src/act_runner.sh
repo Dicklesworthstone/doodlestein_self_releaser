@@ -6080,7 +6080,18 @@ _act_sync_source() (
     local respect_gitignore_excludes=true
     local verify_projection=false
     local extra_excludes=()
-    local git_excludes=""
+    local git_excludes="" git_variable
+    # Git hooks and callers inside other worktrees can export their own index,
+    # worktree and object store. Both rsync filtering and the tar producer must
+    # discover the selected checkout. Keep normal on-disk Git configuration
+    # (including global excludes) and confine the changes to this transfer.
+    for git_variable in ${!GIT_@}; do
+        case "$git_variable" in
+            GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_CONFIG_NOSYSTEM) ;;
+            *) unset "$git_variable" ;;
+        esac
+    done
+    export GIT_OPTIONAL_LOCKS=0
     # The subshell confines cleanup to this transfer, including early returns
     # and retries, without replacing the caller's traps or changing its cwd.
     trap '[[ -z "$git_excludes" ]] || rm -f -- "$git_excludes"' EXIT
@@ -6141,7 +6152,7 @@ _act_sync_source() (
                 exclude_args+=("--exclude-from=$local_path/.gitignore")
             fi
             local global_excludes_file
-            global_excludes_file=$(git config --path --get core.excludesFile 2>/dev/null || true)
+            global_excludes_file=$(git -C "$local_path" config --path --get core.excludesFile 2>/dev/null || true)
             if [[ -z "$global_excludes_file" ]]; then
                 global_excludes_file="${XDG_CONFIG_HOME:-$HOME/.config}/git/ignore"
             fi
