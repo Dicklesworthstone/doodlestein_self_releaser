@@ -793,6 +793,13 @@ _rf_dispatch_require() {
     _dp_config
 }
 
+_rf_dispatch_event_valid() {
+    [[ -n "$1" && "$1" != *[[:cntrl:]]* ]] &&
+        jq -ne --arg event "$1" '($event|length)<=100' >/dev/null || {
+        _rf_log 'Dispatch event must contain 1 to 100 characters without control characters'; return 4;
+    }
+}
+
 # Validate retained handoff state before promotion, without starting any sends.
 # The outbox repeats this validation under its own lock when delivery begins.
 _rf_dispatch_preflight() {
@@ -910,7 +917,7 @@ _rf_execute() {
     umask 077
     local root='' repo='' tag='' sha='' format=spdx output_dir='' state_dir=''
     local promote=false _RF_MAKE_LATEST=false dry="${DRY_RUN:-false}"
-    local tool='' dispatch_repos='' dispatch_run='' dispatch_root='' retry_uncertain=false
+    local tool='' dispatch_repos='' dispatch_event='' dispatch_run='' dispatch_root='' retry_uncertain=false
     local selected='' handoff=null dispatch_plan='' dispatch_result=null dispatch_rc=0 payload
     local upload_payloads=false build_manifest='' expected_build_pin='' upload_plan=null payload_result=null
     local _RF_PAYLOAD_ROOT='' _RF_BUILD_MANIFEST='' _RF_BUILD_PLAN='' _RF_PAYLOAD_ASSETS=''
@@ -949,7 +956,7 @@ _rf_execute() {
             --require-provenance)
                 [[ "$require_provenance" == false ]] || return 4
                 require_provenance=true; shift ;;
-            --repo|--tag|--sha|--format|--output-dir|--state-dir|--tool|--dispatch-repos|--dispatch-run-id|--dispatch-state-dir|--build-manifest|--public-key|--secret-key|--integrity-dir|--release-name|--release-notes-file)
+            --repo|--tag|--sha|--format|--output-dir|--state-dir|--tool|--dispatch-repos|--dispatch-event|--dispatch-run-id|--dispatch-state-dir|--build-manifest|--public-key|--secret-key|--integrity-dir|--release-name|--release-notes-file)
                 [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || return 4
                 case "$1" in
                     --repo) [[ -z "$repo" ]] || return 4; repo="$2" ;;
@@ -960,6 +967,7 @@ _rf_execute() {
                     --state-dir) [[ -z "$state_dir" ]] || return 4; state_dir="$2" ;;
                     --tool) [[ -z "$tool" ]] || return 4; tool="$2" ;;
                     --dispatch-repos) [[ -z "$dispatch_repos" ]] || return 4; dispatch_repos="$2" ;;
+                    --dispatch-event) [[ -z "$dispatch_event" ]] || return 4; dispatch_event="$2" ;;
                     --dispatch-run-id) [[ -z "$dispatch_run" ]] || return 4; dispatch_run="$2" ;;
                     --dispatch-state-dir) [[ -z "$dispatch_root" ]] || return 4; dispatch_root="$2" ;;
                     --build-manifest) [[ -z "$build_manifest" ]] || return 4; build_manifest="$2" ;;
@@ -1037,6 +1045,8 @@ _rf_execute() {
     [[ ! -L "$output_dir" && "$output_dir" != *[[:cntrl:]]* && "$output_dir" != *\\* ]] || return 4
     case "$format" in spdx|spdx-json) format=spdx ;; cyclonedx|cdx|cyclonedx-json) format=cyclonedx ;; *) return 4 ;; esac
     if [[ -n "$dispatch_repos" ]]; then
+        dispatch_event=${dispatch_event:-dsr-release}
+        _rf_dispatch_event_valid "$dispatch_event" || return $?
         [[ "$tool" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || { _rf_log '--tool is required for downstream delivery'; return 4; }
         [[ -n "$dispatch_run" ]] || dispatch_run="$tool-$tag"
         [[ "$dispatch_run" =~ ^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$ ]] || return 4
@@ -1044,7 +1054,7 @@ _rf_execute() {
         selected=$(_dp_repos "$dispatch_repos") || return $?
         [[ -n "$dispatch_root" ]] || dispatch_root="${DISPATCH_STATE_DIR:-${DSR_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/dsr}/dispatch}"
         [[ ! -L "$dispatch_root" && "$dispatch_root" != *[[:cntrl:]]* && "$dispatch_root" != *\\* ]] || return 4
-    elif [[ -n "$tool$dispatch_run$dispatch_root" || "$retry_uncertain" == true ]]; then
+    elif [[ -n "$tool$dispatch_event$dispatch_run$dispatch_root" || "$retry_uncertain" == true ]]; then
         _rf_log 'Dispatch options require --dispatch-repos'; return 4
     fi
     if [[ "$prepared_signatures" == true ]]; then
@@ -1150,7 +1160,7 @@ _rf_execute() {
     fi
     if [[ "$dry" == true ]]; then
         jq -nc --arg repo "$repo" --arg tag "$tag" --arg sha "$sha" --arg format "$format" --argjson promote "$promote" --argjson latest "$_RF_MAKE_LATEST" --arg selected "$selected" \
-            --arg receipt "$receipt_pin" --argjson signed "$require_signatures" --argjson prepared "$prepared_signatures" --arg key "$integrity_token" --slurpfile preparation_docs /dev/fd/3 \
+            --arg receipt "$receipt_pin" --arg event "$dispatch_event" --argjson signed "$require_signatures" --argjson prepared "$prepared_signatures" --arg key "$integrity_token" --slurpfile preparation_docs /dev/fd/3 \
             --slurpfile payload_docs /dev/fd/4 --slurpfile provenance_docs /dev/fd/5 '
             if ($preparation_docs|length)!=1 or ($payload_docs|length)!=1 or ($provenance_docs|length)!=1
             then error("invalid finalization plan documents") else
@@ -1172,6 +1182,7 @@ _rf_execute() {
                      ["generate or reuse SBOMs","publish and verify evidence",
                      (if $latest then "promote and verify as latest" elif $promote then "promote without changing latest" else "retain release mode" end)])} |
              if $latest then .+{make_latest:true} else . end |
+             if $event!="" then .+{dispatch_event:$event} else . end |
              if $receipt=="" then . else .+{prepared_receipt_sha256:$receipt} end end' \
             3<<< "$preparation_plan" 4<<< "$upload_plan" 5<<< "$provenance_policy"
         return $?
@@ -1274,8 +1285,10 @@ _rf_execute_locked() {
         dispatch_check_auth || return $?
         mkdir -p -- "$dispatch_root" || return 1
         dispatch_root=$(cd "$dispatch_root" && pwd -P) || return 1
-        handoff=$(jq -cSn --arg tool "$tool" --arg run "$dispatch_run" --arg root "$dispatch_root" --arg selected "$selected" \
-            '{tool:$tool,run_id:$run,outbox_root:$root,repos:($selected|split("\n"))}') || return 1
+        # Default handoffs keep their original representation for existing sessions.
+        handoff=$(jq -cSn --arg tool "$tool" --arg run "$dispatch_run" --arg root "$dispatch_root" --arg selected "$selected" --arg event "$dispatch_event" \
+            '{tool:$tool,run_id:$run,outbox_root:$root,repos:($selected|split("\n"))} |
+             if $event=="dsr-release" then . else .+{event_type:$event} end') || return 1
     fi
     if [[ "$initial_draft" == true && "$promote" == true ]]; then
         command -v gh >/dev/null || { _rf_log 'gh is required for draft promotion'; return 3; }
@@ -1563,7 +1576,7 @@ _rf_execute_locked() {
             if $provenance==null then . else
                 .release_evidence.provenance=($provenance|del(.context)) end' \
             3<<< "$evidence" 4<<< "$integrity_key" 5<<< "$provenance_key") || return 1
-        dispatch_plan=$(_dp_release_plan "${repo,,}" "$selected" "$payload") || return $?
+        dispatch_plan=$(_dp_release_plan "${repo,,}" "$selected" "$payload" "$dispatch_event") || return $?
         _rf_dispatch_preflight "$dispatch_plan" "$dispatch_root" || return $?
     fi
     _rf_gate "$repo" "$tag" "$sha" "$evidence" "$initial_draft" "$manifest" "$work" || return $?
@@ -1727,7 +1740,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
                 'Provenance: --require-provenance --provenance-builder ID (requires a signature policy and build manifest)' \
                 'Local signing: --prepare-signatures-only --integrity-dir DIR --build-manifest FILE --public-key FILE [--secret-key FILE]' \
                 'Prepared only: --prepared-signatures --integrity-dir DIR --public-key FILE (never signs; build manifest optional unless uploading)' \
-                'Handoff: --tool NAME --dispatch-repos OWNER/A,OWNER/B [--dispatch-run-id ID] [--dispatch-state-dir DIR] [--retry-uncertain]' \
+                'Handoff: --tool NAME --dispatch-repos OWNER/A,OWNER/B [--dispatch-event NAME] [--dispatch-run-id ID] [--dispatch-state-dir DIR] [--retry-uncertain]' \
                 'Interactive terminals require Python 3 to preserve signing prompts and terminal ownership.' \
                 'Default: attach and verify SBOMs, retaining draft mode. --promote explicitly publishes the draft.' \
                 'Without --upload-payloads, payloads must already exist. Signatures require explicit policy; no build-provenance claim.' ;;

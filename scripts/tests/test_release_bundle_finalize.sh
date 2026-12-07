@@ -59,9 +59,13 @@ assert 'metadata and finalization state default outside immutable payloads' jq -
 assert 'promotion, signing and dispatch tool are not silently enabled' jq -e \
     'index("--promote")==null and index("--make-latest")==null and index("--require-signatures")==null and index("--tool")==null' "$WORK/engine-args.json"
 run_code 'installed CLI previews explicit promotion as latest' 0 "$ROOT/dsr" --json release finalize \
-    --build-set "$WORK/plan.json" --bundle-dir "$WORK/latest-preview" --promote --make-latest --dry-run
+    --build-set "$WORK/plan.json" --bundle-dir "$WORK/latest-preview" --promote --make-latest \
+    --dispatch-repos owner/checksums --dispatch-event checksum_refresh --dry-run
 assert 'public matrix preview retains the latest policy' jq -e \
     '.details.finalization_options|index("--make-latest")!=null' "$WORK/result.json"
+assert 'installed CLI carries the exact downstream event through collection' jq -e \
+    '.details.finalization_options|.[index("--dispatch-event")+1]=="checksum_refresh"' "$WORK/result.json"
+run_code 'matrix rejects an event without receivers before collection' 4 pipeline --dispatch-event checksum_refresh
 run_code 'matrix passes latest intent to the publishing engine' 0 pipeline --promote --make-latest
 assert 'matrix reports the verified latest selection' jq -e '.make_latest and .status=="published"' "$WORK/result.json"
 MODE=missing-latest

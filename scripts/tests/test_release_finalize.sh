@@ -464,6 +464,43 @@ if [[ "${1:-}" == --latest-only ]]; then
     [[ "$failures" -eq 0 ]]; exit $?
 fi
 
+if [[ "${1:-}" == --dispatch-event-only ]]; then
+    new_case custom-event
+    capture run_finalize --dispatch-event checksum_refresh --dry-run
+    check 'an event must select downstream repositories' test "$status" -eq 4
+    capture handoff --dispatch-event "$(printf 'x%.0s' {1..101})" --dry-run
+    check 'oversized event fails in preflight' test "$status" -eq 4
+    capture handoff --dispatch-event $'release\nchecksums' --dry-run
+    check 'a control character cannot enter a request' test "$status" -eq 4
+    capture handoff --dispatch-event checksum_refresh --dry-run
+    check 'publication preview exposes the exact selected event' jq -e '.dispatch_event=="checksum_refresh"' "$CASE/out"
+    check 'event planning and refusal use no remote service' test ! -s "$CASE/calls"
+    RF_MODE=dispatch-reject; export RF_MODE
+    capture handoff --dispatch-event checksum_refresh
+    check 'a rejected receiver retains a resumable published release' jq -e '.status=="incomplete" and .verification.release.draft==false' "$CASE/out"
+    check 'both posted requests use the receivers’ event with pinned release evidence' jq -es '
+        length==2 and all(.[];.event_type=="checksum_refresh" and .client_payload.release_evidence.release_id==42)' "$CASE/posts.jsonl"
+    check 'the finalizer froze the named event' jq -e '.handoff.event_type=="checksum_refresh"' "$(state_path)"
+    cp "$CASE/owner_b.json" "$CASE/first-request.json" || exit 1
+    unset RF_MODE
+    capture handoff --dispatch-event different
+    check 'retry with a different event conflicts before POST' test "$status" -eq 2
+    capture handoff
+    check 'retry cannot implicitly switch to the default event' test "$status" -eq 2
+    check 'conflicting attempts have not touched either receiver' test "$(wc -l < "$CASE/posts.jsonl")" -eq 2
+    capture handoff --dispatch-event checksum_refresh
+    check 'same selection completes only the outstanding destination' test "$(count 'post owner/a'),$(count 'post owner/b')" = '1,2'
+    check 'retry reports complete' jq -e '.status=="complete"' "$CASE/out"
+    check 'retry preserves the entire original request' cmp -s "$CASE/owner_b.json" "$CASE/first-request.json"
+    new_case default-event
+    capture handoff
+    check 'default selection keeps the historical state representation' jq -e '.handoff|has("event_type")|not' "$(state_path)"
+    capture handoff --dispatch-event dsr-release
+    check 'explicit default reuses existing outboxes' test "$status,$(wc -l < "$CASE/posts.jsonl")" = '0,2'
+    printf 'Custom event checks: %s; failures: %s\n' "$checks" "$failures"
+    [[ "$failures" -eq 0 ]]; exit $?
+fi
+
 new_case ready
 capture run_finalize
 check 'default finalization verifies but retains draft' test "$status" -eq 0

@@ -36,7 +36,7 @@ _rf_build_set_execute() {
     local require_signatures=false prepare_only=false prepared=false create=false promote=false make_latest=false dispatch=''
     local require_provenance=false provenance_builder=''
     local public='' secret='' integrity='' notes='' title='' prerelease=false retry_creation=false
-    local dispatch_run='' dispatch_state='' retry_delivery=false format=spdx metadata='' state=''
+    local dispatch_event='' dispatch_run='' dispatch_state='' retry_delivery=false format=spdx metadata='' state=''
     local build_plan='' build_dir='' build_jobs=1 build_worker=0 cleanup
     local packaging_recipe='' packaging_source_repo='' package='' selected_manifest selected_artifacts selected_pin
     local -a forwarded=() collect_args=() packaging_args=() build_inputs=()
@@ -51,7 +51,7 @@ _rf_build_set_execute() {
                 [[ $# -ge 2 && -n "$2" && "$2" != --* && -f "$2" && ! -L "$2" ]] || return 4
                 build_inputs+=(--add-plan "$2")
                 shift 2 ;;
-            --build-set|--bundle-dir|--build-plan|--build-dir|--build-jobs|--packaging-recipe|--packaging-source-repo|--format|--output-dir|--state-dir|--public-key|--secret-key|--integrity-dir|--release-name|--release-notes-file|--dispatch-repos|--dispatch-run-id|--dispatch-state-dir|--provenance-builder)
+            --build-set|--bundle-dir|--build-plan|--build-dir|--build-jobs|--packaging-recipe|--packaging-source-repo|--format|--output-dir|--state-dir|--public-key|--secret-key|--integrity-dir|--release-name|--release-notes-file|--dispatch-repos|--dispatch-event|--dispatch-run-id|--dispatch-state-dir|--provenance-builder)
                 [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || return 4
                 value=$2
                 case "$option" in
@@ -65,6 +65,7 @@ _rf_build_set_execute() {
                     --provenance-builder) provenance_builder=$value ;;
                     --release-name) title=$value ;; --release-notes-file) notes=$value ;;
                     --dispatch-repos) dispatch=$value ;; --dispatch-run-id) dispatch_run=$value ;; --dispatch-state-dir) dispatch_state=$value ;;
+                    --dispatch-event) dispatch_event=$value; _rf_dispatch_event_valid "$value" || return $? ;;
                 esac
                 case "$option" in --build-set|--bundle-dir|--build-plan|--build-dir|--build-jobs|--packaging-recipe|--packaging-source-repo) ;; *) forwarded+=("$option" "$value") ;; esac
                 shift 2 ;;
@@ -129,7 +130,7 @@ _rf_build_set_execute() {
         return 4
     fi
     if [[ -z "$dispatch" ]]; then
-        [[ -z "$dispatch_run$dispatch_state" && "$retry_delivery" == false ]] || return 4
+        [[ -z "$dispatch_event$dispatch_run$dispatch_state" && "$retry_delivery" == false ]] || return 4
     fi
     # Validate local policy-file selections without executing or publishing them.
     for value in "$public" "$secret" "$notes"; do

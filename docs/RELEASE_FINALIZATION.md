@@ -421,6 +421,12 @@ accepted targets are not resent and the release is not promoted again. Completio
 means GitHub accepted the events, not that downstream workflows ran successfully.
 The release is never rolled back because a downstream delivery fails.
 
+Use `--dispatch-event NAME` to match the event type your downstream workflows
+listen for, for example `--dispatch-repos owner/formulas --dispatch-event formula_update`.
+The default is `dsr-release`. The selected event and verified release evidence
+are part of each request's delivery ID. Retry with the original event to
+resume the same outbox and retain each receiver's acknowledgement.
+
 `--dispatch-run-id` defaults to `<tool>-<tag>`. `--dispatch-state-dir` overrides
 the outbox root; otherwise the existing `DISPATCH_STATE_DIR`/DSR state defaults
 apply. Once selected, the normalized destination set, tool, invocation ID and
