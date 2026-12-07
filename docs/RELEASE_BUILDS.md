@@ -195,6 +195,21 @@ dsr release build-plan --plan /srv/release-plan.json \
   --output-dir /srv/release-run --jobs 2 > /srv/build-result.json
 ```
 
+To build in stages, repeat `--only-job ID` for the jobs ready to run now.
+Use the same plan and output directory for each invocation.
+
+```bash
+dsr release build-plan --plan /srv/release-plan.json --output-dir /srv/release-run --only-job native
+dsr release build-plan --plan /srv/release-plan.json --output-dir /srv/release-run --only-job windows --only-job windows-x64
+```
+
+The first invocation checkpoints its successful jobs. Once every selected job
+succeeds, a still-incomplete matrix returns exit zero with `status: staged`,
+`publishable: false` and the deferred job IDs. A selected job failure retains
+the usual incomplete result and exit 1. The final invocation rechecks completed
+shards and produces the full verified bundle. The selection does not change
+the frozen plan digest. Omit `--only-job` to run all remaining jobs.
+
 Planning validates the plan and returns `publishable: false` without spawning
 builders, checking host credentials, creating persistent state, or validating
 compiler installations. Live execution requires Linux, Python 3, Bash, jq,

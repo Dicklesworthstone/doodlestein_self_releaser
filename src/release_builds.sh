@@ -1270,11 +1270,13 @@ try:
                         help="merge another reviewed plan for the same release (repeatable)")
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--jobs", type=int, default=1)
+    parser.add_argument("--only-job", action="append", default=[], metavar="ID",
+                        help="start or recover only this job in the full release plan (repeatable)")
     parser.add_argument("--admission-timeout", type=int, default=900)
     parser.add_argument("--dry-run", "-n", action="store_true")
     # argparse otherwise accepts repeated flags and silently keeps the last one.
     flags = [a.split("=", 1)[0] for a in options if a.startswith("--")]
-    single_flags = [flag for flag in flags if flag != "--add-plan"]
+    single_flags = [flag for flag in flags if flag not in ("--add-plan", "--only-job")]
     require(len(single_flags) == len(set(single_flags)), "repeated build-plan option", 4)
     args = parser.parse_args(options)
     require(integer(args.jobs, 1, 32), "jobs must be 1..32", 4)
@@ -1282,20 +1284,26 @@ try:
     root = path(args.output_dir)
     plain(root)
     plan = read_plans(args.plan, args.add_plan)
-    selector_state_dir = selector_directory() if any(job["driver"] == "dsr" for job in plan["builds"]) else None
+    jobs_by_id = {job["id"]: job for job in plan["builds"]}
+    selected_ids = set(args.only_job or jobs_by_id)
+    require(len(args.only_job) == len(set(args.only_job)), "duplicate --only-job selection", 4)
+    require(selected_ids <= jobs_by_id.keys(), "unknown job in --only-job selection", 4)
+    selected_drivers = {jobs_by_id[identity]["driver"] for identity in selected_ids}
+    selector_state_dir = selector_directory() if "dsr" in selected_drivers else None
+    selection = {"selected_builds": sorted(selected_ids)} if args.only_job else {}
     plan_hash = hashlib.sha256(canonical(plan)).hexdigest()
     require(os.environ.get("DRY_RUN", "false") in ("true", "false"), "invalid DRY_RUN", 4)
     if args.dry_run or os.environ.get("DRY_RUN") == "true":
         emit({"kind": "dsr-release-builds", "status": "planned", "exit_code": 0, "dry_run": True,
               "publishable": False, "plan": plan, "plan_sha256": plan_hash, "jobs": args.jobs,
-              "admission_timeout": args.admission_timeout})
+              "admission_timeout": args.admission_timeout, **selection})
         sys.exit(0)
     require(sys.platform.startswith("linux"), "build-plan execution requires Linux", 3)
     for tool in ("bash", "jq", "flock", "sha256sum"):
         require(shutil.which(tool), "missing dependency: " + tool, 3)
     # Evaluate the canonical native policy only after validating every driver.
-    # Importing completed artifacts starts no compiler. A mixed plan still
-    # refuses before making state, rather than partially executing its imports.
+    # Importing completed artifacts starts no compiler. Any selected compiler
+    # still requires admission before the coordinator creates state.
     policy = subprocess.run(["bash", "-c",
         'source "$1/guardrails.sh" || exit $?; '
         'dsr_native_rch_policy release-build-plan "${RCH_REQUIRE_REMOTE:-}" dsr-release-builds',
@@ -1305,7 +1313,7 @@ try:
         refusal = json.loads(policy.stdout, object_pairs_hook=pairs)
         if not (policy.returncode == 4 and
                 refusal.get("reason_code") == "RCH_REQUIRED_NATIVE_UNAVAILABLE" and
-                all(job["driver"] == "import" for job in plan["builds"])):
+                selected_drivers == {"import"}):
             sys.stderr.buffer.write(policy.stderr)
             emit(refusal)
             sys.exit(policy.returncode)
@@ -1374,6 +1382,10 @@ try:
                 owner = record["attempts"][native["session_attempt"] - 1].get("native", {})
                 require(owner.get("session_attempt") == native["session_attempt"] and owner.get("resume_run_id") is None and
                         owner.get("run_id") in (None, native["run_id"]), "native session ownership changed", 2)
+        # Reverify every acknowledged checkpoint before reporting completion.
+        # Leave unselected unfinished jobs and their recovery evidence untouched.
+        if job["id"] not in selected_ids and record["complete"] is None:
+            continue
         destination = root / "completed" / job["id"]
         entry = record["complete"] or record["candidate"]
         if destination.exists() or destination.is_symlink():
@@ -1464,12 +1476,16 @@ try:
             time.sleep(0.05)
     save_state()
     require(not interrupted, "build-plan execution interrupted", 5)
-    failed = [j["id"] for j in plan["builds"] if state["jobs"][j["id"]]["complete"] is None]
-    result = {"kind": "dsr-release-builds", "status": "incomplete" if failed else "verified", "exit_code": 1 if failed else 0,
-              "dry_run": False, "publishable": not failed, "output_dir": str(root), "plan_sha256": plan_hash,
-              "failed_builds": failed, "completed_builds": len(plan["builds"]) - len(failed),
-              "admission_timeout": args.admission_timeout}
-    if not failed:
+    unfinished = [identity for identity in jobs_by_id if state["jobs"][identity]["complete"] is None]
+    failed = [identity for identity in unfinished if identity in selected_ids]
+    status = "incomplete" if failed else "staged" if unfinished else "verified"
+    result = {"kind": "dsr-release-builds", "status": status, "exit_code": 1 if failed else 0,
+              "dry_run": False, "publishable": not unfinished, "output_dir": str(root), "plan_sha256": plan_hash,
+              "failed_builds": failed, "completed_builds": len(jobs_by_id) - len(unfinished),
+              "admission_timeout": args.admission_timeout, **selection}
+    if args.only_job:
+        result["deferred_builds"] = [identity for identity in unfinished if identity not in selected_ids]
+    if not unfinished:
         collection = {key: plan[key] for key in ("schema_version", "repo", "tool", "tag", "source_sha", "required_targets")}
         if "required_assets" in plan:
             collection["required_assets"] = plan["required_assets"]

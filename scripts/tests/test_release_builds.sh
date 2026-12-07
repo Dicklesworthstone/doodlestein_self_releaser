@@ -447,6 +447,37 @@ print(json.dumps(response))
         check("verified imports can be reused through the installed command",
               cli(args, 0, "success")["bundle"] == complete["bundle"])
 
+        # A receiver can stage verified deliveries while its compiler hosts are offline.
+        staged_dir, mixed = work / "staged-output", work / "staged-plan.json"
+        darwin_job = native("mac-builder", "darwin/arm64")
+        staged_input = work / "staged-delivery.json"
+        delivery = dict(shard, driver="import", manifest=str(staged_input))
+        encode(mixed, dict(single, builds=[darwin_job, delivery],
+                           required_targets=["darwin/arm64", "linux/amd64"]))
+        stage_args = [*route, "--plan", str(mixed), "--output-dir", str(staged_dir), "--json"]
+        only = ["--only-job", delivery["id"]]
+        cli(stage_args + ["--only-job", "unknown"], 4, "error")
+        cli(stage_args + only + only, 4, "error")
+        cli(stage_args + only + ["--only-job", darwin_job["id"]], 4, "error")
+        check("invalid selections and a remote-required compiler start no stage", not staged_dir.exists())
+        pending = cli(stage_args + only, 1, "partial")
+        check("selected import failure and deferred compiler are distinct",
+              pending["failed_builds"] == [delivery["id"]] and pending["deferred_builds"] == [darwin_job["id"]])
+        shutil.copyfile(shard["manifest"], staged_input)
+        staged = cli(stage_args + only, 0, "success")
+        checkpoint = read(staged_dir / "state.json")
+        check("selected import is durable without starting the deferred compiler",
+              staged["status"] == "staged" and staged["publishable"] is False and
+              staged["completed_builds"] == 1 and staged["selected_builds"] == [delivery["id"]] and
+              checkpoint["jobs"][darwin_job["id"]]["attempts"] == [] and
+              not (staged_dir / "bundle").exists() and not (staged_dir / "build-set.json").exists())
+        staged_input.unlink()
+        done = run(staged_dir, selected=mixed, extra=["--only-job", darwin_job["id"]])
+        check("later compiler invocation assembles the original full matrix offline",
+              done["publishable"] and done["plan_sha256"] == staged["plan_sha256"] and
+              done["bundle"]["targets"] == ["darwin/arm64", "linux/amd64"] and
+              read(staged_dir / "state.json")["jobs"][delivery["id"]] == checkpoint["jobs"][delivery["id"]])
+
         # The same producer's complete shard can cross hosts in one pinned ZIP.
         archive = work / "public-native.zip"
         artifact_dir = Path(shard["artifacts_dir"])
