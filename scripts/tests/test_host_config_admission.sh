@@ -405,6 +405,9 @@ YAML
         [[ $# -eq 11 && "$2" == ssh && "$3" == -n ]] || return 91
         local route="${10}" command="${11}"
         printf '%s\n' "$route" >> "$SCOPE_TRACE" || return 92
+        if [[ "$SCOPE_FAILURE" == interrupt && "$route" == interrupt-route ]]; then
+            return 143
+        fi
         case "$route" in
             primary-route|backup-route) ;;
             *) return 1 ;;
@@ -451,6 +454,26 @@ selection_scope_os() {
     chosen=$(selector_choose_host --target linux/amd64) || return 1
     [[ "$chosen" == primary ]] || return 1
     selection_scope_routes $'backup-route\nother-tool-route\nprimary-route'
+}
+
+# A cancelled probe on a different architecture used to abort a healthy
+# target's selection before the selector could filter its candidate list.
+selection_scope_architecture() {
+    selection_scope_fixture interrupt || return 1
+    cat >> "$DSR_HOSTS_FILE" <<'YAML'
+  arm-builder:
+    platform: linux/arm64
+    connection: ssh
+    ssh_host: interrupt-route
+    capabilities:
+      - go
+YAML
+    local chosen
+    chosen=$(selector_choose_host --target linux/amd64 --capability go --prefer primary) || return 1
+    [[ "$chosen" == primary ]] || return 1
+    selection_scope_routes $'backup-route\nprimary-route' || return 1
+    reject 143 selector_choose_host --target linux/arm64 --capability go || return 1
+    selection_scope_routes $'backup-route\ninterrupt-route\nprimary-route'
 }
 
 selection_scope_capability() {
@@ -544,6 +567,7 @@ run_selection_scope_tests() {
         return 0
     fi
     run_test 'native selector probes only the requested OS and declared capability' selection_scope_target
+    run_test 'unrelated architecture cannot interrupt selection; matching interruption propagates' selection_scope_architecture
     run_test 'OS-only selection still checks every eligible toolchain host' selection_scope_os
     run_test 'capability-only selection checks that capability on every OS' selection_scope_capability
     run_test 'unscoped fleet health still observes and reports unhealthy hosts' selection_scope_fleet
@@ -552,6 +576,8 @@ run_selection_scope_tests() {
     run_test 'a preferred host below the disk floor routes to an admitted backup' selection_scope_failover low-space
     run_test 'selection refuses when every eligible host is unreachable' selection_scope_unhealthy
     run_test 'an OS with no configured builders produces an empty inventory without probing' selection_scope_empty --for-os windows
+    run_test 'an architecture with no configured builders produces no probes' selection_scope_empty --for-platform linux/riscv64
+    run_test 'a platform without an architecture fails before probing' selection_scope_invalid_option --for-platform linux
     run_test 'an absent capability produces an empty inventory without probing' selection_scope_empty --for-capability bun
     run_test 'disjoint OS and capability scopes produce no probes' selection_scope_empty --for-os darwin --for-capability rust
     run_test 'missing OS scope fails before probing' selection_scope_invalid_option --for-os

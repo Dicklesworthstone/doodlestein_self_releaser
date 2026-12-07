@@ -39,9 +39,9 @@ host_health_get_healthy_hosts() {
             --for-capability)
                 [[ $# -ge 2 && "$2" == rust ]] || return 4
                 capability="$2"; shift 2 ;;
-            --for-os)
+            --for-platform)
                 [[ $# -ge 2 ]] || return 4
-                case "$2" in linux|darwin|windows) ;; *) return 4 ;; esac
+                case "$2" in linux/amd64|linux/arm64|darwin/arm64|windows/amd64) ;; *) return 4 ;; esac
                 shift 2 ;;
             *) return 4 ;;
         esac

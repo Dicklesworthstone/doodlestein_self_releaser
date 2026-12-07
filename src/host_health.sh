@@ -296,46 +296,40 @@ _hh_get_host_config() {
     _hh_normalize_host_config "$hostname" "$raw"
 }
 
-# List enabled hosts, optionally restricted to an OS and declared capability.
+# List enabled hosts, optionally restricted to an OS, capability and platform.
 # Validate every configured host before returning any names, including hosts
 # outside the requested scope. Selection must avoid irrelevant remote probes
 # without hiding an invalid inventory or losing YAML capability aliases.
-# Usage: _hh_list_hosts [os] [capability]
+# Usage: _hh_list_hosts [os] [capability] [platform]
 _hh_list_hosts() {
-    local os="${1:-}" capability="${2:-}"
-    local hosts names name host_config result=""
-    [[ $# -le 2 && ( -z "$os" || "$os" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ) &&
+    local os="${1:-}" capability="${2:-}" platform="${3:-}"
+    local hosts="" names name host_config result=""
+    [[ $# -le 3 && ( -z "$os" || "$os" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ) &&
+       ( -z "$platform" || "$platform" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*/[A-Za-z0-9_][A-Za-z0-9_-]*$ ) &&
        ( -z "$capability" || "$capability" =~ ^[A-Za-z0-9_][A-Za-z0-9_.+-]*$ ) ]] || return 4
     if command -v yq &>/dev/null; then
         hosts=$(_hh_read_hosts_json) || return $?
         names=$(jq -r 'keys[]' <<< "$hosts") || return 4
-        while IFS= read -r name; do
-            [[ -n "$name" ]] || continue
+    else
+        names=$(_hh_list_hosts_fallback) || return $?
+    fi
+    while IFS= read -r name; do
+        [[ -n "$name" ]] || continue
+        if [[ -n "$hosts" ]]; then
             host_config=$(jq -c --arg name "$name" '.[$name]' <<< "$hosts") || return 4
             host_config=$(_hh_normalize_host_config "$name" "$host_config") || return $?
-            if jq -e --arg os "$os" --arg capability "$capability" '
-                .enabled == true and
-                ($os == "" or (.platform | split("/")[0]) == $os) and
-                ($capability == "" or (.capabilities | index($capability)) != null)
-            ' <<< "$host_config" >/dev/null; then
-                result+="$name"$'\n'
-            fi
-        done <<< "$names"
-    else
-        # Capture the complete result so a later malformed entry cannot leave
-        # an apparently successful partial list on stdout.
-        names=$(_hh_list_hosts_fallback) || return $?
-        while IFS= read -r name; do
-            [[ -n "$name" ]] || continue
+        else
             host_config=$(_hh_get_host_config "$name") || return $?
-            if jq -e --arg os "$os" --arg capability "$capability" '
-                ($os == "" or (.platform | split("/")[0]) == $os) and
-                ($capability == "" or (.capabilities | index($capability)) != null)
-            ' <<< "$host_config" >/dev/null; then
-                result+="$name"$'\n'
-            fi
-        done <<< "$names"
-    fi
+        fi
+        if jq -e --arg os "$os" --arg platform "$platform" --arg capability "$capability" '
+            .enabled == true and
+            ($os == "" or (.platform | split("/")[0]) == $os) and
+            ($platform == "" or .platform == $platform) and
+            ($capability == "" or (.capabilities | index($capability)) != null)
+        ' <<< "$host_config" >/dev/null; then
+            result+="$name"$'\n'
+        fi
+    done <<< "$names"
     [[ -z "$result" ]] || printf '%s\n' "${result%$'\n'}"
     return 0
 }
@@ -2008,7 +2002,7 @@ _hh_print_result() {
 
 # Check all configured hosts
 # Usage: host_health_check_all [--no-cache] [--json] [--fail-unhealthy]
-#        [--for-os <os>] [--for-capability <capability>]
+#        [--for-os <os>] [--for-platform <os/arch>] [--for-capability <capability>]
 # Returns 4 for an invalid host configuration. With --fail-unhealthy, also 1
 # when an enabled host is unhealthy (the report is still printed); without
 # it, unhealthy hosts are data, not a failure of the check.
@@ -2016,7 +2010,7 @@ host_health_check_all() {
     local use_cache=true
     local json_mode=false
     local fail_unhealthy=false
-    local os="" capability=""
+    local os="" capability="" platform=""
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -2026,6 +2020,9 @@ host_health_check_all() {
             --for-os)
                 [[ $# -ge 2 && "$2" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]] || return 4
                 os="$2"; shift 2 ;;
+            --for-platform)
+                [[ $# -ge 2 && "$2" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*/[A-Za-z0-9_][A-Za-z0-9_-]*$ ]] || return 4
+                platform="$2"; shift 2 ;;
             --for-capability)
                 [[ $# -ge 2 && "$2" =~ ^[A-Za-z0-9_][A-Za-z0-9_.+-]*$ ]] || return 4
                 capability="$2"; shift 2 ;;
@@ -2036,9 +2033,9 @@ host_health_check_all() {
     config_load 2>/dev/null || true
 
     local hosts hosts_status=0
-    hosts=$(_hh_list_hosts "$os" "$capability") || hosts_status=$?
+    hosts=$(_hh_list_hosts "$os" "$capability" "$platform") || hosts_status=$?
 
-    if [[ $hosts_status -ne 0 || ( -z "$hosts" && -z "$os" && -z "$capability" ) ]]; then
+    if [[ $hosts_status -ne 0 || ( -z "$hosts" && -z "$os" && -z "$capability" && -z "$platform" ) ]]; then
         local message="No hosts configured"
         [[ $hosts_status -eq 0 ]] || message="Invalid host configuration or missing YAML parser"
         if $json_mode; then
@@ -2131,7 +2128,7 @@ host_health_check_all() {
 }
 
 # Get list of healthy hosts
-# Usage: host_health_get_healthy_hosts [--for-os <os>] [--for-capability <cap>] [--json]
+# Usage: host_health_get_healthy_hosts [--for-os <os>] [--for-platform <os/arch>] [--for-capability <cap>] [--json]
 host_health_get_healthy_hosts() {
     local capability=""
     local json_mode=false
@@ -2145,6 +2142,9 @@ host_health_get_healthy_hosts() {
             --for-os)
                 [[ $# -ge 2 && "$2" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]] || return 4
                 health_args+=(--for-os "$2"); shift 2 ;;
+            --for-platform)
+                [[ $# -ge 2 && "$2" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*/[A-Za-z0-9_][A-Za-z0-9_-]*$ ]] || return 4
+                health_args+=(--for-platform "$2"); shift 2 ;;
             --json) json_mode=true; shift ;;
             *) _hh_log_error "Unknown health selection option: $1"; return 4 ;;
         esac

@@ -471,10 +471,8 @@ selector_get_candidates() {
         esac
     done
 
-    local os=""
     if [[ -n "$target" ]]; then
         [[ "$target" =~ ^[A-Za-z0-9_-]+/[A-Za-z0-9_-]+$ ]] || return 4
-        os="${target%/*}"
     fi
     [[ -z "$capability" ]] || _sel_safe_component "$capability" || return 4
 
@@ -488,7 +486,7 @@ selector_get_candidates() {
     [[ -z "$capability" ]] || health_args+=(--for-capability "$capability")
     # Validate the whole inventory, but probe only hosts that can be selected.
     # An unrelated platform's SSH/toolchain latency must not stall this target.
-    [[ -z "$os" ]] || health_args+=(--for-os "$os")
+    [[ -z "$target" ]] || health_args+=(--for-platform "$target")
     healthy_hosts=$(host_health_get_healthy_hosts "${health_args[@]}") || return $?
 
     if ! jq -es 'length == 1 and (.[0] | type == "array" and all(.[];
