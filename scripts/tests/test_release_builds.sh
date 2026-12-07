@@ -680,6 +680,8 @@ sys.stdout.buffer.write((root / files[endpoint]).read_bytes())
 """)
         gh.chmod(0o755)
         shutil.copyfile(archive, service / "delivery.zip")
+        executable_name = inventory[0]["name"]
+        (artifact_dir / executable_name).chmod(0o755)
         exported = subprocess.run([str(root / "dsr"), "--json", "release", "export-build",
                                    "--repo", single["repo"], "--id", producer["id"], "--manifest", str(delivered),
                                    "--artifacts", str(artifact_dir), "--github-run-id", "91", "--github-artifact-id", "57",
@@ -713,7 +715,10 @@ sys.stdout.buffer.write((root / files[endpoint]).read_bytes())
         transport = service / "delivery.zip"
         with zipfile.ZipFile(transport, "w", zipfile.ZIP_DEFLATED) as flat:
             for entry in inventory:
-                flat.write(artifact_dir / entry["name"], entry["name"])
+                member = zipfile.ZipInfo(entry["name"])
+                member.create_system = 3
+                member.external_attr = 0o644 << 16
+                flat.writestr(member, (artifact_dir / entry["name"]).read_bytes())
         pin = sha(transport)
         encode(service / "metadata.json", dict(registry, size_in_bytes=transport.stat().st_size, digest="sha256:" + pin))
         exported_sidecar = subprocess.run([str(root / "dsr"), "--json", "release", "export-build",
@@ -732,6 +737,9 @@ sys.stdout.buffer.write((root / files[endpoint]).read_bytes())
         encode(portable_plan, detached_plan)
         detached_dest = work / "actions-detached"
         check("independent manifest admits a flat Actions delivery", remote(detached_dest)["publishable"])
+        check("producer-selected executable survives hosted 0644 metadata",
+              executable_name in actions_job["executable_assets"] and
+              (detached_dest / "bundle" / "release" / "artifacts" / executable_name).stat().st_mode & 0o111)
         sidecar.unlink()
         public_env["DSR_ACTIONS_OFFLINE"] = "1"
         calls_before = (service / "calls").read_bytes()

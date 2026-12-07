@@ -320,6 +320,13 @@ def validate(value, plan_dir=None):
                 path(job["manifest"]); path(job["artifacts_dir"])
             else:
                 require(sha(job.get("archive_sha256")), "archive import requires a transport SHA-256", 4)
+                if "executable_assets" in fields:
+                    modes = job["executable_assets"]
+                    require(isinstance(modes, list) and all(name(n) for n in modes) and
+                            len({n.casefold() for n in modes}) == len(modes),
+                            "executable_assets must list distinct release asset names", 4)
+                    job["executable_assets"] = sorted(modes)
+                    fields.remove("executable_assets")
                 if "manifest" in fields:
                     job["manifest"] = archive_input(job["manifest"], plan_dir, "manifest")
                     fields.remove("manifest")
@@ -506,23 +513,27 @@ def require_xwin_inventory(job, manifest, pin):
 
 def helper(operation, entry, destination, directory):
     # The source and program are fixed; untrusted JSON/paths are arguments, not
-    # interpolated shell. A compact entry never contains the producer inventory.
+    # interpolated shell. Keep the asset selection in a private file.
     plain(directory, "dir")
     job = next(j for j in plan["builds"] if j["id"] == entry["id"])
     if job["driver"] == "xwin":
         manifest = destination / "build-manifest.json" if operation == "_rb_verify_shard" else Path(entry["manifest"])
         require_xwin_inventory(job, manifest, entry["manifest_sha256"])
-    command = 'source "$1/release_bundle.sh" || exit 3; _rb_require || exit $?; "$2" "$3" "$4" "$5" "$6"'
+    command = 'source "$1/release_bundle.sh" || exit 3; _rb_require || exit $?; entry=$(<"$3") || exit 1; '
     if operation == "_rb_import":
-        args = [json.dumps(entry), str(root / "plan.json"), str(destination), str(directory)]
-    elif operation == "_rb_shard_manifest":
-        args = [entry["manifest"], json.dumps(entry), str(root / "plan.json"), str(directory / "candidate-proof.json")]
-    elif operation == "_rb_verify_shard":
-        args = [str(destination), json.dumps(entry), str(root / "plan.json"), str(directory)]
+        command += '"$2" "$entry" "$4" "$5" "$6"'
+        args = [str(root / "plan.json"), str(destination), str(directory)]
+    elif operation in ("_rb_shard_manifest", "_rb_verify_shard"):
+        command += '"$2" "$4" "$entry" "$5" "$6"'
+        args = ([entry["manifest"], str(root / "plan.json"), str(directory / "candidate-proof.json")]
+                if operation == "_rb_shard_manifest" else [str(destination), str(root / "plan.json"), str(directory)])
     else:
         raise Failure("unknown artifact admission operation", 4)
-    with open(directory / "admission.log", "ab") as log:
-        code = run_admission(["bash", "-c", command, "_", str(module), operation] + args, log, log)
+    # A complete per-asset mode selection can exceed a process argument.
+    with tempfile.NamedTemporaryFile(dir=directory) as selection, open(directory / "admission.log", "ab") as log:
+        selection.write(canonical(entry))
+        selection.flush()
+        code = run_admission(["bash", "-c", command, "_", str(module), operation, selection.name] + args, log, log)
     require(code == 0, "manifest/payload admission failed; see " + str(directory / "admission.log"), 7)
 
 def selected(job, manifest, artifacts, pin=None):
@@ -530,6 +541,8 @@ def selected(job, manifest, artifacts, pin=None):
              "manifest_sha256": pin or digest(manifest), "artifacts_dir": str(artifacts)}
     if "variants" in job:
         entry["variants"] = job["variants"]
+    if "executable_assets" in job:
+        entry["executable_assets"] = job["executable_assets"]
     return entry
 
 def copy_pin(source, target, pin):
@@ -933,6 +946,8 @@ def import_job(job, attempt):
         transport = ["local", str(plain(path(job["archive"]), "file"))]
     if "manifest" in job:
         transport = ["--manifest", str(plain(path(job["manifest"]), "file")), *transport]
+    if "executable_assets" in job:
+        transport = ["--mode-selection", str(attempt / "inputs.json"), *transport]
     stage = attempt / "transport"
     plain(stage)
     stage.mkdir(mode=0o700)
@@ -1416,6 +1431,9 @@ try:
                 require(entry["manifest_sha256"] == job["manifest_sha256"], "completed import differs from the plan pin", 2)
             require(("variants" in entry) == ("variants" in job) and entry.get("variants") == job.get("variants"),
                     "completed build compiler selection changed", 2)
+            require(("executable_assets" in entry) == ("executable_assets" in job) and
+                    entry.get("executable_assets") == job.get("executable_assets"),
+                    "completed build executable selection changed", 2)
             try:
                 completion_guard = (imported_completion_guard(job, entry, destination / "build-manifest.json")
                                     if record["complete"] is None and record["attempts"][-1].get("supervised") is True else None)

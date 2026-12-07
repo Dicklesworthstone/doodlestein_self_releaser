@@ -56,7 +56,9 @@ _rb_plan() {
             (if has("required_assets") then (.required_assets|assets) and
                 ([.required_assets[]|select(.target!="additional")|.target]|unique|sort)==(.required_targets|sort) else true end) and
             (.builds|type=="array" and length>0 and length<=100 and all(.[];
-                type=="object" and (del(.variants)|keys)==["artifacts_dir","id","manifest","manifest_sha256","targets"] and
+                type=="object" and (del(.variants,.executable_assets)|keys)==["artifacts_dir","id","manifest","manifest_sha256","targets"] and
+                (if has("executable_assets") then (.executable_assets|type=="array" and
+                    all(.[];name) and (map(ascii_downcase)|unique|length)==length) else true end) and
                 (.id|name) and (.manifest|path) and (.artifacts_dir|path) and
                 (.manifest_sha256|hash) and (.targets|targets))) and
             ((.builds|map(.id)|unique|length)==(.builds|length)) and
@@ -74,7 +76,7 @@ _rb_plan() {
                 all(.builds[]; has("variants")|not) and
                 (([.builds[].targets[]]|sort)==(.required_targets|sort))
              end)
-        then .required_targets|=sort | .builds|= (map(.targets|=sort)|sort_by(.id)) |
+        then .required_targets|=sort | .builds|= (map(.targets|=sort | if has("executable_assets") then .executable_assets|=sort else . end)|sort_by(.id)) |
             (if has("required_variants") then
                 .required_variants|=sort_by(.target,.target_triple) |
                 .builds|=map(.variants|=sort_by(.target,.target_triple))
@@ -123,8 +125,8 @@ _rb_shard_manifest() {
     }
     repo=$(jq -r .repo "$plan") || return 1
     _slsa_manifest_statement "$manifest" "$repo" dsr:release-bundle > "$proof" || return $?
-    jq -e --slurpfile plan "$plan" --argjson input "$entry" '
-        . as $m | $plan[0] as $p |
+    jq -e --slurpfile plan "$plan" --slurpfile entries /dev/fd/3 '
+        $entries[0] as $input | . as $m | $plan[0] as $p |
         def matches_asset($required; $actual):
             ($required|{name,target,archive_format})==($actual|{name,target,archive_format}) and
             (if $required|has("target_triple") then $required.target_triple==$actual.target_triple else true end);
@@ -176,7 +178,41 @@ _rb_shard_manifest() {
         all(.artifacts[];
             (if has("build_purpose") then .build_purpose=="release" else true end) and
             (if has("publishable") then .publishable==true else true end))
-    ' "$manifest" >/dev/null || { _rb_log 'Shard source, purpose, targets, or required assets differ from the build set'; return 7; }
+    ' 3<<< "$entry" "$manifest" >/dev/null || { _rb_log 'Shard source, purpose, targets, or required assets differ from the build set'; return 7; }
+}
+
+# Observe execute permission bits on the manifest-selected regular files. A
+# build set with an explicit list binds both executable and nonexecutable assets.
+_rb_executable_assets() {
+    python3 -I - "$1" "$2" <<'PYMODE'
+import json
+from pathlib import Path
+import stat
+import sys
+
+root = Path(sys.argv[1])
+with open(sys.argv[2], encoding="utf-8") as manifest:
+    assets = json.load(manifest)["artifacts"]
+names = []
+for asset in assets:
+    name = asset["name"]
+    if name in (".", "..") or "/" in name or "\\" in name:
+        sys.exit("invalid release asset name")
+    mode = (root / name).lstat().st_mode
+    if not stat.S_ISREG(mode):
+        sys.exit("expected a regular release asset: " + name)
+    if mode & 0o111:
+        names.append(name)
+print(json.dumps(sorted(names), separators=(",", ":")))
+PYMODE
+}
+
+_rb_check_executable_assets() {
+    local expected observed
+    expected=$(jq -c '.executable_assets // null' <<< "$3") || return 1
+    [[ "$expected" != null ]] || return 0
+    observed=$(_rb_executable_assets "$1" "$2") || return 7
+    [[ "$observed" == "$expected" ]] || { _rb_log 'Release payload execute bits differ from the selected plan'; return 7; }
 }
 
 _rb_verify_shard() {
@@ -185,6 +221,7 @@ _rb_verify_shard() {
     _rb_shard_manifest "$dir/build-manifest.json" "$entry" "$plan" "$work/proof.json" || return $?
     _rb_exact_payloads "$dir/artifacts" "$dir/build-manifest.json" "$work/names" || return $?
     _slsa_release_assets "$work/proof.json" "$dir/artifacts" || return 7
+    _rb_check_executable_assets "$dir/artifacts" "$dir/build-manifest.json" "$entry"
 }
 
 # No hardlinks to mutable build output. Validate copied bytes before the atomic
@@ -207,7 +244,7 @@ _rb_import() {
         [[ -f "$root/$name" ]] || return 7
         cp -p -- "$root/$name" "$stage/artifacts/$name" || return 1
         # Never carry setuid/setgid bits from a build host into the bundle.
-        if [[ -x "$root/$name" ]]; then chmod 755 "$stage/artifacts/$name"; else chmod 644 "$stage/artifacts/$name"; fi || return 1
+        chmod a=rX,u+w "$stage/artifacts/$name" || return 1
     done < "$work/selected"
     _rb_verify_shard "$stage" "$entry" "$plan" "$work" || return $?
     [[ "$(_slsa_sha256 "$manifest")" == "$(jq -r .manifest_sha256 <<< "$entry")" ]] || return 7
@@ -254,13 +291,19 @@ _rb_aggregate_manifest() {
 }
 
 _rb_check_release() {
-    local output="$1" work="$2" repo
+    local output="$1" work="$2" inputs="$3" repo entry id
     _rb_path "$output/release" && [[ -d "$output/release" ]] || return 7
     cmp -s "$work/build-manifest.json" "$output/release/build-manifest.json" || return 7
     repo=$(jq -r .repo "$work/plan.json") || return 1
     _slsa_manifest_statement "$output/release/build-manifest.json" "$repo" dsr:release-bundle > "$work/proof.json" || return $?
     _rb_exact_payloads "$output/release/artifacts" "$output/release/build-manifest.json" "$work/names" || return $?
     _slsa_release_assets "$work/proof.json" "$output/release/artifacts" || return 7
+    jq -c '.builds[]|select(has("executable_assets"))' "$work/plan.json" > "$work/mode-entries" || return 1
+    while IFS= read -r entry; do
+        id=$(jq -r .id <<< "$entry") || return 1
+        [[ "$(_slsa_sha256 "$inputs/$id/build-manifest.json")" == "$(jq -r .manifest_sha256 <<< "$entry")" ]] || return 7
+        _rb_check_executable_assets "$output/release/artifacts" "$inputs/$id/build-manifest.json" "$entry" || return $?
+    done < "$work/mode-entries"
     [[ -f "$output/release/result.json" && ! -L "$output/release/result.json" ]] || return 7
     cmp -s "$work/result.json" "$output/release/result.json" || return 7
 }
@@ -379,18 +422,19 @@ release_bundle() (
                 cp -p -- "$output/inputs/$id/artifacts/$name" "$work/release/artifacts/$name" || return 1
             done < "$work/selected"
         done < "$work/entries"
-        _rb_check_release "$work" "$work" || return $?
+        _rb_check_release "$work" "$work" "$output/inputs" || return $?
         [[ "$(_slsa_sha256 "$state")" == "$expected" ]] || return 2
         mv -- "$work/release" "$output/release" || return 1
     fi
-    _rb_check_release "$output" "$work" || return $?
+    _rb_check_release "$output" "$work" "$output/inputs" || return $?
     cat "$output/release/result.json"
 )
 
 _rb_export_plan() {
-    local plan=$1 dry=$2 locator=$3 size=${4:-null}
-    jq -cn --argjson dry "$dry" --argjson size "$size" --argjson locator "$locator" --slurpfile plan "$plan" '
-        {dry_run:$dry,plan:($plan[0] | .builds |= map(del(.manifest,.artifacts_dir) + {driver:"import"} + $locator))} |
+    local plan=$1 dry=$2 locator=$3 size=${4:-null} modes=${5:-/dev/null}
+    jq -cn --argjson dry "$dry" --argjson size "$size" --argjson locator "$locator" --slurpfile plan "$plan" --slurpfile modes "$modes" '
+        {dry_run:$dry,plan:($plan[0] | .builds |= map(del(.manifest,.artifacts_dir) + {driver:"import"} + $locator +
+            (if ($modes|length)==1 then {executable_assets:$modes[0]} else {} end)))} |
         if $size!=null then .size_bytes=$size else . end'
 }
 
@@ -479,7 +523,8 @@ release_export_build() (
             --argjson detached "$detached" --arg manifest "${manifest##*/}" '
             {github_artifact:{run_id:$run,artifact_id:$id},archive_sha256:$pin} +
             (if $detached then {manifest:$manifest} else {} end)') || return 1
-        _rb_export_plan "$work/plan.json" "$dry" "$locator"
+        _rb_executable_assets "$work/shard/artifacts" "$work/shard/build-manifest.json" > "$work/executable-assets.json" || return 7
+        _rb_export_plan "$work/plan.json" "$dry" "$locator" null "$work/executable-assets.json"
         return $?
     fi
     jq -r '("build-manifest.json", (.artifacts[].name | "artifacts/"+.))' "$work/shard/build-manifest.json" |

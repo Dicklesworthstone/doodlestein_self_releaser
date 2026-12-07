@@ -9,6 +9,7 @@ if [[ "${1:-}" == --verify-export ]]; then verify_only=true; shift; fi
 stage=$1
 manifest_pin=$2
 manifest_source=''
+mode_selection=''
 umask 077
 
 # Snapshot the selected transport once. Only private, verified bytes are opened
@@ -16,6 +17,7 @@ umask 077
 if ! "$verify_only"; then
 archive_pin=$3
 shift 3
+if [[ "${1:-}" == --mode-selection ]]; then mode_selection=$2; shift 2; fi
 if [[ "${1:-}" == --manifest ]]; then manifest_source=$2; shift 2; fi
 python3 -I - "$stage" "$archive_pin" "$manifest_source" "$manifest_pin" "$@" <<'PY'
 import hashlib
@@ -138,7 +140,7 @@ PY
     packaging_list_members "$inner" zip >/dev/null
     shard="$inner"
 fi
-python3 -I - "$stage" "$manifest_pin" "$verify_only" "$shard" "$manifest_source" <<'PY'
+python3 -I - "$stage" "$manifest_pin" "$verify_only" "$shard" "$manifest_source" "$mode_selection" <<'PY'
 import contextlib
 import hashlib
 import json
@@ -183,6 +185,13 @@ def unpack(archive):
             raise ValueError("invalid or ambiguous shard artifact")
         folded.add(name.casefold())
         inventory[name] = (size, entry["sha256"])
+    executable = None
+    if sys.argv[6]:
+        with open(sys.argv[6], encoding="utf-8") as selection:
+            declared = json.load(selection, object_pairs_hook=unique)["job"]["executable_assets"]
+        if not isinstance(declared, list) or any(n not in inventory for n in declared) or len(set(declared)) != len(declared):
+            raise ValueError("executable assets must be distinct exact manifest members")
+        executable = set(declared)
     members = set(archive.namelist())
     if detached:
         prefix = ""
@@ -213,8 +222,9 @@ def unpack(archive):
                     dest.write(chunk)
         if digest.hexdigest() != pin:
             raise ValueError("archived payload differs from manifest: " + name)
-        if not verify_only and info.create_system == 3 and (info.external_attr >> 16) & 0o111:
-            target.chmod(0o700)
+        if not verify_only:
+            archived_exec = info.create_system == 3 and (info.external_attr >> 16) & 0o111
+            target.chmod(0o700 if (name in executable if executable is not None else archived_exec) else 0o600)
 
 
 try:

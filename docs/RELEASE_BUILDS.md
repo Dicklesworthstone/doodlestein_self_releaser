@@ -153,6 +153,15 @@ still contribute to the release. Transport and payload admission also run on
 the downloaded bytes. Dry-run and verified checkpoint reuse require no GitHub
 request. A missing or expired artifact leaves the job incomplete.
 
+Actions export plans record `executable_assets`, the sorted names of producer files
+with execute permission. Hosted uploads commonly store every file as mode 0644.
+The receiver restores execute permission only on these exact manifest assets
+and clears it on the other selected assets. An empty list selects no executables.
+The coordinator verifies the selection again when reusing a shard or a collected
+release. Older plans without the list preserve the mode bits recorded in the ZIP.
+Uploading the ZIP created by `dsr release export-build --output` also preserves
+its internal Unix modes when GitHub wraps it in another ZIP.
+
 If a producer uploads the single ZIP written by `dsr release export-build` with `actions/upload-artifact`, GitHub can wrap that file in its own ZIP. Supply the Actions artifact ID, run ID and the digest of the outer download as above. Keep the exported plan's `manifest_sha256`. The importer accepts one regular ZIP file at the root of the delivery and applies the archive checks to both layers before admitting the manifest and its payloads. The same layout works for a downloaded delivery selected by `archive` and its outer SHA-256.
 
 The same retained-candidate recovery works for Actions artifacts. Once the

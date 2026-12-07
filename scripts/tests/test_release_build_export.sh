@@ -44,14 +44,55 @@ actions_export() {
         --artifacts "$producer/artifacts" "$@"
 }
 actions_selection=(--github-run-id 91 --github-artifact-id 57 --github-artifact-sha256 "$(_slsa_sha256 "$zip")")
+chmod 644 "$producer/artifacts/tool-1.2.3-linux" || exit 1
 run_code 'emit a GitHub Actions import plan for a completed producer' 0 actions_export "${actions_selection[@]}"
 assert 'Actions plan preserves the verified manifest, source and payload contracts' jq -e \
     --slurpfile local "$WORK/plan.json" --arg pin "$(_slsa_sha256 "$zip")" '
-    .details.plan==($local[0]|.builds[0] |= (del(.archive) + {github_artifact:{run_id:91,artifact_id:57}})) and
+    .details.plan==($local[0]|.builds[0] |= (del(.archive) + {github_artifact:{run_id:91,artifact_id:57},executable_assets:["tool-linux"]})) and
     .details.plan.builds[0].archive_sha256==$pin and (.details|has("size_bytes")|not)' "$WORK/result.json"
 jq -e '.details.plan' "$WORK/result.json" > "$WORK/actions-exported.json" || exit 1
 run_code 'the coordinator accepts the emitted Actions plan before fetching it' 0 "$ROOT/dsr" --json release build-plan \
     --plan "$WORK/actions-exported.json" --output-dir "$WORK/actions-preview" --dry-run
+# Hosted uploads can flatten executable bits. The producer list selects the
+# complete mode policy even if a transfer records the opposite for both files.
+python3 -I - "$producer" "$WORK/modes.zip" <<'PYZIP' || exit 1
+from pathlib import Path
+import sys
+import zipfile
+producer = Path(sys.argv[1])
+with zipfile.ZipFile(sys.argv[2], "w") as out:
+    out.write(producer / "manifest.json", "build-manifest.json")
+    for name, mode in (("tool-linux", 0o644), ("tool-1.2.3-linux", 0o755)):
+        member = zipfile.ZipInfo(name)
+        member.create_system = 3
+        member.external_attr = mode << 16
+        out.writestr(member, (producer / "artifacts" / name).read_bytes())
+PYZIP
+jq --arg file "$WORK/modes.zip" --arg pin "$(_slsa_sha256 "$WORK/modes.zip")" \
+    '.builds[0] |= (del(.github_artifact) + {archive:$file, archive_sha256:$pin})' \
+    "$WORK/actions-exported.json" > "$WORK/modes-plan.json" || exit 1
+modes_run() { "$ROOT/dsr" --json release build-plan --plan "$1" --output-dir "$2"; }
+run_code 'modes survive a transport with inverted Unix permissions' 0 modes_run "$WORK/modes-plan.json" "$WORK/modes-run"
+assert 'collector restores permission on the selected executable' test -x "$WORK/modes-run/bundle/release/artifacts/tool-linux"
+assert 'collector clears permission on selected data' test ! -x "$WORK/modes-run/bundle/release/artifacts/tool-1.2.3-linux"
+cp "$WORK/modes-run/state.json" "$WORK/observed-state" || exit 1
+jq 'del(.jobs.linux.complete.executable_assets)' "$WORK/observed-state" > "$WORK/modes-run/state.json" || exit 1
+run_code 'retained state cannot silently drop the selected modes' 2 modes_run "$WORK/modes-plan.json" "$WORK/modes-run"
+cp "$WORK/observed-state" "$WORK/modes-run/state.json" || exit 1
+for name in completed/linux bundle/inputs/linux bundle/release; do
+    chmod 755 "$WORK/modes-run/$name/artifacts/tool-1.2.3-linux" || exit 1
+    run_code "changed mode blocks reuse of $name" 7 modes_run "$WORK/modes-plan.json" "$WORK/modes-run"
+    chmod 644 "$WORK/modes-run/$name/artifacts/tool-1.2.3-linux" || exit 1
+done
+for selection in '["tool-linux","Tool-Linux"]' '["another"]' '[]'; do
+    jq --argjson modes "$selection" '.builds[0].executable_assets=$modes' "$WORK/modes-plan.json" > "$WORK/mode-selection.json" || exit 1
+    case "$selection" in
+        *Tool-Linux*) rc=4; kind=duplicate ;; *another*) rc=1; kind=unknown ;; *) rc=0; kind=none ;;
+    esac
+    run_code "admit only exact manifest mode names ($kind)" "$rc" modes_run "$WORK/mode-selection.json" "$WORK/mode-$kind"
+done
+assert 'an explicitly empty selection clears all execute bits' test ! -x "$WORK/mode-none/bundle/release/artifacts/tool-linux"
+chmod 755 "$producer/artifacts/tool-1.2.3-linux" || exit 1
 run_code 'mixing a local destination with Actions selection is refused' 4 actions_export \
     "${actions_selection[@]}" --output "$WORK/conflict.zip"
 run_code 'incomplete Actions selection is refused' 4 actions_export --github-run-id 91 --github-artifact-id 57
