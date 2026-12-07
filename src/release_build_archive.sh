@@ -104,9 +104,33 @@ except (OSError, ValueError, TypeError, KeyError) as exc:
 PY
 fi
 
-# Reuse the common ZIP central-directory, path, file-type, and expansion limits.
-packaging_list_members "$stage/transport.zip" zip >/dev/null
-python3 -I - "$stage" "$manifest_pin" "$verify_only" <<'PY'
+# A CI upload of an exported shard may wrap that single file in a second ZIP.
+# Validate each directory before opening it with ZipFile. Keep the outer
+# transport unchanged for checkpoint recovery, and unwrap at most one layer.
+shard="$stage/transport.zip"
+single_member=$(packaging_list_members "$shard" zip | awk 'NR == 1 { member = $0 } END { if (NR == 1) print member }')
+if [[ "$verify_only" == false && "$single_member" == *.zip && "$single_member" != */* ]]; then
+    inner=$(mktemp "$stage/.exported-shard.XXXXXXXX")
+    trap 'rm -f -- "$inner"' EXIT
+    python3 -I - "$shard" "$single_member" > "$inner" <<'PY'
+import shutil
+import sys
+import zipfile
+
+try:
+    with zipfile.ZipFile(sys.argv[1]) as outer:
+        entry = outer.getinfo(sys.argv[2])
+        if not 0 < entry.file_size <= 8 * 1024**3:
+            raise ValueError("wrapped shard exceeds the transport size limit")
+        with outer.open(entry) as source:
+            shutil.copyfileobj(source, sys.stdout.buffer, 1024 * 1024)
+except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as exc:
+    sys.exit(str(exc))
+PY
+    packaging_list_members "$inner" zip >/dev/null
+    shard="$inner"
+fi
+python3 -I - "$stage" "$manifest_pin" "$verify_only" "$shard" <<'PY'
 import hashlib
 import json
 from pathlib import Path
@@ -174,7 +198,7 @@ def unpack(archive):
 
 
 try:
-    with zipfile.ZipFile(stage / "transport.zip") as archive:
+    with zipfile.ZipFile(sys.argv[4]) as archive:
         unpack(archive)
 except (OSError, ValueError, TypeError, KeyError, RuntimeError, zipfile.BadZipFile) as exc:
     sys.exit(str(exc))

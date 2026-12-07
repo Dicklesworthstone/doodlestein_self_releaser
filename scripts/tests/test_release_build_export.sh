@@ -38,6 +38,55 @@ assert 'receiver retained the original manifest bytes' cmp -s "$producer/manifes
 assert 'imported binary is executable' test -x "$WORK/consumer/completed/linux/artifacts/tool-linux"
 assert 'receiver retained identical payload bytes' cmp -s "$producer/artifacts/tool-linux" "$WORK/consumer/completed/linux/artifacts/tool-linux"
 
+# actions/upload-artifact can wrap an already exported shard in its own ZIP.
+python3 -I - "$WORK" "$zip" <<'PY' || exit 1
+from pathlib import Path
+import sys
+import zipfile
+
+work, shard = map(Path, sys.argv[1:])
+def wrap(name, source, member="release shard.zip", extra=False):
+    with zipfile.ZipFile(work / name, "w", zipfile.ZIP_DEFLATED) as out:
+        out.write(source, member)
+        if extra:
+            out.writestr("unreviewed.txt", b"extra")
+
+wrap("wrapped.zip", shard)
+wrap("too-deep.zip", work / "wrapped.zip")
+wrap("extra.zip", shard, extra=True)
+wrap("subdirectory.zip", shard, "nested/shard.zip")
+with zipfile.ZipFile(work / "unsafe-inner.zip", "w") as inner:
+    inner.writestr("../escape", b"x")
+wrap("unsafe.zip", work / "unsafe-inner.zip")
+PY
+wrapped_plan() {
+    jq --arg archive "$WORK/$1.zip" --arg hash "$(_slsa_sha256 "$WORK/$1.zip")" \
+        '.builds[0] += {archive:$archive, archive_sha256:$hash}' "$WORK/plan.json" > "$WORK/$1-plan.json"
+}
+wrapped_plan wrapped || exit 1
+run_code 'import an uploaded export with its outer digest and original manifest pin' 0 "$ROOT/dsr" --json release build-plan \
+    --plan "$WORK/wrapped-plan.json" --output-dir "$WORK/wrapped-run"
+assert 'wrapped transfer preserves the manifest' cmp -s "$producer/manifest.json" \
+    "$WORK/wrapped-run/completed/linux/build-manifest.json"
+assert 'wrapped executable matches the producer' cmp -s "$producer/artifacts/tool-linux" \
+    "$WORK/wrapped-run/completed/linux/artifacts/tool-linux"
+assert 'wrapped executable retains its mode' test -x "$WORK/wrapped-run/completed/linux/artifacts/tool-linux"
+for field in archive_sha256 manifest_sha256; do
+    jq --arg field "$field" '.builds[0][$field]=("f"*64)' "$WORK/wrapped-plan.json" > "$WORK/bad-pin.json" || exit 1
+    run_code "wrapped imports enforce the selected $field" 1 "$ROOT/dsr" --json release build-plan \
+        --plan "$WORK/bad-pin.json" --output-dir "$WORK/bad-$field"
+    assert "a mismatching $field withholds the wrapped shard" test ! -e "$WORK/bad-$field/completed/linux"
+done
+mv "$WORK/wrapped.zip" "$WORK/offline.zip" || exit 1
+run_code 'resume wrapped import after the delivery goes offline' 0 "$ROOT/dsr" --json release build-plan \
+    --plan "$WORK/wrapped-plan.json" --output-dir "$WORK/wrapped-run"
+for bad in too-deep extra subdirectory unsafe; do
+    wrapped_plan "$bad" || exit 1
+    run_code "reject unsupported or unsafe wrapper: $bad" 1 "$ROOT/dsr" --json release build-plan \
+        --plan "$WORK/$bad-plan.json" --output-dir "$WORK/$bad-run"
+    assert "$bad did not publish a shard" test ! -e "$WORK/$bad-run/completed/linux"
+done
+
 # Only the ZIP and the emitted plan cross the producer/receiver boundary.
 mkdir -p "$WORK/shipping" "$WORK/received"
 run_code 'export a relocatable build' 0 export_cli "$WORK/shipping/tool shard.zip" --portable

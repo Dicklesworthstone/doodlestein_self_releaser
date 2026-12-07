@@ -124,6 +124,8 @@ still contribute to the release. Transport and payload admission also run on
 the downloaded bytes. Dry-run and verified checkpoint reuse require no GitHub
 request. A missing or expired artifact leaves the job incomplete.
 
+If a producer uploads the single ZIP written by `dsr release export-build` with `actions/upload-artifact`, GitHub can wrap that file in its own ZIP. Supply the Actions artifact ID, run ID and the digest of the outer download as above. Keep the exported plan's `manifest_sha256`. The importer accepts one regular ZIP file at the root of the delivery and applies the archive checks to both layers before admitting the manifest and its payloads. The same layout works for a downloaded delivery selected by `archive` and its outer SHA-256.
+
 The same retained-candidate recovery works for Actions artifacts. Once the
 transfer and manifest selection have completed, retrying failed or interrupted
 collection needs neither another metadata request nor another ZIP download.
