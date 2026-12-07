@@ -392,7 +392,7 @@ release_bundle() (
 release_export_build() (
     set -o pipefail
     umask 077
-    local repo='' id='' manifest='' artifacts='' output='' dry=${DRY_RUN:-false}
+    local repo='' id='' manifest='' artifacts='' output='' dry=${DRY_RUN:-false} portable=false
     local work parent hash size archive_hash entry rc=0 opt
     local -A seen=()
     while (($#)); do
@@ -407,6 +407,7 @@ release_export_build() (
                     --artifacts) artifacts=$2 ;; --output) output=$2 ;;
                 esac
                 shift 2 ;;
+            --portable) portable=true; shift ;;
             -n|--dry-run) dry=true; shift ;;
             *) _rb_log "Unknown export option: $1"; return 4 ;;
         esac
@@ -493,7 +494,10 @@ except OSError as exc:
     print("Unable to publish export: " + str(exc), file=sys.stderr)
     sys.exit(1)
 PY
-    jq -cn --argjson dry "$dry" --argjson size "$size" --arg output "$output" --arg pin "$archive_hash" \
+    # Anchor a portable filename to its own plan before combining producers.
+    local archive_path="$output"
+    if [[ "$portable" == true ]]; then archive_path=${output##*/}; fi
+    jq -cn --argjson dry "$dry" --argjson size "$size" --arg output "$archive_path" --arg pin "$archive_hash" \
         --slurpfile plan "$work/plan.json" '
         {dry_run:$dry,size_bytes:$size,plan:($plan[0] |
           .builds |= map(del(.manifest,.artifacts_dir) + {driver:"import",archive:$output,archive_sha256:$pin}))}'

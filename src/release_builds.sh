@@ -209,7 +209,7 @@ def xwin_assets(job):
                     "target": job["targets"][0], "archive_format": "binary"} for binary in binaries],
                   key=lambda a: a["name"])
 
-def validate(value):
+def validate(value, plan_dir=None):
     required = {"schema_version", "repo", "tool", "tag", "source_sha", "required_targets", "builds"}
     require(isinstance(value, dict) and required <= set(value) <= required | {"required_assets", "required_variants"} and type(value["schema_version"]) is int and
             value["schema_version"] == 1, "invalid build-plan schema", 4)
@@ -314,6 +314,11 @@ def validate(value):
             else:
                 require(sha(job.get("archive_sha256")), "archive import requires a transport SHA-256", 4)
                 if fields == {"archive", "archive_sha256", "manifest_sha256"}:
+                    archive = job["archive"]
+                    if isinstance(archive, str) and "/" not in archive:
+                        require(plan_dir is not None and archive not in ("", ".", ".."),
+                                "portable archive must name a file beside its plan", 4)
+                        job["archive"] = str(plan_dir / archive)
                     path(job["archive"])
                 else:
                     source = job.get("github_artifact")
@@ -344,11 +349,13 @@ def validate(value):
 
 def read_plans(primary, additions):
     require(len(additions) < 32, "expected at most 32 build plans", 4)
-    plan = validate(load(path(primary)))
+    primary = path(primary)
+    plan = validate(load(primary), primary.parent)
     if not additions:
         return plan
     for filename in additions:
-        part = validate(load(path(filename)))
+        filename = path(filename)
+        part = validate(load(filename), filename.parent)
         for field in ("repo", "tool", "tag", "source_sha"):
             require(part[field] == plan[field], "build plans disagree on " + field, 4)
         for field in ("required_assets", "required_variants"):

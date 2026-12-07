@@ -38,6 +38,22 @@ assert 'receiver retained the original manifest bytes' cmp -s "$producer/manifes
 assert 'imported binary is executable' test -x "$WORK/consumer/completed/linux/artifacts/tool-linux"
 assert 'receiver retained identical payload bytes' cmp -s "$producer/artifacts/tool-linux" "$WORK/consumer/completed/linux/artifacts/tool-linux"
 
+# Only the ZIP and the emitted plan cross the producer/receiver boundary.
+mkdir -p "$WORK/shipping" "$WORK/received"
+run_code 'export a relocatable build' 0 export_cli "$WORK/shipping/tool shard.zip" --portable
+jq -e '.details.plan' "$WORK/result.json" > "$WORK/received/plan.json" || exit 1
+assert 'portable plan contains only the archive filename' jq -e \
+    '.builds[0].archive=="tool shard.zip"' "$WORK/received/plan.json"
+mv "$WORK/shipping/tool shard.zip" "$WORK/received/tool shard.zip" || exit 1
+run_code 'consume the unedited plan after moving its archive' 0 "$ROOT/dsr" --json release build-plan \
+    --plan "$WORK/received/plan.json" --output-dir "$WORK/portable-build"
+assert 'relocated payload matches the original' cmp -s "$producer/artifacts/tool-linux" \
+    "$WORK/portable-build/completed/linux/artifacts/tool-linux"
+jq '.builds[0].archive="../linux.zip"' "$WORK/received/plan.json" > "$WORK/received/escape.json"
+run_code 'reject relative archive traversal before creating state' 4 "$ROOT/dsr" --json release build-plan \
+    --plan "$WORK/received/escape.json" --output-dir "$WORK/escape"
+assert 'invalid locator creates no state' test ! -e "$WORK/escape"
+
 # Exercise the same Python descriptor locks and shasum path used by a Mac
 # without GNU coreutils or util-linux, including the final bundle collector.
 mkdir "$WORK/portable-bin" || exit 1
@@ -89,8 +105,11 @@ run_code 'both public exports compose into one same-platform release' 0 "$ROOT/d
 assert 'aggregate retains both verified ABI contracts and both successes' jq -e --slurpfile plan "$WORK/abis.json" '
     .summary.success==2 and .required_variants==$plan[0].required_variants and
     .required_assets==$plan[0].required_assets' "$WORK/abi-consumer/bundle/release/build-manifest.json"
-run_code 'independently exported plans execute without editing their JSON' 0 "$ROOT/dsr" --json release build-plan \
-    --plan "$WORK/musl/plan.json" --add-plan "$WORK/gnu/plan.json" --output-dir "$WORK/joined"
+for abi in gnu musl; do
+    jq '.builds[0].archive="build.zip"' "$WORK/$abi/plan.json" > "$WORK/$abi/portable.json" || exit 1
+done
+run_code 'each portable plan resolves the same ZIP name in its own directory' 0 "$ROOT/dsr" --json release build-plan \
+    --plan "$WORK/musl/portable.json" --add-plan "$WORK/gnu/portable.json" --output-dir "$WORK/joined"
 assert 'composed plan is identical to the reviewed hand-written matrix' cmp -s \
     "$WORK/abi-consumer/plan.json" "$WORK/joined/plan.json"
 run_code 'reversed input order resumes the same completed release' 0 "$ROOT/dsr" --json release build-plan \

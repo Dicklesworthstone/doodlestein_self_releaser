@@ -38,7 +38,13 @@ imported. The plan includes hashes of both the original manifest and the exact Z
 Use `--dry-run` to calculate the same pins without publishing a ZIP. Repeating
 an export reuses an identical file. A different existing file returns exit 2.
 
-On the receiving host, review the pins, set `.builds[0].archive` to the local
+For transfer between hosts, add `--portable` when exporting. Save the emitted
+plan next to the ZIP and copy both to the receiving host. The coordinator
+resolves the ZIP filename relative to that individual plan, including when
+combining producers with `--add-plan`. It verifies both digest pins after transfer.
+Keep the files in that location when resuming the same build session.
+
+For exports using an absolute path, review the pins, set `.builds[0].archive` to the local
 absolute ZIP path, and run `dsr release build-plan --plan linux-plan.json
 --output-dir /srv/builds/release`. Exports retain the producer's explicit asset
 and variant contracts. When native or pinned xwin receipts identify the exact
