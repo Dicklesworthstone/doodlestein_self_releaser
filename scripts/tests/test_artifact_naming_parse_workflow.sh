@@ -286,6 +286,64 @@ test_upload_artifact_multiple() {
     assert_contains "$result" 'multitool-darwin-arm64' "Found Darwin upload pattern"
 }
 
+test_release_payload_names() {
+    skip_if_no_yq || return 0
+    local dir result
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/dsr-workflow-paths.XXXXXXXX") || return 1
+    cat > "$dir/release.yml" <<'YAML'
+jobs:
+  build:
+    steps:
+      - uses: actions/upload-artifact@v4
+        with:
+          name: transport-${{ env.VERSION }}-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: |
+            dist/staged-${{ matrix.target }}.tar.gz
+            !dist/excluded-${{ matrix.target }}.tar.gz
+            dist/checksums-${{ matrix.target }}.sha256
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            out/released-${{ matrix.target }}.tar.gz
+            out/SHA256SUMS
+YAML
+    # Exercise the config-aware public naming API with actual YAML. The
+    # source fixture defines only the workflow location, as a registry would.
+    result=$(
+        config_get_tool_field() { if [[ "$2" == workflow ]]; then echo release.yml; fi; }
+        config_get_artifact_naming() { :; }
+        config_get_install_script_path() { :; }
+        config_get_install_script_compat() { :; }
+        config_get_arch_alias() { :; }
+        config_get_target_triple() { :; }
+        DSR_CONFIG_DIR="$dir/config" DSR_REPOS_FILE="$dir/no-registry" \
+            artifact_naming_generate_dual_for_tool demo v1 linux amd64 tar.gz "$dir"
+    )
+    assert_eq 'released-x86_64-unknown-linux-gnu.tar.gz' "$(jq -r '.versioned' <<< "$result")" \
+        "Published archive path outranks richer transport label and staged archive"
+    cat > "$dir/glob.yml" <<'YAML'
+jobs:
+  build:
+    steps:
+      - uses: actions/upload-artifact@v4
+        with:
+          name: transport-${{ env.VERSION }}-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: |
+            !dist/ignored-${{ matrix.target }}.zip
+            dist/SHA256SUMS
+            dist/unpublished-${{ matrix.target }}.tar.gz
+            dist/payload-${{ matrix.target }}.zip
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+YAML
+    result=$(artifact_naming_parse_workflow "$dir/glob.yml" release-patterns)
+    assert_eq '["payload-${target_triple}"]' "$(jq -c . <<< "$result")" \
+        "Globbed publication resolves the staged archive and ignores exclusion and checksum entries"
+    rm -f -- "$dir/release.yml" "$dir/glob.yml"
+    rmdir -- "$dir"
+}
+
 # =============================================================================
 # TEST: SOFTPROPS/ACTION-GH-RELEASE
 # =============================================================================
@@ -572,6 +630,7 @@ main() {
     phase_tests=$TEST_COUNT
     test_upload_artifact_basic
     test_upload_artifact_multiple
+    test_release_payload_names
     end_phase "pass" $((TEST_COUNT - phase_tests))
 
     # Phase 2: Softprops/action-gh-release

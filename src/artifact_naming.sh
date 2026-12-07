@@ -304,12 +304,14 @@ artifact_naming_parse_install_script() {
 }
 
 # Parse workflow file and extract artifact names
-# Args: workflow_path
+# Args: workflow_path [release-patterns]
 # Output: JSON array of normalized patterns (stdout)
 # Exit: 0 on success, 1 on error
 artifact_naming_parse_workflow() {
     local workflow_path="$1"
-    local patterns=()
+    local mode="${2:-all}"
+    local -a patterns=() published=() staged=() fallback=() release_inputs=()
+    local name normalized
 
     if [[ ! -f "$workflow_path" ]]; then
         _an_log_debug "Workflow not found: $workflow_path"
@@ -326,9 +328,6 @@ artifact_naming_parse_workflow() {
         return 1
     fi
 
-    local content
-    content=$(cat "$workflow_path")
-
     # Pattern 1: actions/upload-artifact with name field
     local upload_names
     upload_names=$(yq -r '
@@ -337,38 +336,67 @@ artifact_naming_parse_workflow() {
 
     while IFS= read -r name; do
         if [[ -n "$name" ]]; then
-            local normalized
             normalized=$(_an_normalize_pattern "$name")
             patterns+=("$normalized")
+            fallback+=("$normalized")
             _an_log_debug "Found upload-artifact name: $normalized"
         fi
     done <<< "$upload_names"
 
-    # Pattern 2: softprops/action-gh-release files field
-    local release_files
-    release_files=$(yq -r '
-        .jobs[].steps[] | select(has("uses")) | select(.uses | test("action-gh-release")) | .with.files
-    ' "$workflow_path" 2>/dev/null | grep -v '^$' | grep -v '^null$' || true)
-
-    while IFS= read -r file; do
-        if [[ -n "$file" && "$file" != "null" ]]; then
-            # Handle multiline files field
-            while IFS= read -r line; do
-                line=$(echo "$line" | xargs)  # trim whitespace
-                if [[ -n "$line" && "$line" != "|" ]]; then
-                    local normalized
-                    normalized=$(_an_normalize_pattern "$line")
-                    # Extract just the filename pattern
-                    normalized="${normalized##*/}"
-                    normalized="${normalized%.tar.gz}"
-                    normalized="${normalized%.tar.xz}"
-                    normalized="${normalized%.zip}"
-                    patterns+=("$normalized")
-                    _an_log_debug "Found gh-release file: $normalized"
-                fi
-            done <<< "$file"
+    # Inspect the release inputs and the files inside workflow artifacts.
+    local source files line basename selector selected
+    for source in published staged; do
+        if [[ "$source" == published ]]; then
+            files=$(yq -r '.jobs[].steps[] | select(has("uses")) |
+                select(.uses | test("action-gh-release")) | .with.files' "$workflow_path" 2>/dev/null) || files=""
+        else
+            files=$(yq -r '.jobs[].steps[] | select(has("uses")) |
+                select(.uses | test("upload-artifact")) | .with.path' "$workflow_path" 2>/dev/null) || files=""
         fi
-    done <<< "$release_files"
+        while IFS= read -r line; do
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line%"${line##*[![:space:]]}"}"
+            [[ -n "$line" && "$line" != null && "$line" != '!'* ]] || continue
+            basename=$(_an_normalize_pattern "${line##*/}")
+            if [[ "$source" == published ]]; then
+                release_inputs+=("$basename")
+            elif (( ${#release_inputs[@]} )); then
+                # Workflow transport can also carry test reports and debug
+                # packages. Only infer a staged name admitted by the release
+                # step's basename selection, even after a directory move.
+                selected=false
+                for selector in "${release_inputs[@]}"; do
+                    if [[ "$basename" == $selector ]]; then selected=true; break; fi
+                done
+                "$selected" || continue
+            fi
+            case "$basename" in
+                *.tar.gz|*.tar.xz) normalized="${basename%.tar.*}" ;;
+                *.tgz|*.zip) normalized="${basename%.*}" ;;
+                *)
+                    [[ "$source" == published ]] || continue
+                    patterns+=("$basename")
+                    # Standalone binaries may be extensionless or carry .exe.
+                    # Auxiliary files are useful for inspection only.
+                    case "${basename,,}" in
+                        *.exe) ;;
+                        *.*|checksums|sha1sums|sha256sums|sha512sums|md5sums) continue ;;
+                    esac
+                    normalized="$basename"
+                    ;;
+            esac
+            patterns+=("$normalized")
+            _an_resolvable_pattern "$normalized" || continue
+            if [[ "$source" == published ]]; then fallback+=("$normalized"); fi
+            # The same discovered pattern is rendered for every platform. A
+            # literal per-platform filename cannot describe the other builds.
+            case "$normalized" in
+                *'${target}'*|*'${target_triple}'*) ;;
+                *) [[ "$normalized" == *'${os}'* && "$normalized" == *'${arch}'* ]] || continue ;;
+            esac
+            if [[ "$source" == published ]]; then published+=("$normalized"); else staged+=("$normalized"); fi
+        done <<< "$files"
+    done
 
     # Pattern 3: gh release upload in run steps
     local run_steps
@@ -377,15 +405,24 @@ artifact_naming_parse_workflow() {
     while IFS= read -r line; do
         if [[ "$line" =~ gh\ release\ upload.*([a-zA-Z0-9_-]+(\$\{\{[^}]+\}\}|[.-])+\.(tar\.gz|tar\.xz|zip)) ]]; then
             local match="${BASH_REMATCH[1]}"
-            local normalized
             normalized=$(_an_normalize_pattern "$match")
             normalized="${normalized%.tar.gz}"
             normalized="${normalized%.tar.xz}"
             normalized="${normalized%.zip}"
             patterns+=("$normalized")
+            fallback+=("$normalized")
             _an_log_debug "Found gh release upload: $normalized"
         fi
     done <<< "$run_steps"
+
+    # Release inputs own their filenames. A staged archive is stronger
+    # evidence than its transport label when the release step uses a glob.
+    if [[ "$mode" == release-patterns ]]; then
+        if (( ${#published[@]} )); then patterns=("${published[@]}")
+        elif (( ${#staged[@]} )); then patterns=("${staged[@]}")
+        else patterns=("${fallback[@]}")
+        fi
+    fi
 
     # Deduplicate and output as JSON array
     local unique_patterns
@@ -726,7 +763,7 @@ artifact_naming_get_versioned_pattern() {
             local patterns_json
             # Parsers can emit a fallback value on failure. Do not concatenate
             # that output with another JSON document ("[]\n[]").
-            if ! patterns_json=$(artifact_naming_parse_workflow "$full_path" 2>/dev/null); then
+            if ! patterns_json=$(artifact_naming_parse_workflow "$full_path" release-patterns 2>/dev/null); then
                 patterns_json='[]'
             fi
             local chosen
