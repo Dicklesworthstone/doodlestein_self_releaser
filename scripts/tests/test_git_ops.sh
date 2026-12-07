@@ -579,6 +579,182 @@ sys.exit(bool(failures))
 PY
 }
 
+# Incomplete root repositories must choose the explicitly configured transport
+# before creating a private copy, including ordinary Git traversal caches.
+test_incomplete_root_sources() {
+  python3 - "$SRC_DIR" "${DSR_TEST_GIT_OPS_MODULE:-$SRC_DIR/git_ops.sh}" <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+modules, module = map(Path, sys.argv[1:])
+work = Path(tempfile.mkdtemp(prefix='dsr-root-closure-'))
+print('Retained root closure evidence: ' + str(work), flush=True)
+real_git = shutil.which('git')
+checks = failures = 0
+
+def check(label, valid):
+    global checks, failures
+    checks += 1
+    failures += not valid
+    print(('PASS: ' if valid else 'FAIL: ') + label, flush=True)
+
+def git(root, *args):
+    environment = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+    environment.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_LAZY_FETCH='1')
+    return subprocess.check_output([real_git, '-c', 'user.name=DSR Fixture',
+        '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+        '-c', 'core.hooksPath=/dev/null', '-C', str(root), *args],
+        env=environment, stderr=subprocess.PIPE).decode().strip()
+
+remote = work / 'remote'
+remote.mkdir()
+git(remote, 'init', '-q', '-b', 'main')
+(remote / 'payload').write_text('original ancestor\n')
+git(remote, 'add', 'payload')
+git(remote, 'commit', '-qm', 'ancestor')
+ancestor = git(remote, 'rev-parse', 'HEAD')
+historical_blob = git(remote, 'rev-parse', 'HEAD:payload')
+(remote / 'payload').write_text('selected release\n')
+git(remote, 'add', 'payload')
+git(remote, 'commit', '-qm', 'release')
+sha = git(remote, 'rev-parse', 'HEAD')
+blob = git(remote, 'rev-parse', 'HEAD:payload')
+tree = git(remote, 'rev-parse', 'HEAD^{tree}')
+git(remote, 'tag', '-a', 'v1.2.3', '-m', 'release')
+(remote / 'payload').write_text('unrelated later work\n')
+git(remote, 'add', 'payload')
+git(remote, 'commit', '-qm', 'later')
+future_blob = git(remote, 'rev-parse', 'HEAD:payload')
+git(remote, 'config', 'uploadpack.allowFilter', 'true')
+
+adapter = work / 'bin'
+adapter.mkdir()
+(adapter / 'git').write_text('''#!/usr/bin/env python3
+import json, os, signal, sys
+args = sys.argv[1:]
+if 'rev-list' in args:
+    with open(os.environ['DSR_CLOSURE_PROBE_LOG'], 'a') as stream:
+        stream.write(json.dumps({'disabled': 'protocol.allow=never' in args and
+            'core.commitGraph=false' in args and os.environ.get('GIT_NO_LAZY_FETCH') == '1' and
+            os.environ.get('GIT_GRAFT_FILE') == os.devnull}) + '\\n')
+    if os.environ.get('DSR_CLOSURE_SIGNAL') == '1':
+        os.kill(os.getpid(), signal.SIGTERM)
+if 'fetch' in args:
+    urls = [value for value in args if value.startswith('https://')]
+    if urls != ['https://github.com/owner/tool.git']:
+        sys.exit(77)
+    with open(os.environ['DSR_CLOSURE_FETCH_LOG'], 'a') as stream:
+        stream.write(json.dumps({'url': urls[0], 'ref': args[-1]}) + '\\n')
+    args[args.index(urls[0])] = os.environ['DSR_CLOSURE_REMOTE']
+    args = ['-c', 'protocol.file.allow=always', *args]
+os.execv(os.environ['DSR_CLOSURE_GIT'], [os.environ['DSR_CLOSURE_GIT'], *args])
+''')
+(adapter / 'git').chmod(0o755)
+
+def capture(root):
+    return {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in root.rglob('*') if path.is_file()}
+
+def fixture(mode):
+    root = work / mode
+    if mode == 'promisor':
+        git(work, 'clone', '-q', '--filter=blob:none', '--no-checkout', remote.as_uri(), str(root))
+    else:
+        git(work, 'clone', '-q', '--no-hardlinks', str(remote), str(root))
+    if mode == 'commit-graph':
+        git(root, 'commit-graph', 'write', '--reachable')
+    if mode in ('grafted-complete', 'grafted-missing-parent'):
+        (root / '.git/info/grafts').write_text(sha + '\n')
+    missing = {'missing-blob': blob, 'missing-tree': tree, 'missing-parent': ancestor,
+               'missing-history-blob': historical_blob, 'commit-graph': ancestor,
+               'grafted-missing-parent': ancestor, 'unrelated-future-blob': future_blob}.get(mode)
+    if missing:
+        (root / '.git/objects' / missing[:2] / missing[2:]).rename(work / (mode + '-retained-object'))
+    # Local configuration can never select an acquisition authority.
+    git(root, 'config', 'remote.origin.url', 'https://must-not-fetch.invalid/source')
+    return root
+
+sequence = 0
+def call(root, label, repository='owner/tool', tag='', cancel=False):
+    global sequence
+    sequence += 1
+    case = work / ('case-%02d-' % sequence + label)
+    case.mkdir()
+    environment = dict(os.environ, PATH=str(adapter) + os.pathsep + os.environ['PATH'],
+        DSR_CLOSURE_GIT=real_git, DSR_CLOSURE_REMOTE=str(remote),
+        DSR_CLOSURE_FETCH_LOG=str(case / 'fetch.jsonl'), DSR_CLOSURE_PROBE_LOG=str(case / 'probe.jsonl'),
+        DSR_CLOSURE_SIGNAL='1' if cancel else '0', DSR_CLOSURE_CREDENTIAL_LOG=str(case / 'credential.requested'))
+    # If a complete graph or cancelled probe accidentally enters credential
+    # discovery, it fails immediately and leaves independently observed evidence.
+    program = '''source "$1/logging.sh"; source "$2"; shift 2
+_gh_resolve_token() { printf requested > "$DSR_CLOSURE_CREDENTIAL_LOG"; return 143; }
+"$@"
+'''
+    if label.startswith('recover-'):
+        program = 'source "$1/logging.sh"; source "$2"; shift 2; "$@"'
+    before = capture(root)
+    result = subprocess.run(['bash', '-c', program, '_', str(modules), str(module),
+        'git_ops_materialize_source', str(root), sha, str(case / 'private'), tag, repository],
+        text=True, capture_output=True, env=environment, timeout=20)
+    (case / 'stdout').write_text(result.stdout)
+    (case / 'stderr').write_text(result.stderr)
+    rows = lambda name: [json.loads(line) for line in (case / name).read_text().splitlines()] if (case / name).exists() else []
+    return result, case, rows('fetch.jsonl'), rows('probe.jsonl'), capture(root) == before
+
+for mode in ('complete', 'grafted-complete', 'unrelated-future-blob'):
+    original = fixture(mode)
+    result, case, fetches, probes, unchanged = call(original, mode)
+    check(mode + ': actual selected history remains offline and leaves the developer repository unchanged',
+          result.returncode == 0 and not fetches and unchanged and
+          not (case / 'credential.requested').exists() and
+          json.loads(result.stdout)['transport'] == 'local-objects' and
+          git(case / 'private', 'rev-list', '--count', sha) == '2')
+    check(mode + ': object closure ignores network, lazy fetch, graft and commit-graph inputs',
+          probes == [{'disabled': True}])
+
+sources = {}
+for mode in ('missing-blob', 'missing-tree', 'missing-parent', 'missing-history-blob',
+             'commit-graph', 'grafted-missing-parent', 'promisor'):
+    original = sources[mode] = fixture(mode)
+    result, case, fetches, probes, unchanged = call(original, 'recover-' + mode)
+    check(mode + ': incomplete local object closure reacquires only the configured exact commit',
+          result.returncode == 0 and fetches == [{'url': 'https://github.com/owner/tool.git', 'ref': sha}] and
+          unchanged and json.loads(result.stdout)['transport'] == 'github' and
+          (case / 'private/payload').read_text() == 'selected release\n' and
+          git(case / 'private', 'rev-list', '--count', sha) == '2' and
+          git(case / 'private', 'rev-parse', '--is-shallow-repository') == 'false')
+    check(mode + ': recovery is selected by the isolated closure probe before copying', probes == [{'disabled': True}])
+
+result, case, fetches, _, unchanged = call(sources['missing-blob'], 'without-repository', repository='')
+check('incomplete local root without a repository refuses before credentials, private state or network',
+      result.returncode == 4 and not result.stdout and not fetches and unchanged and
+      not (case / 'private').exists() and not (case / 'credential.requested').exists())
+result, case, fetches, _, unchanged = call(sources['missing-tree'], 'recover-tagged', tag='v1.2.3')
+check('incomplete tagged root retains the selected release tag verification and exact pin',
+      result.returncode == 0 and unchanged and fetches == [{'url': 'https://github.com/owner/tool.git',
+      'ref': 'refs/tags/v1.2.3:refs/tags/v1.2.3'}] and
+      git(case / 'private', 'rev-parse', 'refs/tags/v1.2.3^{commit}') == sha)
+result, case, fetches, probes, unchanged = call(work / 'complete', 'cancelled-probe', cancel=True)
+check('closure probe cancellation returns its signal before credentials, private state or network',
+      result.returncode == 143 and not result.stdout and not fetches and unchanged and
+      probes == [{'disabled': True}] and not (case / 'private').exists() and
+      not (case / 'credential.requested').exists())
+print('Root object closure: checks=%d failures=%d' % (checks, failures), flush=True)
+sys.exit(bool(failures))
+PY
+}
+
+if [[ "${1:-}" == --root-closure-tests ]]; then
+  test_incomplete_root_sources
+  exit $?
+fi
+
 if [[ "${1:-}" == --acquired-source-tests ]]; then
   test_acquired_submodules
   exit $?
@@ -1010,6 +1186,7 @@ main() {
   echo ""
   run_test "materialized_submodules" test_materialized_submodules
   run_test "acquired_submodules" test_acquired_submodules
+  run_test "incomplete_root_sources" test_incomplete_root_sources
 
   teardown
 

@@ -574,6 +574,19 @@ git_ops_materialize_source() (
       fi
     fi
   fi
+  if $local_source; then
+    # Admit the exact object closure that pack-objects will copy. A commit
+    # header alone does not establish complete ancestry, trees or blobs, and
+    # a cached commit graph can hide a missing parent. Never fill gaps from a
+    # source-owned promisor remote while deciding whether local custody exists.
+    local closure_status=0
+    _git_ops_build_git -C "$source" -c protocol.allow=never -c core.commitGraph=false \
+      rev-list --objects --missing=error "$sha" "${object:-$sha}" >/dev/null 2>&1 || closure_status=$?
+    if [[ "$closure_status" != 0 ]]; then
+      case "$closure_status" in 124|129|130|131|137|141|143) return "$closure_status" ;; esac
+      local_source=false
+    fi
+  fi
   if ! $local_source && [[ -z "$repo" ]]; then
     log_error "Pinned source commit is not locally available: $source ($sha)"
     return 4
@@ -719,8 +732,8 @@ _git_ops_build_git() (
   local name
   for name in ${!GIT_@}; do unset "$name"; done
   export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
-  export GIT_NO_REPLACE_OBJECTS=1 GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0
-  git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"
+  export GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0
+  git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c advice.graftFileDeprecated=false "$@"
 )
 
 # Read effective source settings, including normal system/global config, without
