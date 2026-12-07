@@ -699,6 +699,11 @@ def main():
     sub.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     os.umask(0o077)
+    # A caller can leave SIGCHLD ignored, and that survives exec and Bash. Linux
+    # then reaps this process's children by itself: their exit statuses read as
+    # 0 (every probe step and the watcher would look successful), and a probe
+    # anchor leaves no zombie to hold its group ID while the group is retired.
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     try:
         if args.mode == "alive":
             return 0 if supervisor_alive() else 143

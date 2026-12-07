@@ -7,7 +7,9 @@
 # nothing but its zombie. Linux delivers killpg to such a group; macOS refuses
 # it with EPERM. The probe reported that refusal as its own error (status 4,
 # "Operation not permitted") in place of the step's status, so on a Mac every
-# daemon step failed, starting with the watcher's preflight.
+# daemon step failed, starting with the watcher's preflight. Separately, a
+# caller that left SIGCHLD ignored made Linux reap the probe's children by
+# itself, and every step then read as status 0.
 #
 # Real probe processes and supervisor pipes; the steps are small programs.
 set -uo pipefail
@@ -90,14 +92,15 @@ for name in ("BASH_ENV", "ENV"):
     environment.pop(name, None)
 
 
-def probe(label, step, timeout=20):
+def probe(label, step, timeout=20, preexec_fn=None):
     output = work / (label + ".out")
     with open(output, "wb") as destination:
         finished = subprocess.run(
             [sys.executable, str(daemon), "probe", "--parent", str(os.getpid()),
              "--timeout", str(timeout), "--"] + step,
             stdin=subprocess.DEVNULL, stdout=destination, stderr=subprocess.PIPE,
-            env=environment, pass_fds=(lifetime_read, cancel_read), timeout=timeout + 30)
+            env=environment, pass_fds=(lifetime_read, cancel_read), timeout=timeout + 30,
+            preexec_fn=preexec_fn)
     return finished.returncode, output.read_bytes(), finished.stderr.decode("utf-8", "replace").strip()
 
 
@@ -128,6 +131,24 @@ check("group retirement stops the step's live descendant", stopped,
       "no descendant recorded" if descendant_pid is None else f"pid {descendant_pid} still alive")
 if descendant_pid is not None and not stopped:
     os.kill(descendant_pid, signal.SIGKILL)
+
+# A caller can start dsr with SIGCHLD ignored; that survives Bash and exec into
+# the probe. Linux then reaps the probe's children by itself, so the anchor's
+# wait for the step finds no status (it read as 0) and the anchor leaves no
+# zombie to hold the group ID. Only the probe starts with SIGCHLD ignored here
+# (an ignored disposition survives exec); this process keeps reaping normally.
+def ignore_sigchld():
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+
+
+rc, output, errors = probe(
+    "ignored-sigchld",
+    [sys.executable, "-c", "import signal; print(int(signal.getsignal(signal.SIGCHLD))); raise SystemExit(7)"],
+    preexec_fn=ignore_sigchld)
+check("a step's own status survives a caller that ignores SIGCHLD", rc == 7 and errors == "",
+      f"status {rc}, stderr {errors!r}")
+check("the probe restores the default SIGCHLD before starting the step", output == b"0\n",
+      f"step saw SIGCHLD {output!r} (0 is the default, 1 is ignored)")
 
 for descriptor in (lifetime_read, lifetime_write, cancel_read, cancel_write):
     os.close(descriptor)
