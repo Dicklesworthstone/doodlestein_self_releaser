@@ -363,14 +363,15 @@ def emit(receipt):
     sys.stdout.buffer.write(canonical(receipt))
 
 active = {}
-interrupted = False
+interrupted = None
 lockfd = None
 lock_identity = None
 state_hash = None
 
 def stop(signum, frame):
     global interrupted
-    interrupted = True
+    if interrupted is None:
+        interrupted = signum
 
 for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     signal.signal(sig, stop)
@@ -1477,7 +1478,9 @@ finally:
     # Only this invocation's owned process groups are signaled. Retain the
     # coordinator lock until all of them are dead, including timeout children.
     for item in active.values():
-        kill_group(item[0], signal.SIGTERM)
+        # The supervisor records the cause independently of the signal used
+        # to stop the compiler. Preserve the caller's first HUP/INT/TERM.
+        kill_group(item[0], interrupted or signal.SIGTERM)
     if active:
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline and any(i[0].poll() is None for i in active.values()):

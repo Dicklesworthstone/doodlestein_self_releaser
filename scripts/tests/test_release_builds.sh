@@ -370,8 +370,11 @@ print(json.dumps(response))
             check('independent plans honor an explicitly shared host pool',
                   wait_for(waiter['id'] + '.capacity', [one, two]).read_text().strip() == '1' and
                   not (gate / (waiter['id'] + '.entered')).exists())
-            one.send_signal(signal.SIGTERM)
+            one.send_signal(signal.SIGINT)
             finish(one, 5)
+            cancellation = read(one_output / 'attempts' / holder['id'] / '000001/driver-exit.json')
+            check('Ctrl-C reaches the host owner and records its cause independently of driver shutdown',
+                  cancellation.get('supervisor_signal') == signal.SIGINT and cancellation['exit_code'] == 130)
             wait_for(waiter['id'] + '.entered', [two])
             release(waiter['id'])
             finish(two)
