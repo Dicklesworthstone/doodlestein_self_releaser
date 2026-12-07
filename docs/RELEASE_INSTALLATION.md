@@ -157,11 +157,29 @@ Create a reviewed installation recipe:
 `artifact` is an exact signed payload basename, not a URL or filesystem path.
 Archive selections require a safe relative `member`; raw `binary`/`none` payloads
 forbid it. A single archive can supply several companion binaries. Safe nested
-members such as `bin/demo` are supported. Only the 1–64 explicitly selected names
-are installed; the recipe is not a wildcard inventory. Names are unique ignoring
-ASCII case, are limited to 128 characters, and cannot contain traversal. Unknown
-fields, duplicate JSON keys, null lists, empty executable selections and ambiguous names
-are errors. Member paths are limited to 1024 characters.
+members such as `bin/demo` are supported. A recipe may name up to 64 public commands.
+Names are unique ignoring ASCII case, are limited to 128 characters, and cannot
+contain traversal. Unknown fields, duplicate JSON keys, null lists and ambiguous
+names are errors. Member paths are limited to 1024 characters.
+
+For a plugin or dataset consumed by another application, set `executables` to
+an empty list and select at least one runtime file or directory. For example,
+this recipe installs a signed dataset at `current/share/cities/index.json`:
+
+```json
+{
+  "schema_version": 1,
+  "target": "linux/amd64",
+  "executables": [],
+  "files": [{"path": "share/cities/index.json", "artifact": "cities-index.json"}]
+}
+```
+
+The resulting generation has an empty `bin/` directory. The installer checks
+that it stays empty on reuse. A bundle containing only release-wide data
+(`additional` assets under `share/`) works across the signed compiler variants
+for the chosen platform. A plugin under `lib/` comes from a platform artifact
+and follows the same compiler-selection rules as an executable.
 
 The recipe's target must equal the local host, and every executable artifact must
 be signed for that target. Supported pairs are Linux on amd64, arm64, 386 or

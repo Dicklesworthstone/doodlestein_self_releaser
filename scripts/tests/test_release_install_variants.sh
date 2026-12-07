@@ -629,6 +629,69 @@ def runtime_library_cases():
     check("changed retained library cannot be reused silently", data_state(prefix) == corrupt)
     private_helper_cases(snapshot, matrix, selected["files"][0])
     helper_tree_cases(snapshot, matrix, selected["files"][0], contract)
+    runtime_bundle_cases(snapshot, matrix, contract_file)
+
+
+def runtime_bundle_cases(snapshot, matrix, contract_file):
+    # A host application, outside the managed prefix, consumes this plugin.
+    soname = "libdsr_install_test.so.1"
+    plugin = dict(schema_version=1, target=target, target_triple=gnu, executables=[],
+                  trees=[dict(path="lib/plugins", artifact="payload-0.tar.gz", member="libs/rev1")])
+    shared = dict(schema_version=1, target=target, executables=[],
+                  files=[dict(path="share/model/metadata.json", artifact="runtime.json")])
+    prefix = work / "bundle-prefix"
+    policy_args = ["--repo", repo, "--tag", tag, "--sha", pin, "--builder", builder,
+                   "--targets", ",".join(matrix), "--public-key", public, "--release-contract", contract_file]
+    def public_install(label, value, flags=(), expected=0):
+        command = [root / "dsr", "--json", "installer", "install", "--snapshot", snapshot, "--prefix", prefix,
+                   "--recipe", save(work / (label + ".json"), value), *policy_args, *flags]
+        reply = json.loads(invoke(command, expected, label).stdout)
+        check(label + " CLI envelope agrees with exit", reply.get("exit_code") == expected)
+        return reply["details"]
+
+    def load_plugin():
+        # Use a fresh consumer process so dlopen's own cache cannot hide a pointer change.
+        program = "import ctypes,sys; print(ctypes.CDLL(sys.argv[1]).answer())"
+        return subprocess.check_output([sys.executable, "-c", program, prefix / "current/lib/plugins" / soname],
+                                       text=True).strip()
+
+    first = public_install("plugin-only-install", plugin)
+    check("signed plugin-only generation is usable by an external process", first.get("authenticated") is True and
+          first["executables"] == [] and not list(Path(first["bin_dir"]).iterdir()) and load_plugin() == "1")
+    before = data_state(prefix)
+    for label, invalid in (
+            ("empty", dict(plugin, trees=[], files=[])),
+            ("absent-executables", {k: v for k, v in shared.items() if k != "executables"}),
+            ("mixed-abi", {k: v for k, v in plugin.items() if k != "target_triple"}),
+            ("unknown-data-abi", dict(shared, target_triple="unknown-abi"))):
+        public_install("bundle-refuse-" + label, invalid, ("--replace",), 4)
+        check(label + " keeps the current plugin", data_state(prefix) == before)
+    install("unsigned-data-abi", snapshot, dict(shared, target_triple="unknown-abi"), prefix, 4,
+            ("--replace",), matrix)
+    check("signed release matrix rejects unknown data recipe compiler", data_state(prefix) == before)
+    policy = dict(schema_version=1, repo=repo, tag=tag, source_sha=pin, builder=builder, targets=matrix,
+                  recipes=[shared], release_contract=load(contract_file))
+    script = work / "dataset-installer.sh"
+    invoke([root / "dsr", "--json", "installer", "generate-release", "--policy", save(work / "dataset-policy.json", policy),
+            "--public-key", public, "--output", script], label="generate data-only installer")
+    command = ["bash", script, "--snapshot", snapshot, "--prefix", prefix]
+    invoke(command, 2, "data-only replacement needs consent")
+    changed = json.loads(invoke([*command, "--replace"], label="activate standalone data-only bundle").stdout)
+    check("shared dataset installs over a mixed ABI snapshot without a compiler choice",
+          changed.get("authenticated") is True and changed.get("previous_generation") == first["generation"] and
+          "target_triple" not in changed and changed["executables"] == [] and
+          load(Path(changed["share_dir"]) / "model/metadata.json")["version"] == 1 and
+          not (prefix / "current/lib").exists())
+    stable = data_state(prefix)
+    retry = json.loads(invoke(command, label="retry data-only install").stdout)
+    check("runtime-only retry reuses the exact generation", retry.get("activated") is False and data_state(prefix) == stable)
+    rollback = public_install("plugin-only-rollback", plugin, ("--replace",))
+    check("rollback restores the original loadable plugin", rollback.get("generation") == first["generation"] and
+          load_plugin() == "1" and not (prefix / "current/share").exists())
+    (prefix / "current/bin/stray").write_text("unexpected command")
+    drift = data_state(prefix)
+    public_install("bundle-bin-drift", plugin, expected=7)
+    check("undeclared executable blocks runtime-only reuse", data_state(prefix) == drift)
 
 
 def private_helper_cases(snapshot, matrix, library):

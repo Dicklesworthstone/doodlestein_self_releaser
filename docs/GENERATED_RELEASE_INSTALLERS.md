@@ -67,6 +67,12 @@ compatibility and actual signed artifact membership are checked during install.
 
 ## Include authenticated runtime files
 
+A standalone installer can deliver a plugin pack or dataset using
+`"executables": []` and one or more selections in `files` or `trees`.
+An application can open the installed plugin under `current/lib/` or the
+dataset under `current/share/`. For release-wide data, one untyped recipe
+per installation platform covers all its signed compiler variants.
+
 Each recipe may include an optional `files` list alongside its `executables`:
 
 ```json
@@ -202,8 +208,8 @@ the signed compiler identity or complete-release checks below.
 
 The same optional recipe field works directly with `src/release_install.sh`.
 After authenticating the **complete snapshot**, the engine requires an explicit
-selection whenever the installed platform contains several signed compiler
-identities, including mixed typed/untyped records. Every chosen platform artifact
+selection when a recipe uses a platform artifact and that platform contains
+several signed compiler identities, including mixed typed/untyped records. Every chosen platform artifact
 must match the recipe's exact triple. Shared data does not add a compiler variant
 to that selection. Missing signed identities, invalid explicit
 triples, or a GNU executable mixed into a musl workspace are refused before

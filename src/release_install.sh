@@ -209,6 +209,26 @@ def runtime_file_mode(item):
     return 0o755 if item["path"].startswith("libexec/") else 0o644
 
 
+def check_compiler_matrix(selected, assets, *, contract=False):
+    platform_assets = [a for a in assets.values() if a["target"] == selected["target"]]
+    variants = {a.get("target_triple") for a in platform_assets}
+    if not contract:
+        need(all("target_triple" not in a or name(a["target_triple"]) for a in platform_assets),
+             "signed payload has an invalid compiler identity", 4)
+    runtime = selected.get("files", []) + selected.get("trees", [])
+    if not selected["executables"] and all(
+            assets.get(item["artifact"], {}).get("target") == "additional" for item in runtime):
+        # Shared data needs no libc choice. The destination platform and any
+        # explicitly requested variant must still belong to this release.
+        need(variants, "shared data recipe platform is absent from the release matrix", 4)
+        need("target_triple" not in selected or selected["target_triple"] in variants or
+             (contract and None in variants), "shared data recipe compiler is absent from the release matrix", 4)
+    else:
+        need(len(variants) <= 1 or "target_triple" in selected,
+             "contract compiler matrix requires an explicit recipe target_triple" if contract else
+             "multiple or mixed signed compiler identities require recipe target_triple", 4)
+
+
 def check_runtime_paths(items):
     destinations = {}
     for item in items:
@@ -257,7 +277,7 @@ def recipe(value, contract=None):
          type(value["schema_version"]) is int and value["schema_version"] == 1 and
          isinstance(value["target"], str) and re.fullmatch(PLATFORM_PATTERN, value["target"]) and
          not value["target"].startswith("windows/") and
-         isinstance(value["executables"], list) and 1 <= len(value["executables"]) <= 64, "invalid installation recipe", 4)
+         isinstance(value["executables"], list) and len(value["executables"]) <= 64, "invalid installation recipe", 4)
     if "target_triple" in value:
         need(name(value["target_triple"]), "invalid installation compiler target", 4)
     for item in value["executables"]:
@@ -288,15 +308,15 @@ def recipe(value, contract=None):
             value["trees"].sort(key=lambda item: item["path"])
         else:
             del value["trees"]
+    need(value["executables"] or value.get("files") or value.get("trees"),
+         "installation recipe selects no executables or runtime files", 4)
     # Reserve each whole destination tree before consulting archive contents.
     check_runtime_paths(value.get("files", []) + value.get("trees", []))
     if contract is not None:
         # Independent output policy is checked before network acquisition. It
         # cannot authenticate bytes; the complete signed snapshot still must.
         assets = {a["name"]: a for a in contract["required_assets"]}
-        variants = {a.get("target_triple") for a in assets.values() if a["target"] == value["target"]}
-        need(len(variants) <= 1 or "target_triple" in value,
-             "contract compiler matrix requires an explicit recipe target_triple", 4)
+        check_compiler_matrix(value, assets, contract=True)
         for item in value["executables"]:
             asset = assets.get(item["artifact"])
             need(asset is not None and asset["target"] == value["target"] and
@@ -584,12 +604,7 @@ try:
         # An alias or a filename that looks like "musl" cannot supply evidence
         # missing from the statement. All selected workspace executables must
         # come from the same explicitly selected variant.
-        platform_records = [a for a in records.values() if a["target"] == selected["target"]]
-        need(all("target_triple" not in a or name(a["target_triple"]) for a in platform_records),
-             "signed payload has an invalid compiler identity", 4)
-        variants = {a.get("target_triple") for a in platform_records}
-        need(len(variants) <= 1 or "target_triple" in selected,
-             "multiple or mixed signed compiler identities require recipe target_triple", 4)
+        check_compiler_matrix(selected, records)
         for item in selected["executables"]:
             need(item["artifact"] in records and records[item["artifact"]]["target"] == selected["target"], "executable artifact is not a signed payload for this target", 4)
             if "target_triple" in selected:
