@@ -8,17 +8,20 @@
 #
 # 1. A real `dsr --json --dry-run build` (plan only: no build, staging, upload
 #    or network) for a tagged Rust fixture runs with a jq probe first on PATH.
-#    The probe records the environment of every jq exec, and the Bash
-#    functions any child received must stay within the budget below.
+#    The probe records the environment of every jq exec. Started from a clean
+#    environment, no child may receive any exported Bash function: the CLI
+#    exports none, so any byte here is a module that lost its guard.
 # 2. Control: a function the caller exports still reaches those children
-#    (dsr leaves its caller's environment alone) and the probe measures it, so
-#    a silent probe cannot pass check 1.
+#    (dsr leaves its caller's environment alone) and is the only one they
+#    receive; the probe measures it, so a silent probe cannot pass check 1.
 # 3. Every module with export statements, sourced together the way the CLI
-#    loads them, stays within the same budget; sourced as a library, the same
-#    modules still export their functions for callers' fresh Bash children.
+#    loads them, exports no function; sourced as a library, the same modules
+#    still export their functions for callers' fresh Bash children.
 set -uo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
-BUDGET=262144
+# Size of the caller's exported function in the control (above 256 KiB: with
+# the old exports, a caller environment like this made dsr itself fail E2BIG).
+CONTROL_BYTES=266240
 for tool in git jq yq python3; do
     if ! command -v "$tool" >/dev/null; then
         printf 'SKIP: %s is required for the CLI child-environment checks\n' "$tool"
@@ -89,30 +92,33 @@ planned() {
 }
 probed() { [[ -s "$WORK/$1.jsonl" ]]; }
 max_function_bytes() { "$REAL_JQ" -s 'map(.function_bytes) | max // 0' "$WORK/$1.jsonl"; }
-within_budget() { (( $(max_function_bytes "$1") <= BUDGET )); }
-over_budget() { (( $(max_function_bytes "$1") > BUDGET )); }
+max_functions() { "$REAL_JQ" -s 'map(.functions) | max // 0' "$WORK/$1.jsonl"; }
+min_functions() { "$REAL_JQ" -s 'map(.functions) | min // 0' "$WORK/$1.jsonl"; }
+none_exported() { (( $(max_functions "$1") == 0 && $(max_function_bytes "$1") == 0 )); }
 
 plan_rc=0
 run_build plan || plan_rc=$?
 plan_reached() { [[ $plan_rc == 0 ]] && planned plan; }
 check 'dry-run build of the explicit-floor fixture reaches its plan' plan_reached
 check 'the probe recorded the execs of that build' probed plan
-check "children received at most $BUDGET bytes of exported Bash functions" within_budget plan
+check 'children received no exported Bash functions' none_exported plan
 printf '# dry-run build: %s jq execs, max %s exported function bytes, max %s environment bytes\n' \
     "$(wc -l < "$WORK/plan.jsonl")" "$(max_function_bytes plan)" \
     "$("$REAL_JQ" -s 'map(.env_bytes) | max // 0' "$WORK/plan.jsonl")"
 
-# A caller-exported function larger than the budget, carried by the caller's
-# environment the way Bash encodes it. (Before the CLI kept its own functions
-# private, this caller environment alone made dsr fail with E2BIG on macOS
-# while it was still loading its modules.)
-filler=$(printf '%*s' "$((BUDGET + 4096))" '' | tr ' ' x)
+# A large caller-exported function, carried by the caller's environment the
+# way Bash encodes it. (Before the CLI kept its own functions private, this
+# caller environment alone made dsr fail with E2BIG on macOS while it was
+# still loading its modules.) Every child must receive it, and only it.
+filler=$(printf '%*s' "$CONTROL_BYTES" '' | tr ' ' x)
 control_rc=0
 run_build control "BASH_FUNC_dsr_test_caller_function%%=() { : $filler; }" || control_rc=$?
 control_measured() {
-    [[ $control_rc == 0 ]] && planned control && probed control && over_budget control
+    [[ $control_rc == 0 ]] && planned control && probed control &&
+        (( $(min_functions control) == 1 && $(max_functions control) == 1 &&
+           $(max_function_bytes control) >= CONTROL_BYTES ))
 }
-check 'a caller-exported function still reaches the children and is measured' control_measured
+check 'a caller-exported function reaches the children as the only one and is measured' control_measured
 
 # --- modules: CLI loading versus library loading -----------------------------
 mapfile -t modules < <(grep -l '^export -f' "$ROOT"/src/*.sh | sort)
@@ -144,11 +150,11 @@ cli_bytes=$(module_function_bytes cli) || cli_bytes=''
 library_bytes=$(module_function_bytes library) || library_bytes=''
 printf '# %s modules with export statements: %s exported function bytes as loaded by the CLI, %s as a library\n' \
     "${#modules[@]}" "${cli_bytes:-error}" "${library_bytes:-error}"
-cli_within_budget() {
-    [[ ${#modules[@]} -gt 0 && "$cli_bytes" =~ ^[0-9]+$ ]] && (( cli_bytes <= BUDGET ))
+cli_exports_none() {
+    [[ ${#modules[@]} -gt 0 && "$cli_bytes" =~ ^[0-9]+$ ]] && (( cli_bytes == 0 ))
 }
-library_exports() { [[ "$library_bytes" =~ ^[0-9]+$ ]] && (( library_bytes > BUDGET )); }
-check "all modules loaded the CLI's way export at most $BUDGET bytes of functions" cli_within_budget
+library_exports() { [[ "$library_bytes" =~ ^[0-9]+$ ]] && (( library_bytes > 0 )); }
+check "no module loaded the CLI's way exports a function" cli_exports_none
 check 'the same modules loaded as a library still export their functions' library_exports
 
 printf '%s checks, %s failures\n' "$checks" "$failures"
