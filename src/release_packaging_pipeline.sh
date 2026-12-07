@@ -68,13 +68,15 @@ _rf_packaging_contract() {
     jq -en --slurpfile plan "$plan" --slurpfile preview "$preview" '
         $plan[0] as $p | $preview[0] as $r |
         def raw: .=="binary" or .=="none";
+        def owned($job; $name):
+            ($job|has("asset_names")|not) or ($job.asset_names|index($name)!=null);
         def xwin_triple($target):
             if $target=="windows/amd64" then "x86_64-pc-windows-msvc"
             elif $target=="windows/arm64" then "aarch64-pc-windows-msvc"
             else error("unsupported xwin packaging target") end;
         ([$r.required_assets[]|select(.target!="additional")|.target]|unique|sort)==($p.required_targets|sort) and
         all(($r.required_assets+$r.inputs)[]|select(.target=="additional"); has("target_triple")|not) and
-        # Xwin output is exactly its selected executables, even when the plan
+        # Xwin output is exactly its selected Cargo targets, even when the plan
         # omits required_assets. Build-set rows have no driver and are admitted
         # separately from their pinned manifests, so do not infer their origin.
         (if all($p.builds[]; .driver?=="xwin") and any($r.inputs[]; .target=="additional")
@@ -98,19 +100,21 @@ _rf_packaging_contract() {
                 else any($p.required_assets[]; .name==$a.source and
                     ((.archive_format|raw)==($a.archive_format|raw))) end)
          else true end) and
-        # Xwin advertises its exact binary inventory even without an optional
-        # global asset contract. Do not start a compiler for an impossible
-        # recipe that drops a selected companion or asks for another binary.
+        # Each xwin job advertises its executable or DLL inventory even without a
+        # global asset contract. Check only the inputs that this job produces.
         all($p.builds[] | select(.driver?=="xwin"); . as $job |
             $job.targets[0] as $target | xwin_triple($target) as $triple |
             ([$p.required_variants[]? | select(.target==$target)]|length>1) as $shared |
-            [($job.binaries // [$job.binary])[] |
-                {name:($job.asset_name // (. + "-" + $triple + ".exe")),target:$target}] as $expected |
-            all($r.inputs[]|select(.target==$target);
+            (if $job|has("library") then [($job.library + "-" + $triple + ".dll")]
+             else [($job.binaries // [$job.binary])[] | . + "-" + $triple + ".exe"] end |
+             map({name:($job.asset_name // .),target:$target})) as $expected |
+            [$r.inputs[]|select(.target==$target and owned($job; .name))] as $inputs |
+            all($inputs[];
                 if $shared then has("target_triple") else (has("target_triple")|not) or .target_triple==$triple end) and
-            ([$r.inputs[]|select(.target==$target and ($shared==false or .target_triple==$triple))|
+            ([$inputs[]|select($shared==false or .target_triple==$triple)|
                 {name,target}]|sort_by(.name))==($expected|sort_by(.name)) and
-            all($r.recipe.artifacts[]|select(.target==$target and ($shared==false or .target_triple==$triple));
+            all($r.recipe.artifacts[]|select(.target==$target and ($shared==false or .target_triple==$triple) and
+                    ((has("source")|not) or owned($job; .source)));
                 has("members") or (.archive_format|raw)))' >/dev/null || {
         _rf_log 'Packaging recipe differs from the producer target/asset contract'; return 4;
     }

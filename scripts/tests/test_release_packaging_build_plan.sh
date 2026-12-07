@@ -93,6 +93,46 @@ for mutation in '.artifacts[2].members|=.[0:1]' \
     assert 'invalid x64 packaging never reaches publication' test ! -s "$CASE/calls"
 done
 
+# Two Windows producers can own separate outputs for the same compiler triple.
+triple=aarch64-pc-windows-msvc
+jq --arg triple "$triple" '
+    .required_targets=["windows/arm64"] |
+    .required_variants=[{target:"windows/arm64",target_triple:$triple}] |
+    .builds[1] as $base |
+    .builds=[($base | .id="host" | .variants=[{target:"windows/arm64",target_triple:$triple}] |
+              .binaries=["tool","companion"] | .asset_names=[.binaries[] | . + "-" + $triple + ".exe"]),
+             ($base | del(.binaries) | .id="plugin" | .variants=[{target:"windows/arm64",target_triple:$triple}] |
+              .library="demo_plugin" | .asset_names=[.library + "-" + $triple + ".dll"])] |
+    .required_assets=[.builds[].asset_names[] |
+        {name:.,target:"windows/arm64",target_triple:$triple,archive_format:"binary"}]' \
+    "$CASE/arm64-plan.json" > "$CASE/windows-components.json"
+cp "$CASE/windows-components.json" "$CASE/plan.json"
+jq --arg triple "$triple" '
+    .artifacts=[(.artifacts[1] | .target_triple=$triple |
+        .members += [{source:("demo_plugin-" + $triple + ".dll"),path:"plugins/demo_plugin.dll"}])]' \
+    "$CASE/arm64-recipe.json" > "$CASE/windows-recipe.json"
+cp "$CASE/windows-recipe.json" "$CASE/recipe.json"
+run_code 'same-triple xwin executables and a Rust plugin share a release archive' 0 plan_flow --dry-run
+assert 'preflight preserves the host, companion and DLL as independent inputs' jq -e \
+    --arg triple "$triple" '([.packaging.inputs[].name]|sort)==
+        (["tool-"+$triple+".exe","companion-"+$triple+".exe","demo_plugin-"+$triple+".dll"]|sort)' "$CASE/result.json"
+jq '.artifacts[0].members|=map(select(.path!="companion.exe"))' "$CASE/windows-recipe.json" > "$CASE/recipe.json"
+run_code 'missing host companion fails before either same-triple compiler job' 4 plan_flow
+jq '(.builds[1].asset_names[0],.required_assets[2].name)="pretend-plugin.exe"' \
+    "$CASE/windows-components.json" > "$CASE/plan.json"
+jq '.artifacts[0].members[2].source="pretend-plugin.exe"' "$CASE/windows-recipe.json" > "$CASE/recipe.json"
+run_code 'component and recipe names must match the actual selected DLL output' 4 plan_flow
+jq 'del(.required_assets) | .builds=[(.builds[1] | del(.asset_names))]' \
+    "$CASE/windows-components.json" > "$CASE/plan.json"
+jq '.artifacts[0].members|=map(select(.path=="plugins/demo_plugin.dll"))' \
+    "$CASE/windows-recipe.json" > "$CASE/dll-only.json"
+cp "$CASE/dll-only.json" "$CASE/recipe.json"
+run_code 'an xwin library alone supplies its DLL without an explicit asset contract' 0 plan_flow --dry-run
+jq '.artifacts[0].members[0].source|=sub("\\.dll$";".exe")' "$CASE/dll-only.json" > "$CASE/recipe.json"
+run_code 'DLL-only preflight rejects an executable extension before compiling' 4 plan_flow
+assert 'invalid Windows component recipes never create build state' test ! -e "$CASE/builds"
+assert 'invalid Windows component recipes never reach release or signing tools' test ! -s "$CASE/calls"
+
 plan_case recovery
 cp "$CASE/plan.json" "$CASE/combined-plan.json"
 for platform in linux windows; do
