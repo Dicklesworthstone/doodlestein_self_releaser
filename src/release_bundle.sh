@@ -387,17 +387,24 @@ release_bundle() (
     cat "$output/release/result.json"
 )
 
+_rb_export_plan() {
+    local plan=$1 dry=$2 locator=$3 size=${4:-null}
+    jq -cn --argjson dry "$dry" --argjson size "$size" --argjson locator "$locator" --slurpfile plan "$plan" '
+        {dry_run:$dry,plan:($plan[0] | .builds |= map(del(.manifest,.artifacts_dir) + {driver:"import"} + $locator))} |
+        if $size!=null then .size_bytes=$size else . end'
+}
+
 # Create a portable build-plan input from one completed producer. Stage and
 # admit exactly the selected bytes with the same checks the receiver applies.
 release_export_build() (
     set -o pipefail
     umask 077
     local repo='' id='' manifest='' artifacts='' output='' dry=${DRY_RUN:-false} portable=false
-    local work parent hash size archive_hash entry rc=0 opt
+    local work parent hash size archive_hash entry rc=0 opt locator run_id='' artifact_id='' artifact_digest=''
     local -A seen=()
     while (($#)); do
         case "$1" in
-            --repo|--id|--manifest|--artifacts|--output)
+            --repo|--id|--manifest|--artifacts|--output|--github-run-id|--github-artifact-id|--github-artifact-sha256)
                 opt=$1
                 [[ $# -ge 2 && -n "$2" && "$2" != -* && ! ${seen[$opt]+set} ]] || {
                     _rb_log "Missing or repeated value for $opt"; return 4; }
@@ -405,6 +412,8 @@ release_export_build() (
                 case "$opt" in
                     --repo) repo=$2 ;; --id) id=$2 ;; --manifest) manifest=$2 ;;
                     --artifacts) artifacts=$2 ;; --output) output=$2 ;;
+                    --github-run-id) run_id=$2 ;; --github-artifact-id) artifact_id=$2 ;;
+                    --github-artifact-sha256) artifact_digest=${2#sha256:} ;;
                 esac
                 shift 2 ;;
             --portable) portable=true; shift ;;
@@ -412,19 +421,29 @@ release_export_build() (
             *) _rb_log "Unknown export option: $1"; return 4 ;;
         esac
     done
-    [[ -n "$repo" && -n "$id" ]] && _rb_path "$manifest" && _rb_path "$artifacts" && _rb_path "$output" &&
-        [[ -f "$manifest" && -d "$artifacts" && "$output" != */ ]] || {
-        _rb_log 'Export requires a repository, job ID and absolute manifest, artifacts and output paths'; return 4; }
-    parent=$(dirname -- "$output") || return 4
-    [[ -d "$parent" && ( ! -e "$output" || -f "$output" ) ]] || {
-        _rb_log 'Export destination must name a file in an existing directory'; return 4; }
+    [[ -n "$repo" && -n "$id" ]] && _rb_path "$manifest" && _rb_path "$artifacts" &&
+        [[ -f "$manifest" && -d "$artifacts" ]] || {
+        _rb_log 'Export requires a repository, job ID and absolute manifest and artifacts paths'; return 4; }
+    if [[ -n "$output" ]]; then
+        [[ -z ${seen[--github-run-id]+set}${seen[--github-artifact-id]+set}${seen[--github-artifact-sha256]+set} &&
+            "$output" != */ ]] && _rb_path "$output" || {
+            _rb_log 'Choose one local ZIP destination or one GitHub Actions artifact'; return 4; }
+        parent=$(dirname -- "$output") || return 4
+        [[ -d "$parent" && ( ! -e "$output" || -f "$output" ) ]] || {
+            _rb_log 'Export destination must name a file in an existing directory'; return 4; }
+    else
+        [[ "$portable" == false && "$run_id" =~ ^[1-9][0-9]{0,15}$ && "$artifact_id" =~ ^[1-9][0-9]{0,15}$ &&
+            "$artifact_digest" =~ ^[0-9a-f]{64}$ ]] &&
+            ((run_id <= 9007199254740991 && artifact_id <= 9007199254740991)) || {
+            _rb_log 'Supply --output or a GitHub run ID, artifact ID and SHA-256'; return 4; }
+    fi
     _rb_require || return $?
     # shellcheck source=src/packaging.sh
     source "$_RELEASE_BUNDLE_DIR/packaging.sh" || return 3
     size=$(wc -c < "$manifest") && ((size > 0 && size <= 67108864)) || {
         _rb_log 'Build manifest is empty or exceeds 64 MiB'; return 7; }
     hash=$(_slsa_sha256 "$manifest") || return 1
-    if [[ "$dry" == true ]]; then parent=$(cd "${TMPDIR:-/tmp}" && pwd -P) || return 1; fi
+    if [[ "$dry" == true || -z "$output" ]]; then parent=$(cd "${TMPDIR:-/tmp}" && pwd -P) || return 1; fi
     work=$(mktemp -d "$parent/.dsr-export.XXXXXXXX") || return 1
     trap 'rm -rf -- "$work"' EXIT
     trap 'exit 5' HUP INT TERM
@@ -453,6 +472,12 @@ release_export_build() (
     _rb_import "$entry" "$work/plan.json" "$work/shard" "$work" || rc=$?
     if ((rc == 10)); then _rb_log 'A selected build input is missing'; return 7; fi
     ((rc == 0)) || return "$rc"
+    if [[ -z "$output" ]]; then
+        locator=$(jq -cn --argjson run "$run_id" --argjson id "$artifact_id" --arg pin "$artifact_digest" '
+            {github_artifact:{run_id:$run,artifact_id:$id},archive_sha256:$pin}') || return 1
+        _rb_export_plan "$work/plan.json" "$dry" "$locator"
+        return $?
+    fi
     jq -r '("build-manifest.json", (.artifacts[].name | "artifacts/"+.))' "$work/shard/build-manifest.json" |
         LC_ALL=C sort > "$work/members" || return 1
     SOURCE_DATE_EPOCH=315532800 _pkg_reproducible_archive zip "$work/transport.zip" "$work/shard" "$work/members" || return $?
@@ -497,10 +522,8 @@ PY
     # Anchor a portable filename to its own plan before combining producers.
     local archive_path="$output"
     if [[ "$portable" == true ]]; then archive_path=${output##*/}; fi
-    jq -cn --argjson dry "$dry" --argjson size "$size" --arg output "$archive_path" --arg pin "$archive_hash" \
-        --slurpfile plan "$work/plan.json" '
-        {dry_run:$dry,size_bytes:$size,plan:($plan[0] |
-          .builds |= map(del(.manifest,.artifacts_dir) + {driver:"import",archive:$output,archive_sha256:$pin}))}'
+    locator=$(jq -cn --arg output "$archive_path" --arg pin "$archive_hash" '{archive:$output,archive_sha256:$pin}') || return 1
+    _rb_export_plan "$work/plan.json" "$dry" "$locator" "$size"
 )
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

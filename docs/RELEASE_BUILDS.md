@@ -115,7 +115,21 @@ candidate without its transfer binding cannot authorize offline recovery.
 A hosted job can upload the same manifest and `artifacts/` directory as a
 single Actions artifact. Supply the artifact ID, its run ID, the ZIP digest
 reported for that upload, and an independently reviewed manifest digest.
-Replace the local `archive` path with the selection below.
+After the upload finishes, the producer can generate the import plan directly
+from the run ID and the action's `artifact-id` and `artifact-digest` outputs:
+
+```bash
+dsr release export-build --repo owner/tool --id linux \
+    --manifest "$PWD/build-manifest.json" --artifacts "$PWD/artifacts" \
+    --github-run-id "$GITHUB_RUN_ID" --github-artifact-id "$ARTIFACT_ID" \
+    --github-artifact-sha256 "$ARTIFACT_DIGEST" | jq -e '.plan' > linux-plan.json
+```
+
+This checks the producer's local manifest and selected payloads and records the
+reported upload digest. The receiving coordinator independently checks the
+service metadata and downloaded bytes. For a payload-only upload, add the
+receiver's `manifest` path as described above. A manually assembled job uses
+the same fields.
 
 ```json
 {

@@ -38,6 +38,33 @@ assert 'receiver retained the original manifest bytes' cmp -s "$producer/manifes
 assert 'imported binary is executable' test -x "$WORK/consumer/completed/linux/artifacts/tool-linux"
 assert 'receiver retained identical payload bytes' cmp -s "$producer/artifacts/tool-linux" "$WORK/consumer/completed/linux/artifacts/tool-linux"
 
+# Generate an import plan from an existing upload's immutable identifiers.
+actions_export() {
+    "$ROOT/dsr" --json release export-build --id linux --repo owner/tool --manifest "$producer/manifest.json" \
+        --artifacts "$producer/artifacts" "$@"
+}
+actions_selection=(--github-run-id 91 --github-artifact-id 57 --github-artifact-sha256 "$(_slsa_sha256 "$zip")")
+run_code 'emit a GitHub Actions import plan for a completed producer' 0 actions_export "${actions_selection[@]}"
+assert 'Actions plan preserves the verified manifest, source and payload contracts' jq -e \
+    --slurpfile local "$WORK/plan.json" --arg pin "$(_slsa_sha256 "$zip")" '
+    .details.plan==($local[0]|.builds[0] |= (del(.archive) + {github_artifact:{run_id:91,artifact_id:57}})) and
+    .details.plan.builds[0].archive_sha256==$pin and (.details|has("size_bytes")|not)' "$WORK/result.json"
+jq -e '.details.plan' "$WORK/result.json" > "$WORK/actions-exported.json" || exit 1
+run_code 'the coordinator accepts the emitted Actions plan before fetching it' 0 "$ROOT/dsr" --json release build-plan \
+    --plan "$WORK/actions-exported.json" --output-dir "$WORK/actions-preview" --dry-run
+run_code 'mixing a local destination with Actions selection is refused' 4 actions_export \
+    "${actions_selection[@]}" --output "$WORK/conflict.zip"
+run_code 'incomplete Actions selection is refused' 4 actions_export --github-run-id 91 --github-artifact-id 57
+run_code 'IDs that lose precision in JSON are refused' 4 actions_export --github-run-id 9007199254740992 \
+    --github-artifact-id 57 --github-artifact-sha256 "$(_slsa_sha256 "$zip")"
+run_code 'a malformed service digest is refused' 4 actions_export --github-run-id 91 \
+    --github-artifact-id 57 --github-artifact-sha256 wrong
+run_code 'portable mode requires a local ZIP output' 4 actions_export "${actions_selection[@]}" --portable
+cp -p "$producer/artifacts/tool-linux" "$WORK/saved-tool-linux" || exit 1
+printf 'bad producer bytes\n' > "$producer/artifacts/tool-linux"
+run_code 'the upload locator cannot hide corrupt local producer bytes' 7 actions_export "${actions_selection[@]}"
+cp -p "$WORK/saved-tool-linux" "$producer/artifacts/tool-linux" || exit 1
+
 # CI workflows can upload ordinary release assets alongside, or separately from,
 # the reviewed producer manifest. Keep the producer's exact names and bytes.
 cp "$producer/manifest.json" "$WORK/selected-manifest.json" || exit 1

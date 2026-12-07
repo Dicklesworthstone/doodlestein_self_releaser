@@ -680,14 +680,21 @@ sys.stdout.buffer.write((root / files[endpoint]).read_bytes())
 """)
         gh.chmod(0o755)
         shutil.copyfile(archive, service / "delivery.zip")
-        actions_job = dict(id=producer["id"], driver="import", targets=producer["targets"],
-                           github_artifact={"artifact_id": 57, "run_id": 91},
-                           manifest_sha256=sha(delivered), archive_sha256=transport_pin)
+        exported = subprocess.run([str(root / "dsr"), "--json", "release", "export-build",
+                                   "--repo", single["repo"], "--id", producer["id"], "--manifest", str(delivered),
+                                   "--artifacts", str(artifact_dir), "--github-run-id", "91", "--github-artifact-id", "57",
+                                   "--github-artifact-sha256", "sha256:" + transport_pin],
+                                  env=public_env, capture_output=True, text=True, check=True)
+        hosted_plan = json.loads(exported.stdout)["details"]["plan"]
+        actions_job = hosted_plan["builds"][0]
+        check("producer binds the Actions transport to its original verified manifest",
+              hosted_plan["repo"] == single["repo"] and hosted_plan["source_sha"] == single["source_sha"] and
+              actions_job["archive_sha256"] == transport_pin and actions_job["manifest_sha256"] == sha(delivered))
         registry = dict(id=57, expired=False, digest="sha256:" + transport_pin,
                         size_in_bytes=archive.stat().st_size,
                         workflow_run=dict(id=91, repository_id=123, head_repository_id=123, head_sha=plan["source_sha"]))
         encode(service / "metadata.json", registry)
-        encode(portable_plan, dict(single, builds=[actions_job]))
+        encode(portable_plan, hosted_plan)
         public_env.update(PATH=str(service) + os.pathsep + public_env["PATH"], DSR_ACTIONS_FIXTURE=str(service))
         def remote(output, *extra, exit_code=0, status="success"):
             return cli([*route, "--plan", str(portable_plan), "--output-dir", str(output), "--json", *extra],
