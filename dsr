@@ -10002,7 +10002,7 @@ _release_finalize_plan_envelope() {
 
 cmd_release_finalize() {
     case "${1:-}" in
-        --build-plan|--build-set)
+        --build-plan|--build-set|--prepared-receipt)
             if ! _dsr_require release_finalize || ! declare -F _rf_build_set_result _rf_result >/dev/null; then
                 log_error "Matrix finalization requires the release finalizer modules"
                 if $JSON_MODE; then
@@ -10014,7 +10014,11 @@ cmd_release_finalize() {
             $JSON_MODE && writer=_release_finalize_plan_envelope
             # The matrix engine owns cancellation and result admission at the
             # public PID. Format only the single receipt it emits after drain.
-            _rf_build_set_result "$writer" "$@"
+            if [[ "$1" == --prepared-receipt ]]; then
+                _rf_result '' 8 "$writer" _rf_execute "$@"
+            else
+                _rf_build_set_result "$writer" "$@"
+            fi
             return $?
             ;;
     esac
@@ -10140,6 +10144,8 @@ USAGE:
     dsr release finalize --build-plan PLAN [--add-plan PLAN ...] --build-dir DIR [--build-jobs N] [--dry-run]
     dsr release finalize --build-set SET --bundle-dir DIR [--dry-run]
     dsr release finalize --build-set SET --bundle-dir DIR --prepare-signatures-only --integrity-dir DIR --public-key FILE [--secret-key FILE]
+
+    dsr release finalize --prepared-receipt FILE --receipt-sha256 HEX --artifacts DIR --build-manifest FILE --integrity-dir DIR --public-key FILE [--create-draft] [--promote]
 
 Matrix modes accept the packaging and signing options in docs/RELEASE_BUILDS.md.
 Use --create-draft to create a draft and --promote to publish after verification.

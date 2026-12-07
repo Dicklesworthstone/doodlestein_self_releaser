@@ -859,6 +859,38 @@ _rf_prepare_signatures_only() (
         3<<< "$verified" 4<<< "$provenance_policy" 5<<< "$provenance_documents"
 )
 
+# Admit exactly the bytes whose digest the publisher received from the signer.
+# Paths and optional matrix/build details in a preparation receipt are private
+# to its producer. Only the authenticated release selection crosses this boundary.
+_rf_read_prepared_receipt() (
+    local work cleanup snapshot rc
+    work=$(mktemp -d "${TMPDIR:-/tmp}/dsr-prepared-receipt.XXXXXXXX") || return 1
+    printf -v cleanup 'rm -rf -- %q' "$work"
+    # shellcheck disable=SC2064
+    trap "$cleanup" EXIT
+    trap 'exit 5' HUP INT TERM
+    snapshot=$(_rf_snapshot_manifest "$1" "$2" "$work") || {
+        rc=$?; _rf_log 'Could not snapshot the prepared receipt at the supplied SHA-256'; return "$rc";
+    }
+    jq -ces '
+        def text: type=="string" and length>0 and (test("[[:cntrl:]]")|not);
+        select(length==1) | .[0] |
+        if has("command") then
+            select(.command=="release-finalize" and .status=="success" and .exit_code==0) | .details
+        else . end |
+        select(.kind=="dsr-release-finalization-result" and .status=="prepared" and
+            .stage=="signatures" and .exit_code==0 and .dry_run==false and
+            (.repo|text) and (.tag|text) and (.expected_sha|text) and
+            (.build_manifest_sha256|text and length==64 and test("^[0-9a-f]+$")) and
+            (.public_key|text) and (.integrity_documents|type=="array" and length>0) and
+            has("provenance_policy") and has("provenance_documents") and
+            (if .provenance_policy==null then .provenance_documents==null
+             else .provenance_policy.required==true and (.provenance_policy.builder|text) and
+                (.provenance_documents|type=="object") end)) |
+        {repo,tag,expected_sha,build_manifest_sha256,public_key,integrity_documents,provenance_policy,provenance_documents}
+    ' "$snapshot" || { _rf_log 'Expected one completed local signature preparation receipt'; return 4; }
+)
+
 _rf_execute() {
     set -uo pipefail
     umask 077
@@ -873,6 +905,7 @@ _rf_execute() {
     local build_snapshot='' build_pin='' public_snapshot='' integrity_documents=''
     local _RF_INTEGRITY_ROOT='' _RF_INTEGRITY_OUTPUT='' _RF_INTEGRITY_SELECTION='' _RF_INTEGRITY_DOCUMENTS=''
     local _RF_INTEGRITY_BUILD='' _RF_INTEGRITY_ASSETS=''
+    local receipt_path='' receipt_pin='' reviewed=null
     local prepare_only=false prepared_signatures=false prepared_plan=null integrity_snapshot='' integrity_work=''
     local _RF_PREPARED_PUBLIC_KEY='' _RF_PREPARED_TOKEN=''
     local create_draft=false release_name='' release_notes='' prerelease=false retry_creation=false
@@ -885,6 +918,14 @@ _rf_execute() {
     local -a preparation_args=() provenance_args=() sbom_selection_args=()
     while [[ $# -gt 0 ]]; do
         case "$1" in
+            --prepared-receipt|--receipt-sha256|--artifacts)
+                [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || return 4
+                case "$1" in
+                    --prepared-receipt) [[ -z "$receipt_path" ]] || return 4; receipt_path=$2 ;;
+                    --receipt-sha256) [[ -z "$receipt_pin" && "$2" =~ ^[0-9a-f]{64}$ ]] || return 4; receipt_pin=$2 ;;
+                    --artifacts) [[ -z "$root" ]] || return 4; root=$2 ;;
+                esac
+                shift 2 ;;
             --build-manifest-sha256)
                 [[ $# -ge 2 && -z "$expected_build_pin" && "$2" =~ ^[0-9a-f]{64}$ ]] || return 4
                 expected_build_pin=$2; shift 2 ;;
@@ -929,6 +970,25 @@ _rf_execute() {
             *) [[ -z "$root" ]] || return 4; root="$1"; shift ;;
         esac
     done
+    if [[ -n "$receipt_path" ]]; then
+        [[ -n "$receipt_pin" && -n "$build_manifest" && -n "$integrity_dir" && -n "$public_key" &&
+           -z "$repo$tag$sha$secret_key$expected_build_pin$provenance_builder" &&
+           "$require_signatures" == false && "$prepared_signatures" == false && "$require_provenance" == false ]] || {
+            _rf_log 'Provide the receipt digest, local manifest, proof directory and trusted key. The receipt selects identity and signature policy.'
+            return 4
+        }
+        reviewed=$(_rf_read_prepared_receipt "$receipt_path" "$receipt_pin") || return $?
+        repo=$(jq -er .repo <<< "$reviewed") || return 4
+        tag=$(jq -er .tag <<< "$reviewed") || return 4
+        sha=$(jq -er .expected_sha <<< "$reviewed") || return 4
+        expected_build_pin=$(jq -er .build_manifest_sha256 <<< "$reviewed") || return 4
+        provenance_builder=$(jq -r '.provenance_policy.builder // ""' <<< "$reviewed") || return 4
+        [[ -z "$provenance_builder" ]] || require_provenance=true
+        prepared_signatures=true
+        upload_payloads=true
+    elif [[ -n "$receipt_pin" ]]; then
+        _rf_log '--receipt-sha256 requires --prepared-receipt'; return 4
+    fi
     if [[ "$prepare_only" == true ]]; then
         [[ -n "$integrity_dir" && "$prepared_signatures" == false && "$create_draft" == false &&
            "$promote" == false && "$prerelease" == false && "$retry_creation" == false && "$retry_uncertain" == false &&
@@ -1037,6 +1097,18 @@ _rf_execute() {
                 "$integrity_dir" "$provenance_policy" true) || return $?
         fi
     fi
+    if [[ -n "$receipt_path" ]]; then
+        # Compare the same admissions that will drive the locked publishers.
+        # Even another valid signature of the same bytes changes this selection.
+        jq -en --slurpfile reviewed /dev/fd/3 --slurpfile integrity /dev/fd/4 \
+            --slurpfile policy /dev/fd/5 --slurpfile provenance /dev/fd/6 '
+            $reviewed[0] as $r | $integrity[0].public_key==$r.public_key and
+            $integrity[0].documents==$r.integrity_documents and $policy[0]==$r.provenance_policy and
+            $provenance[0]==$r.provenance_documents' \
+            3<<< "$reviewed" 4<<< "$prepared_plan" 5<<< "$provenance_policy" 6<<< "$prepared_provenance" >/dev/null || {
+            _rf_log 'Locally authenticated release proofs differ from the reviewed preparation'; return 7;
+        }
+    fi
     if [[ "$prepare_only" == true ]]; then
         _rf_prepare_signatures_only
         return $?
@@ -1060,7 +1132,7 @@ _rf_execute() {
     fi
     if [[ "$dry" == true ]]; then
         jq -nc --arg repo "$repo" --arg tag "$tag" --arg sha "$sha" --arg format "$format" --argjson promote "$promote" --arg selected "$selected" \
-            --argjson signed "$require_signatures" --argjson prepared "$prepared_signatures" --arg key "$integrity_token" --slurpfile preparation_docs /dev/fd/3 \
+            --arg receipt "$receipt_pin" --argjson signed "$require_signatures" --argjson prepared "$prepared_signatures" --arg key "$integrity_token" --slurpfile preparation_docs /dev/fd/3 \
             --slurpfile payload_docs /dev/fd/4 --slurpfile provenance_docs /dev/fd/5 '
             if ($preparation_docs|length)!=1 or ($payload_docs|length)!=1 or ($provenance_docs|length)!=1
             then error("invalid finalization plan documents") else
@@ -1080,7 +1152,8 @@ _rf_execute() {
                      (if $signed then ["publish and authenticate payload/checksum signatures"] else [] end)+
                      (if $provenance==null then [] else ["publish and authenticate manifest-backed provenance"] end)+
                      ["generate or reuse SBOMs","publish and verify evidence",
-                     (if $promote then "promote without changing latest" else "retain release mode" end)])} end' \
+                     (if $promote then "promote without changing latest" else "retain release mode" end)])} |
+             if $receipt=="" then . else .+{prepared_receipt_sha256:$receipt} end end' \
             3<<< "$preparation_plan" 4<<< "$upload_plan" 5<<< "$provenance_policy"
         return $?
     fi
@@ -1119,6 +1192,9 @@ _rf_execute_locked() {
     if [[ "$oldhash" != absent ]]; then
         saved=$(jq -cS .plan "$file") || return 2
         _rf_state_valid "$file" "$saved" || { _rf_log 'Invalid finalization state'; return 2; }
+        [[ "$(jq -r '.plan.prepared_receipt_sha256 // ""' "$file")" == "$receipt_pin" ]] || {
+            _rf_log 'Cannot change or omit the reviewed preparation receipt on retry'; return 2;
+        }
         [[ "$(jq -cS '.preparation_plan // null' "$file")" == "$preparation_plan" ]] || {
             _rf_log 'Cannot change or omit the frozen draft-creation plan'; return 2;
         }
@@ -1189,7 +1265,8 @@ _rf_execute_locked() {
         fi
     fi
     plan=$(jq -cSn --argjson context "$context_key" --arg root "$root" --arg output "$output_dir" --arg format "$format" \
-        '{context:$context,artifacts_dir:$root,output_dir:$output,format:$format}') || return 1
+        --arg receipt "$receipt_pin" '{context:$context,artifacts_dir:$root,output_dir:$output,format:$format} |
+         if $receipt=="" then . else .+{prepared_receipt_sha256:$receipt} end') || return 1
     if [[ "$require_provenance" == true ]]; then
         plan=$(_rf_set_json provenance "$provenance_policy" <<< "$plan") || return 1
     fi
@@ -1528,9 +1605,10 @@ _rf_execute_locked() {
     fi
     local final_result
     final_result=$(jq -nc --arg status "$status" --arg file "$file" \
-        --argjson attempted "$promotion_attempted" --argjson rc "$promotion_rc" --argjson exit_code "$dispatch_rc" \
+        --arg receipt "$receipt_pin" --argjson attempted "$promotion_attempted" --argjson rc "$promotion_rc" --argjson exit_code "$dispatch_rc" \
         '{kind:"dsr-release-finalization-result",status:$status,exit_code:$exit_code,dry_run:false,
-          state_file:$file,promotion_attempted:$attempted,promotion_transport_exit_code:$rc}') || return 1
+          state_file:$file,promotion_attempted:$attempted,promotion_transport_exit_code:$rc} |
+          if $receipt=="" then . else .+{prepared_receipt_sha256:$receipt} end') || return 1
     final_result=$(_rf_set_json verification "$verification" <<< "$final_result") || return 1
     final_result=$(_rf_set_json dispatch "$dispatch_result" <<< "$final_result") || return 1
     final_result=$(_rf_set_json payloads "$payload_result" <<< "$final_result") || return 1

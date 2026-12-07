@@ -9,25 +9,34 @@ This step uses the build inputs and signing key locally and requires no GitHub r
 dsr release finalize --build-set /srv/build-set.json --bundle-dir /srv/bundle \
   --prepare-signatures-only --integrity-dir /srv/proofs \
   --public-key /srv/keys/release.pub --secret-key /srv/keys/release.key \
-  --require-provenance --provenance-builder https://build.example.org/release
+  --require-provenance --provenance-builder https://build.example.org/release \
+  --json > prepared.json
+sha256sum prepared.json
 ```
 
 The `prepared` receipt lists the proof filenames and their SHA-256 digests. A retry
-verifies completed signatures and reuses them. Transfer the proof files, the exact
-build manifest and its payloads to the publishing machine. Supply its independently
-trusted public key and select the same builder to authenticate provenance. The signing
-key stays on the signing machine.
+verifies completed signatures and reuses them. Transfer `prepared.json`, the listed
+proof files, the exact build manifest and its payloads to the publishing machine.
+Keep the private build manifest within your trusted release infrastructure. Give
+the publisher the receipt's SHA-256 through a trusted channel and supply its
+independently trusted public key.
 
 ```bash
-bash src/release_finalize.sh /path/to/artifacts \
-  --repo owner/tool --tag v1.2.3 --sha FULL_40_CHARACTER_COMMIT \
-  --upload-payloads --build-manifest /path/to/build-manifest.json \
-  --prepared-signatures --integrity-dir /path/to/prepared-proofs \
-  --require-provenance --provenance-builder https://build.example.org/release \
-  --public-key /path/to/independently-trusted-minisign.pub \
-  --output-dir /path/to/sbom-metadata --promote \
-  --tool tool --dispatch-repos owner/checksums,owner/formulas
+dsr release finalize --prepared-receipt ./prepared.json \
+  --receipt-sha256 "$REVIEWED_RECEIPT_SHA256" \
+  --artifacts ./release/artifacts --build-manifest ./release/build-manifest.json \
+  --integrity-dir ./proofs --public-key ./trusted-release.pub \
+  --create-draft --promote
 ```
+
+The receipt selects the repository, tag, commit, manifest digest and signing
+policy. The publisher verifies the transferred bytes locally, including the exact
+signatures and any signed provenance selected by the signer. `--dry-run`
+performs this local admission before any GitHub calls. A live run binds the
+receipt digest into finalization state. Keep the original receipt for retries.
+The publisher uses the local paths you provide, so the signer and publisher can
+use different directory layouts. Both the installed CLI's JSON envelope and
+the raw preparation result are accepted.
 
 `--prepared-signatures` requires both `--integrity-dir` and `--public-key`. It is
 mutually exclusive with `--require-signatures` and rejects `--secret-key`. The prepared

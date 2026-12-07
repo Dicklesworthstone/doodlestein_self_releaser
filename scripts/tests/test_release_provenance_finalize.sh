@@ -463,6 +463,7 @@ assert 'local receipt identifies the verified payload and provenance proofs' jq 
     '.status=="prepared" and .dry_run==false and .build_manifest_sha256==$pin and
      any(.integrity_documents[];.name=="release-integrity.json") and .provenance_documents.statement.name=="release.intoto.jsonl" and
      .provenance_documents.signature.name=="release.intoto.jsonl.minisig"' "$CASE/result.json"
+cp "$CASE/result.json" "$CASE/prepared-receipt.json" || return 1
 jq -c .provenance_documents "$CASE/result.json" > "$CASE/prepared-documents.json" || return 1
 assert 'preparation only calls local proof writers' test "$(sort -u "$CASE/calls")" = "$(printf '%s\n' integrity-prepare sign-provenance)"
 assert 'preparation creates no remote finalization state' test ! -e "$CASE/state"
@@ -484,7 +485,17 @@ assert 'invalid prepared provenance performs no remote access or signing' test !
 mv "$CASE/held-signature" "$CASE/proofs/release.intoto.jsonl.minisig"
 run_code 'prepared provenance supports local authentication-only planning' 0 prepared --dry-run
 assert 'prepared planning creates no state' test ! -e "$CASE/state"
-run_code 'prepared signing policy publishes without a private key' 0 prepared --promote
+from_receipt() {
+    release_finalize --prepared-receipt "$CASE/prepared-receipt.json" --receipt-sha256 "$(_rf_hash "$CASE/prepared-receipt.json")" \
+        --artifacts "$CASE/artifacts" --build-manifest "$BUILD" --integrity-dir "$CASE/proofs" --public-key "$CASE/key.pub" \
+        --output-dir "$CASE/meta" --state-dir "$CASE/state" "$@"
+}
+run_code 'publisher uses the signing receipt without a private key' 0 from_receipt --promote
+assert 'publication retains the reviewed digest' jq -e --arg pin "$(_rf_hash "$CASE/prepared-receipt.json")" \
+    '.prepared_receipt_sha256==$pin and .status=="published"' "$CASE/result.json"
+run_code 'an exact receipt retry reuses completed publication' 0 from_receipt --promote
+run_code 'a retry cannot silently drop receipt selection' 2 prepared --promote
+assert 'reviewed publication promotes only once' test "$(count promote)" = 1
 assert 'prepared flow never calls a signer' test "$(count sign-provenance)" = 0
 assert 'prepared proof identity is retained exactly' jq -e --slurpfile docs "$CASE/prepared-documents.json" \
     '.integrity_policy.mode=="prepared" and .provenance_documents==$docs[0] and .phase=="published"' "$(state_file)"
