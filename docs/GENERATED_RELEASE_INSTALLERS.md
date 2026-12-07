@@ -90,6 +90,8 @@ and public executables receive **0755**. To ship a directory of assets together,
 such as `{"path":"share/demo/ui","artifact":"demo-linux.tar.gz","member":"dist/ui"}`.
 The installer copies the regular files beneath that signed archive directory,
 preserves relative paths, and records a digest for each installed file.
+A tree at `lib` or under `lib/` installs private libraries or loadable plugins
+from an archive matching the selected platform and compiler variant.
 See [runtime data directories](RELEASE_INSTALLATION.md#install-a-directory-of-runtime-data)
 for selection limits and collision rules.
 

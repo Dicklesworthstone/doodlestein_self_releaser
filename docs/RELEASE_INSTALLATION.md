@@ -259,17 +259,24 @@ selects every regular file under `dist/ui/` in the signed archive:
 
 For example, `dist/ui/assets/main.ef9c.js` is installed as
 `current/share/demo/ui/assets/main.ef9c.js`. Each entry names an archive
-directory and reserves its entire destination under `share/`. Files and
+directory and reserves its entire destination. Data trees go under `share/`. Files and
 other trees may occupy sibling paths. Overlapping selections, case-aliased
 destinations, invalid member names, links and trees containing no files are
-rejected. Empty files are included and empty directories are omitted.
+rejected. Data trees include empty files. Empty directories are omitted.
 All files receive mode 0644 and the directories needed to reach them receive
 mode 0755.
 
 A recipe may select up to 64 trees and 4096 runtime files after expansion,
 including any entries in `files`. Tree traversal visits at most 32768 files and
-subdirectories across all selections. Archives may be release-wide or selected
-for the installation platform and compiler variant. The installation receipt
+subdirectories across all selections. Data may come from a release-wide or
+platform archive. For private libraries or loadable plugins, set `path` to
+`lib` or a directory beneath it. For example,
+`{"path":"lib/plugins","artifact":"demo-linux.tar.gz","member":"dist/plugins"}`
+installs `dist/plugins/audio/backend.so` as `current/lib/plugins/audio/backend.so`.
+A library tree must come from the selected platform and compiler variant,
+and every installed member must be nonempty. Selecting `lib` reserves the
+whole library directory, including the names the platform loader resolves.
+The installation receipt
 lists each file's exact member, destination, digest and size. Generation
 reuse and rollback verify that expanded inventory. Generated release
 installers accept `trees` in their embedded recipes using the same rules.

@@ -281,7 +281,7 @@ def recipe(value, contract=None):
         need(isinstance(value["trees"], list) and len(value["trees"]) <= 64, "invalid runtime tree selections", 4)
         for item in value["trees"]:
             need(isinstance(item, dict) and set(item) == {"path", "artifact", "member"} and
-                 member(item["path"]) and item["path"].startswith("share/") and
+                 member(item["path"]) and (item["path"] == "lib" or item["path"].startswith(("share/", "lib/"))) and
                  name(item["artifact"]) and member(item["member"]), "invalid runtime tree selection", 4)
         if value["trees"]:
             value["trees"].sort(key=lambda item: item["path"])

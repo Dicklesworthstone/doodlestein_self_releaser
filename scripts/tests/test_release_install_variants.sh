@@ -521,6 +521,40 @@ def runtime_library_cases():
     selected = dict(schema_version=1, target=target, target_triple=gnu,
                     executables=[dict(name="app", artifact=archive, member="app")],
                     files=[dict(path="lib/" + soname, artifact=archive, member="libs/rev1/" + soname)])
+    # The loader resolves the SONAME directly beneath lib; a plugin directory
+    # keeps multiple versions with the same basename at their original paths.
+    tree_recipe = dict(selected)
+    del tree_recipe["files"]
+    tree_recipe["trees"] = [dict(path="lib", artifact=archive, member="libs/rev1")]
+    tree_result, tree_prefix = install("library-tree", snapshot, tree_recipe, policy_targets=matrix)
+    check("target-specific library tree activates", tree_result.get("activated") is True)
+    if tree_result.get("status") == "installed":
+        app = tree_prefix / "current/bin/app"
+        clean = {k: v for k, v in env.items() if not k.startswith("LD_")}
+        check("the dynamic loader finds a library installed by a root tree",
+              subprocess.check_output([app], env=clean, cwd=work, text=True).strip() == "1")
+        receipt = load(tree_prefix / "current/receipt.json")
+        library = tree_prefix / "current/lib" / soname
+        check("tree library receipt binds the archive member, variant, mode and bytes",
+              len(receipt["files"]) == 1 and receipt["files"][0]["member"] == "libs/rev1/" + soname and
+              receipt["files"][0]["target_triple"] == gnu and receipt["files"][0]["sha256"] == digest(library) and
+              receipt["files"][0]["mode"] == 0o644 and library.stat().st_mode & 0o777 == 0o644 and
+              library.stat().st_uid == os.geteuid() and library.parent.stat().st_mode & 0o777 == 0o755)
+        plugins = dict(selected, trees=[dict(path="lib/plugins", artifact=archive, member="libs")])
+        changed, _ = install("plugin-tree", snapshot, plugins, tree_prefix, extra=("--replace",), policy_targets=matrix)
+        inventory = {item["path"]: item for item in changed.get("files", [])}
+        plugin_paths = ["lib/plugins/rev%d/%s" % (i, soname) for i in (1, 2)]
+        check("plugin tree keeps distinct versions with identical library names",
+              changed.get("activated") is True and all(path in inventory for path in plugin_paths) and
+              inventory[plugin_paths[0]]["sha256"] != inventory[plugin_paths[1]]["sha256"])
+        if changed.get("status") == "installed":
+            import ctypes
+            check("installed native plugins can be loaded from their separate directories",
+                  [ctypes.CDLL(str(tree_prefix / "current" / path)).answer() for path in plugin_paths] == [1, 2])
+        before = data_state(tree_prefix)
+        overlapping = dict(selected, trees=tree_recipe["trees"])
+        install("library-tree-root-overlap", snapshot, overlapping, tree_prefix, 4, ("--replace",), matrix)
+        check("a root library tree reserves the library namespace", data_state(tree_prefix) == before)
     first, prefix = install("libraries", snapshot, selected, policy_targets=matrix)
     if first.get("status") != "installed":
         return
@@ -565,6 +599,13 @@ def runtime_library_cases():
     invoke(["bash", runtime / "release_install.sh", "describe-recipe", "--recipe",
             save(work / "library-shared-policy.json", bad), "--release-contract", contract_file,
             "--targets", ",".join(matrix)], 4, "release-wide library refused by independent contract")
+    for label, proposal, code in (
+            ("target-library-tree", tree_recipe, 0),
+            ("release-wide-library-tree", dict(tree_recipe, trees=[
+                dict(path="lib", artifact="resources.tar.gz", member="texts")]), 4)):
+        invoke(["bash", runtime / "release_install.sh", "describe-recipe", "--recipe",
+                save(work / (label + "-policy.json"), proposal), "--release-contract", contract_file,
+                "--targets", ",".join(matrix)], code, label + " independent asset contract")
     policy = dict(schema_version=1, repo=repo, tag=tag, source_sha=pin, builder=builder, targets=matrix, recipes=[selected])
     script = work / "native-install.sh"
     invoke([root / "dsr", "--json", "installer", "generate-release", "--policy", save(work / "native-policy.json", policy),
@@ -659,7 +700,10 @@ def runtime_tree_cases():
             ("raw", dict(shared, artifact="runtime.json"), [], 4),
             ("missing", dict(shared, member="missing"), [], 7),
             ("file-overlap", shared, [dict(path="share/app/web/icon", artifact="runtime.json")], 4),
-            ("library", dict(shared, path="lib/private"), [], 4)):
+            ("release-wide-library", dict(shared, path="lib/private"), [], 4),
+            ("foreign-library-variant", dict(docs, path="lib/plugins", artifact="payload-1.tar.xz"), [], 4),
+            ("empty-library", dict(docs, path="lib/plugins"), [], 7),
+            ("helper-tree", dict(docs, path="libexec/private"), [], 4)):
         bad = dict(selected, trees=[tree], files=extra_files)
         install("runtime-tree-" + label, snapshot, bad, prefix, status, ("--replace",), targets)
         check(label + " refusal preserves the active generation", data_state(prefix) == before)
