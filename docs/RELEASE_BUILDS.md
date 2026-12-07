@@ -673,6 +673,12 @@ finalizer engine, including its source, signature, SBOM, remote verification and
 recovery checks. Add `--promote` only when publishing the verified draft is intended.
 The sourced API is `release_finalize_build_plan` with the same arguments.
 
+To split signing from publication, use `--prepare-signatures-only --integrity-dir DIR`
+with your signing key and public key. This returns the verified local proofs. On the
+publishing machine, use `--prepared-signatures` with the same files and public key.
+Both modes accept `--require-provenance --provenance-builder ID`.
+See [prepared signed bundles](SIGNED_FINALIZATION.md) for the complete handoff.
+
 When producers export separate plans, pass the first to `--build-plan` and
 each additional plan to `--add-plan`. For example:
 

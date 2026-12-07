@@ -10119,6 +10119,7 @@ USAGE:
     dsr release finalize <tool> <version> [--artifacts <dir>] --create-response <path> --dispatch [--dispatch-repos <list>]
     dsr release finalize --build-plan PLAN [--add-plan PLAN ...] --build-dir DIR [--build-jobs N] [--dry-run]
     dsr release finalize --build-set SET --bundle-dir DIR [--dry-run]
+    dsr release finalize --build-set SET --bundle-dir DIR --prepare-signatures-only --integrity-dir DIR --public-key FILE [--secret-key FILE]
 
 Matrix modes accept the packaging and signing options in docs/RELEASE_BUILDS.md.
 Use --create-draft to create a draft and --promote to publish after verification.

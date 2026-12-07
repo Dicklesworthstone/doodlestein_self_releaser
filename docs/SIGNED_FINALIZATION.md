@@ -1,15 +1,29 @@
 # Prepared signed bundles in release finalization
 
-The finalizer can now consume the authenticated bundle produced by
-`src/release_integrity.sh prepare`. It reuses that module's existing verification
-and publication implementations; it does not introduce another signer, publisher,
-or integrity-manifest format.
+Prepare the release proofs on the signing machine after collecting the complete build set.
+The preparation command authenticates payloads, checksums and the integrity inventory.
+With the provenance options it also generates and signs the manifest-backed SLSA statement.
+This step uses the build inputs and signing key locally and requires no GitHub release or credentials.
+
+```bash
+dsr release finalize --build-set /srv/build-set.json --bundle-dir /srv/bundle \
+  --prepare-signatures-only --integrity-dir /srv/proofs \
+  --public-key /srv/keys/release.pub --secret-key /srv/keys/release.key \
+  --require-provenance --provenance-builder https://build.example.org/release
+```
+
+The `prepared` receipt lists the proof filenames and their SHA-256 digests. A retry
+verifies completed signatures and reuses them. Transfer the proof files, the exact
+build manifest and its payloads to the publishing machine. Supply its independently
+trusted public key and select the same builder to authenticate provenance. The signing
+key stays on the signing machine.
 
 ```bash
 bash src/release_finalize.sh /path/to/artifacts \
   --repo owner/tool --tag v1.2.3 --sha FULL_40_CHARACTER_COMMIT \
   --upload-payloads --build-manifest /path/to/build-manifest.json \
   --prepared-signatures --integrity-dir /path/to/prepared-proofs \
+  --require-provenance --provenance-builder https://build.example.org/release \
   --public-key /path/to/independently-trusted-minisign.pub \
   --output-dir /path/to/sbom-metadata --promote \
   --tool tool --dispatch-repos owner/checksums,owner/formulas
@@ -21,8 +35,8 @@ proof directory contains `release-integrity.json`, its detached signature,
 canonical `checksums.sha256`, the checksum signature, and every named payload
 signature. The caller selects the trusted public key independently of the release
 and bundle. In this mode, finalization never reads a private signing key,
-generates keys, or signs anything. Prepare the bundle separately using the
-existing integrity API. The separate `--require-signatures` mode on current main
+generates keys, or signs anything. For an integrity-only bundle, omit the two
+provenance options on both machines. The separate `--require-signatures` mode on current main
 still prepares missing signatures when authorized; this change does not remove it.
 
 The signed bundle is optional; the existing unsigned finalization path remains

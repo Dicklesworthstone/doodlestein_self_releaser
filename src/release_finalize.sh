@@ -33,7 +33,7 @@ _rf_build_plan_selection_matches() {
 _rf_build_set_execute() {
     set -uo pipefail
     local plan='' bundle='' dry="${DRY_RUN:-false}" option value work canonical
-    local require_signatures=false prepared=false create=false promote=false dispatch=''
+    local require_signatures=false prepare_only=false prepared=false create=false promote=false dispatch=''
     local require_provenance=false provenance_builder=''
     local public='' secret='' integrity='' notes='' title='' prerelease=false retry_creation=false
     local dispatch_run='' dispatch_state='' retry_delivery=false format=spdx metadata='' state=''
@@ -69,9 +69,10 @@ _rf_build_set_execute() {
                 case "$option" in --build-set|--bundle-dir|--build-plan|--build-dir|--build-jobs|--packaging-recipe|--packaging-source-repo) ;; *) forwarded+=("$option" "$value") ;; esac
                 shift 2 ;;
             --dry-run) dry=true; shift ;;
-            --require-signatures|--prepared-signatures|--create-draft|--promote|--prerelease|--retry-creation|--retry-uncertain|--require-provenance)
+            --require-signatures|--prepare-signatures-only|--prepared-signatures|--create-draft|--promote|--prerelease|--retry-creation|--retry-uncertain|--require-provenance)
                 case "$option" in
                     --require-signatures) require_signatures=true ;; --prepared-signatures) prepared=true ;;
+                    --prepare-signatures-only) prepare_only=true; require_signatures=true ;;
                     --require-provenance) require_provenance=true ;;
                     --create-draft) create=true ;; --promote) promote=true ;; --prerelease) prerelease=true ;;
                     --retry-creation) retry_creation=true ;; --retry-uncertain) retry_delivery=true ;;
@@ -95,6 +96,11 @@ _rf_build_set_execute() {
            -z "${seen[--add-plan]:-}" ]] || return 4
     fi
     case "$format" in spdx|spdx-json|cyclonedx|cdx|cyclonedx-json) ;; *) return 4 ;; esac
+    if [[ "$prepare_only" == true ]]; then
+        [[ -n "$integrity" && "$prepared" == false && "$create" == false && "$promote" == false && -z "$dispatch" ]] || {
+            _rf_log '--prepare-signatures-only needs --integrity-dir and excludes publication and dispatch options'; return 4;
+        }
+    fi
     if [[ "$prepared" == true ]]; then
         [[ "$require_signatures" == false && -z "$secret" && -n "$public" && -n "$integrity" ]] || return 4
     elif [[ "$require_signatures" == true ]]; then
@@ -317,8 +323,12 @@ _rf_build_set_execute() {
     release_finalize "$selected_artifacts" --repo "$repo" --tag "$tag" --sha "$sha" \
         --upload-payloads --build-manifest "$selected_manifest" --build-manifest-sha256 "$selected_pin" \
         "${forwarded[@]}" > "$work/finalization.json" || rc=$?
-    jq -es --argjson rc "$rc" 'length==1 and (.[0]|.kind=="dsr-release-finalization-result" and
-        .exit_code==$rc and (if $rc==0 then (.status=="ready" or .status=="published" or .status=="complete") else true end))' \
+    jq -es --argjson rc "$rc" --argjson local_only "$prepare_only" --arg pin "$selected_pin" --arg dir "$integrity" '
+        length==1 and (.[0]|.kind=="dsr-release-finalization-result" and .exit_code==$rc and
+            (if $rc!=0 then true elif $local_only then
+                .status=="prepared" and .stage=="signatures" and .dry_run==false and
+                .build_manifest_sha256==$pin and .integrity_dir==$dir and (.integrity_documents|type=="array" and length>0)
+             else (.status=="ready" or .status=="published" or .status=="complete") end))' \
         "$work/finalization.json" >/dev/null || return 7
     [[ "$(_slsa_sha256 "$bundle/release/build-manifest.json")" == "$pin" ]] || return 7
     [[ "$(_slsa_sha256 "$selected_manifest")" == "$selected_pin" ]] || return 7

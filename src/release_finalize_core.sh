@@ -349,7 +349,9 @@ _rf_provenance_plan() {
     hash=$(printf '%s\n' "$statement" | _rf_digest) || return $?
     jq -ceS --arg tag "$tag" --arg sha "$sha" --arg builder "$builder" --arg token "$token" \
         --arg pin "$pin" --arg hash "$hash" '
-        if .version==$tag and .source.git_sha==$sha then
+        if any(.artifacts[].name | ascii_downcase; .=="release.intoto.jsonl" or .=="release.intoto.jsonl.minisig")
+        then error("payload name collides with a release provenance document")
+        elif .version==$tag and .source.git_sha==$sha then
             {required:true,builder:$builder,public_key:$token,build_manifest_sha256:$pin,
              invocation_id:.run_id,targets:([.artifacts[].target|select(.!="additional")]|unique|sort),
              artifact_count:(.artifacts|length),statement:{name:"release.intoto.jsonl",sha256:$hash}}
@@ -802,6 +804,61 @@ _rf_dispatch_guard() {
 
 # The owned runner supplies the private child shell. A further subshell here
 # would let its intermediary exit before this lock-owning waiter has drained.
+# Copy a previously admitted manifest before it reaches any signer or publisher.
+_rf_snapshot_manifest() {
+    local manifest="$1" pin="$2" snapshot
+    [[ "$(_rf_hash "$manifest")" == "$pin" ]] || return 2
+    snapshot=$(mktemp "$3/build-manifest.XXXXXXXX") || return 1
+    cp -- "$manifest" "$snapshot" && chmod 400 "$snapshot" || return 1
+    [[ "$(_rf_hash "$snapshot")" == "$pin" && "$(_rf_hash "$manifest")" == "$pin" ]] || return 2
+    printf '%s\n' "$snapshot"
+}
+
+# Both publication and local proof preparation sign the pinned manifest and key.
+_rf_sign_integrity() {
+    local -a args=("$root" --build-manifest "$build_snapshot" --repo "$repo" --tag "$tag" --sha "$sha"
+        --public-key "$public_snapshot" --output-dir "$integrity_dir")
+    [[ -z "$secret_key" ]] || args+=(--secret-key "$secret_key")
+    release_prepare_integrity "${args[@]}" > "$work/integrity-prepare.json"
+}
+
+_rf_prepare_signatures_only() (
+    local work cleanup build_pin build_snapshot public_snapshot verified provenance_documents=null
+    build_pin=$(jq -er .manifest_sha256 <<< "$integrity_selection") || return 1
+    if [[ "$dry" == false ]]; then
+        work=$(mktemp -d "${TMPDIR:-/tmp}/dsr-signatures.XXXXXXXX") || return 1
+        printf -v cleanup 'rm -rf -- %q' "$work"
+        # shellcheck disable=SC2064
+        trap "$cleanup" EXIT
+        trap 'exit 5' HUP INT TERM
+        build_snapshot=$(_rf_snapshot_manifest "$build_manifest" "$build_pin" "$work") || return $?
+        public_snapshot="$work/trusted-minisign.pub"
+        printf 'untrusted comment: pinned finalization key\n%s\n' "$integrity_token" > "$public_snapshot" || return 1
+        _rf_sign_integrity || return $?
+        if [[ "$require_provenance" == true ]]; then
+            provenance_documents=$(_rf_provenance_prepare "$root" "$build_snapshot" "$repo" "$public_snapshot" \
+                "$secret_key" "$integrity_dir" "$provenance_policy" false) || return $?
+        fi
+        verified=$(_rf_prepared_integrity_plan "$root" "$integrity_dir" "$public_snapshot" "$repo" "$tag" "$sha") || return $?
+        [[ "$(jq -cS .selection <<< "$verified")" == "$integrity_selection" ]] || return 2
+        if [[ "$require_provenance" == true ]]; then
+            _rf_provenance_records_gate "$integrity_dir" "$provenance_documents" || return $?
+        fi
+        [[ "$(_rf_hash "$build_manifest")" == "$build_pin" && "$(signing_public_key_token "$public_key")" == "$integrity_token" ]] || return 2
+    else
+        verified=null
+    fi
+    jq -cn --arg repo "$repo" --arg tag "$tag" --arg sha "$sha" --arg pin "$build_pin" --arg key "$integrity_token" \
+        --arg dir "$integrity_dir" --argjson dry "$dry" --slurpfile bundle /dev/fd/3 \
+        --slurpfile policy /dev/fd/4 --slurpfile provenance /dev/fd/5 '
+        {kind:"dsr-release-finalization-result",exit_code:0,stage:"signatures",
+         status:(if $dry then "planned" else "prepared" end),dry_run:$dry,
+         repo:$repo,tag:$tag,expected_sha:$sha,build_manifest_sha256:$pin,public_key:$key,
+         integrity_dir:$dir,integrity_documents:$bundle[0].documents,
+         provenance_policy:$policy[0],provenance_documents:$provenance[0]}' \
+        3<<< "$verified" 4<<< "$provenance_policy" 5<<< "$provenance_documents"
+)
+
 _rf_execute() {
     set -uo pipefail
     umask 077
@@ -816,7 +873,7 @@ _rf_execute() {
     local build_snapshot='' build_pin='' public_snapshot='' integrity_documents=''
     local _RF_INTEGRITY_ROOT='' _RF_INTEGRITY_OUTPUT='' _RF_INTEGRITY_SELECTION='' _RF_INTEGRITY_DOCUMENTS=''
     local _RF_INTEGRITY_BUILD='' _RF_INTEGRITY_ASSETS=''
-    local prepared_signatures=false prepared_plan=null integrity_snapshot='' integrity_work=''
+    local prepare_only=false prepared_signatures=false prepared_plan=null integrity_snapshot='' integrity_work=''
     local _RF_PREPARED_PUBLIC_KEY='' _RF_PREPARED_TOKEN=''
     local create_draft=false release_name='' release_notes='' prerelease=false retry_creation=false
     local preparation_plan=null preparation_result=null preparation_notes=''
@@ -864,6 +921,7 @@ _rf_execute() {
             --retry-creation) retry_creation=true; shift ;;
             --upload-payloads) upload_payloads=true; shift ;;
             --require-signatures) require_signatures=true; shift ;;
+            --prepare-signatures-only) prepare_only=true; require_signatures=true; shift ;;
             --prepared-signatures) prepared_signatures=true; shift ;;
             --dry-run|-n) dry=true; shift ;;
             --retry-uncertain) retry_uncertain=true; shift ;;
@@ -871,6 +929,13 @@ _rf_execute() {
             *) [[ -z "$root" ]] || return 4; root="$1"; shift ;;
         esac
     done
+    if [[ "$prepare_only" == true ]]; then
+        [[ -n "$integrity_dir" && "$prepared_signatures" == false && "$create_draft" == false &&
+           "$promote" == false && "$prerelease" == false && "$retry_creation" == false && "$retry_uncertain" == false &&
+           -z "$release_name$release_notes$tool$dispatch_repos$dispatch_run$dispatch_root" ]] || {
+            _rf_log '--prepare-signatures-only needs --integrity-dir and excludes publication and dispatch options'; return 4;
+        }
+    fi
     if [[ -n "$expected_build_pin" && -z "$build_manifest" ]]; then
         _rf_log '--build-manifest-sha256 requires --build-manifest'; return 4
     fi
@@ -972,6 +1037,10 @@ _rf_execute() {
                 "$integrity_dir" "$provenance_policy" true) || return $?
         fi
     fi
+    if [[ "$prepare_only" == true ]]; then
+        _rf_prepare_signatures_only
+        return $?
+    fi
     if [[ "$create_draft" == true ]]; then
         [[ "$upload_payloads" == true ]] || { _rf_log '--create-draft requires --upload-payloads and --build-manifest'; return 4; }
         [[ -z "$selected" || "$promote" == true ]] || { _rf_log 'Creating a draft for dispatch requires --promote'; return 4; }
@@ -1066,12 +1135,7 @@ _rf_execute_locked() {
         else
             build_pin=$(jq -r '.manifest_sha256' <<< "$upload_plan") || return 1
         fi
-        [[ "$(_rf_hash "$build_manifest")" == "$build_pin" ]] || return 2
-        build_snapshot=$(mktemp "$work/build-manifest.XXXXXXXX") || return 1
-        cp -- "$build_manifest" "$build_snapshot" || return 1
-        chmod 400 "$build_snapshot" || return 1
-        [[ "$(_rf_hash "$build_snapshot")" == "$build_pin" &&
-           "$(_rf_hash "$build_manifest")" == "$build_pin" ]] || return 2
+        build_snapshot=$(_rf_snapshot_manifest "$build_manifest" "$build_pin" "$work") || return $?
     fi
     local context context_key initial_draft observed_context selected_inventory
     if [[ "$create_draft" == true ]]; then
@@ -1203,10 +1267,7 @@ _rf_execute_locked() {
         if [[ "$prepared_signatures" == true ]]; then
             _ri_local_unchanged "$root" "$integrity_dir" "$integrity_selection" "$integrity_documents" "$work" || return $?
         else
-            local -a sign_args=("$root" --build-manifest "$build_snapshot" --repo "$repo" --tag "$tag" --sha "$sha"
-                --public-key "$public_snapshot" --output-dir "$integrity_dir")
-            [[ -z "$secret_key" ]] || sign_args+=(--secret-key "$secret_key")
-            release_prepare_integrity "${sign_args[@]}" > "$work/integrity-prepare.json" || return $?
+            _rf_sign_integrity || return $?
         fi
         _ri_verify_set "$root" "$integrity_dir" "$repo" "$tag" "$sha" "$integrity_token" "$work" || return $?
         _ri_matches_selection "$integrity_dir/release-integrity.json" "$integrity_selection" || return 2
@@ -1555,6 +1616,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
                 'Manifest identity: --build-manifest-sha256 HEX pins the exact selected build-manifest bytes.' \
                 'Signatures: --require-signatures --build-manifest FILE --public-key FILE [--secret-key FILE] [--integrity-dir DIR]' \
                 'Provenance: --require-provenance --provenance-builder ID (requires a signature policy and build manifest)' \
+                'Local signing: --prepare-signatures-only --integrity-dir DIR --build-manifest FILE --public-key FILE [--secret-key FILE]' \
                 'Prepared only: --prepared-signatures --integrity-dir DIR --public-key FILE (never signs; build manifest optional unless uploading)' \
                 'Handoff: --tool NAME --dispatch-repos OWNER/A,OWNER/B [--dispatch-run-id ID] [--dispatch-state-dir DIR] [--retry-uncertain]' \
                 'Interactive terminals require Python 3 to preserve signing prompts and terminal ownership.' \

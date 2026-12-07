@@ -79,12 +79,14 @@ source "$CORE_DIR/slsa.sh"
 # Keep the real result wrapper and process supervisor. Only the network engine
 # is replaced, after checking the actual complete collector output below.
 _rf_execute() {
-    local root=$1 manifest='' repo='' tag='' sha='' promoted=false
+    local root=$1 manifest='' repo='' tag='' sha='' promoted=false local_only=false dir='' pin=''
     jq -cn --args '$ARGS.positional' -- "$@" >> "$FIXTURE_FINALIZE_CALLS"
     shift
     while (($#)); do
         case "$1" in
             --build-manifest) manifest=$2; shift 2 ;;
+            --build-manifest-sha256) pin=$2; shift 2 ;; --integrity-dir) dir=$2; shift 2 ;;
+            --prepare-signatures-only) local_only=true; shift ;;
             --repo) repo=$2; shift 2 ;; --tag) tag=$2; shift 2 ;; --sha) sha=$2; shift 2 ;;
             --promote) promoted=true; shift ;;
             *) shift ;;
@@ -117,6 +119,12 @@ Path(str(path)+'.published').write_text('late publication')
 CHILD
             ;;
     esac
+    if [[ "$local_only" == true ]]; then
+        jq -cn --arg pin "$pin" --arg dir "$dir" '{kind:"dsr-release-finalization-result",status:"prepared",
+            stage:"signatures",exit_code:0,dry_run:false,build_manifest_sha256:$pin,integrity_dir:$dir,
+            integrity_documents:[{name:"release-integrity.json"}]}'
+        return
+    fi
     jq -cn --argjson promoted "$promoted" '{kind:"dsr-release-finalization-result",status:(if $promoted then "published" else "ready" end),
         exit_code:0,dry_run:false,promotion_attempted:$promoted,verification:{fixture:true}}'
 }
@@ -225,6 +233,12 @@ exec "$MATRIX_REAL_JQ" "$@"
               build_log.read_text().splitlines().count('darwin/arm64') == 2 and
               ready['promotion_attempted'] is False and len(publish_log.read_text().splitlines()) == 1)
         set_args = ['--build-set', str(output/'build-set.json'), '--bundle-dir', str(output/'bundle')]
+        proofs = str(work/'public-proof-output')
+        local_result = invoke([*set_args, '--prepare-signatures-only', '--public-key', str(planfile),
+                               '--integrity-dir', proofs], 0, 'success')
+        check('public build-set preparation retains the verified bundle and its local receipt',
+              local_result['status'] == 'prepared' and local_result['integrity_dir'] == proofs and
+              local_result['bundle']['manifest_sha256'] == local_result['build_manifest_sha256'])
         promoted = invoke([*set_args, '--promote'], 0, 'success')
         check('explicit build-set promotion reuses the verified bundle', promoted['status'] == 'published'
               and promoted['promotion_attempted'] and len(build_log.read_text().splitlines()) == 3)
@@ -244,6 +258,8 @@ exec "$MATRIX_REAL_JQ" "$@"
         ['--state-dir',str(output/'attempts')], ['--output-dir',str(output/'completed')],
         ['--output-dir',str(output/'bundle/release/artifacts')],
         ['--create-draft','--dispatch-repos','owner/consumer'], ['--format','unknown'],
+        ['--prepare-signatures-only','--public-key',str(planfile)],
+        ['--prepare-signatures-only','--public-key',str(planfile),'--integrity-dir',str(work/'proofs'),'--promote'],
     ):
         run(options,4)
         check('invalid policy never starts a build or creates state',not output.exists() and not calls.exists())

@@ -439,12 +439,38 @@ jq '.build_environments=[{target:"linux/amd64",private_environment:("x"*150000)}
 cp "$CASE/large.json" "$BUILD"
 run_code 'large private build evidence reaches the provenance gate' 0 finalize --promote
 assert 'private environment is not published inside the statement' test "$(wc -c < "$CASE/proofs/release.intoto.jsonl")" -lt 10000
+new_case proof-name-collision
+add_companion Release.Intoto.Jsonl.Minisig additional 'selected payload with a reserved name'
+run_code 'payload and provenance names must be disjoint before signing' 4 finalize --prepare-signatures-only
+assert 'proof-name collision performs no signing or release operations' test ! -s "$CASE/calls"
 new_case prepared
-release_prepare_integrity "$CASE/artifacts" --build-manifest "$BUILD" --repo owner/tool --tag v1.0.0 --sha "$SOURCE_SHA" \
-    --public-key "$CASE/key.pub" --output-dir "$CASE/proofs" || exit 1
-POLICY=$(_rf_provenance_plan "$BUILD" owner/tool v1.0.0 "$SOURCE_SHA" "$BUILDER" "$TOKEN" "$(_rf_hash "$BUILD")") || exit 1
-_rf_provenance_prepare "$CASE/artifacts" "$BUILD" owner/tool "$CASE/key.pub" "$CASE/key.key" \
-    "$CASE/proofs" "$POLICY" false > "$CASE/prepared-documents.json" || exit 1
+prepare_offline() {
+    release_finalize "$CASE/artifacts" --repo owner/tool --tag v1.0.0 --sha "$SOURCE_SHA" \
+        --build-manifest "$BUILD" --build-manifest-sha256 "$(_rf_hash "$BUILD")" \
+        --prepare-signatures-only --public-key "$CASE/key.pub" --secret-key "$CASE/key.key" --integrity-dir "$CASE/proofs" \
+        --require-provenance --provenance-builder "$BUILDER" "$@"
+}
+for opt in --create-draft --promote --prepared-signatures; do
+    run_code 'offline preparation rejects release operations' 4 prepare_offline "$opt"
+done
+run_code 'offline preview selects signed provenance without writing proofs' 0 prepare_offline --dry-run
+assert 'offline preview identifies its scope and leaves no signed receipts' jq -e \
+    '.status=="planned" and .stage=="signatures" and .integrity_documents==null and .provenance_documents==null' "$CASE/result.json"
+assert 'early rejection and preview avoid transport and signing' test ! -s "$CASE/calls"
+assert 'preview leaves the output directory empty' test -z "$(ls -A "$CASE/proofs")"
+run_code 'prepare transferable signatures without release access' 0 prepare_offline
+assert 'local receipt identifies the verified payload and provenance proofs' jq -e --arg pin "$(_rf_hash "$BUILD")" \
+    '.status=="prepared" and .dry_run==false and .build_manifest_sha256==$pin and
+     any(.integrity_documents[];.name=="release-integrity.json") and .provenance_documents.statement.name=="release.intoto.jsonl" and
+     .provenance_documents.signature.name=="release.intoto.jsonl.minisig"' "$CASE/result.json"
+jq -c .provenance_documents "$CASE/result.json" > "$CASE/prepared-documents.json" || return 1
+assert 'preparation only calls local proof writers' test "$(sort -u "$CASE/calls")" = "$(printf '%s\n' integrity-prepare sign-provenance)"
+assert 'preparation creates no remote finalization state' test ! -e "$CASE/state"
+run_code 'repeat preparation reauthenticates the same proof pair' 0 prepare_offline
+assert 'complete provenance is never signed twice' test "$(count sign-provenance)" = 1
+assert 'repeat preserves exact proof digests' jq -e --slurpfile first "$CASE/prepared-documents.json" \
+    '.provenance_documents==$first[0]' "$CASE/result.json"
+rm "$CASE/key.key" || return 1
 : > "$CASE/calls"
 prepared() {
     release_finalize "$CASE/artifacts" --repo owner/tool --tag v1.0.0 --sha "$SOURCE_SHA" --build-manifest "$BUILD" \
