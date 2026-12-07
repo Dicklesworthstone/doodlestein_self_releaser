@@ -313,6 +313,9 @@ def validate(value, plan_dir=None):
                 path(job["manifest"]); path(job["artifacts_dir"])
             else:
                 require(sha(job.get("archive_sha256")), "archive import requires a transport SHA-256", 4)
+                if "manifest" in fields:
+                    path(job["manifest"])
+                    fields.remove("manifest")
                 if fields == {"archive", "archive_sha256", "manifest_sha256"}:
                     archive = job["archive"]
                     if isinstance(archive, str) and "/" not in archive:
@@ -926,6 +929,8 @@ def import_job(job, attempt):
         transport = ["github", plan["repo"], plan["source_sha"], str(source["run_id"]), str(source["artifact_id"])]
     else:
         transport = ["local", str(plain(path(job["archive"]), "file"))]
+    if "manifest" in job:
+        transport = ["--manifest", str(plain(path(job["manifest"]), "file")), *transport]
     stage = attempt / "transport"
     plain(stage)
     stage.mkdir(mode=0o700)

@@ -699,6 +699,33 @@ sys.stdout.buffer.write((root / files[endpoint]).read_bytes())
         check("GitHub acquisition uses the pinned repository and artifact ID",
               hosted["publishable"] and (service / "calls").read_text().splitlines() ==
               ["repos/owner/demo/actions/artifacts/57", "repos/owner/demo/actions/artifacts/57/zip"])
+        # Ordinary CI producers may upload just the selected binaries. Their
+        # original manifest can be transferred and reviewed independently.
+        sidecar = work / "reviewed-actions-manifest.json"
+        shutil.copyfile(delivered, sidecar)
+        transport = service / "delivery.zip"
+        with zipfile.ZipFile(transport, "w", zipfile.ZIP_DEFLATED) as flat:
+            for entry in inventory:
+                flat.write(artifact_dir / entry["name"], entry["name"])
+        pin = sha(transport)
+        encode(service / "metadata.json", dict(registry, size_in_bytes=transport.stat().st_size, digest="sha256:" + pin))
+        detached = dict(actions_job, manifest=str(sidecar), archive_sha256=pin)
+        encode(portable_plan, dict(single, builds=[dict(detached, manifest_sha256="0"*64)]))
+        calls_before = (service / "calls").read_bytes()
+        remote(work / "actions-wrong-manifest", exit_code=1, status="partial")
+        check("wrong detached manifest stops before GitHub acquisition", (service / "calls").read_bytes() == calls_before)
+        encode(portable_plan, dict(single, builds=[detached]))
+        detached_dest = work / "actions-detached"
+        check("independent manifest admits a flat Actions delivery", remote(detached_dest)["publishable"])
+        sidecar.unlink()
+        public_env["DSR_ACTIONS_OFFLINE"] = "1"
+        calls_before = (service / "calls").read_bytes()
+        check("verified CI artifacts resume after the service and manifest go offline",
+              remote(detached_dest)["publishable"] and (service / "calls").read_bytes() == calls_before)
+        public_env.pop("DSR_ACTIONS_OFFLINE")
+        shutil.copyfile(archive, transport)
+        encode(service / "metadata.json", registry)
+        encode(portable_plan, dict(single, builds=[actions_job]))
         for key, new_value in (("expired", True), ("digest", "sha256:" + "0"*64), ("id", 58),
                                ("workflow_run.id", 92), ("workflow_run.head_sha", "b"*40),
                                ("workflow_run.head_repository_id", 111)):

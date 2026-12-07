@@ -38,6 +38,82 @@ assert 'receiver retained the original manifest bytes' cmp -s "$producer/manifes
 assert 'imported binary is executable' test -x "$WORK/consumer/completed/linux/artifacts/tool-linux"
 assert 'receiver retained identical payload bytes' cmp -s "$producer/artifacts/tool-linux" "$WORK/consumer/completed/linux/artifacts/tool-linux"
 
+# CI workflows can upload ordinary release assets alongside, or separately from,
+# the reviewed producer manifest. Keep the producer's exact names and bytes.
+cp "$producer/manifest.json" "$WORK/selected-manifest.json" || exit 1
+python3 -I - "$WORK" "$producer" "$zip" <<'PY' || exit 1
+import json
+from pathlib import Path
+import sys
+import zipfile
+
+work, producer, shard = map(Path, sys.argv[1:])
+manifest = producer / "manifest.json"
+names = [a["name"] for a in json.loads(manifest.read_bytes())["artifacts"]]
+for layout in ("flat", "embedded", "mixed", "unlisted", "corrupt"):
+    with zipfile.ZipFile(work / (layout + "-delivery.zip"), "w", zipfile.ZIP_DEFLATED) as archive:
+        for i, name in enumerate(names):
+            source = producer / "artifacts" / name
+            if layout == "corrupt" and i == 0:
+                archive.writestr(name, b"x" * source.stat().st_size)
+            else:
+                archive.write(source, "artifacts/" + name if layout == "mixed" and i == 0 else name)
+        if layout in ("embedded", "mixed"):
+            archive.write(manifest, "build-manifest.json")
+        if layout == "unlisted":
+            archive.writestr("unreviewed.txt", b"extra")
+with zipfile.ZipFile(work / "zip-payload-delivery.zip", "w") as archive:
+    archive.write(shard, "deliverable.zip")
+PY
+delivery_plan() {
+    local archive="$WORK/$1-delivery.zip" manifest="$2"
+    jq --arg archive "$archive" --arg digest "$(_slsa_sha256 "$archive")" --arg manifest "$manifest" '
+        .builds[0] += {archive:$archive,archive_sha256:$digest} |
+        if $manifest!="" then .builds[0].manifest=$manifest else . end' \
+        "$WORK/plan.json" > "$WORK/$1-plan.json"
+}
+for layout in embedded flat; do
+    manifest=''
+    if [[ "$layout" == flat ]]; then manifest="$WORK/selected-manifest.json"; fi
+    delivery_plan "$layout" "$manifest" || exit 1
+    run_code "import CI assets with the $layout layout" 0 "$ROOT/dsr" --json release build-plan \
+        --plan "$WORK/$layout-plan.json" --output-dir "$WORK/$layout-run"
+    assert "$layout retains the original manifest bytes" cmp -s "$producer/manifest.json" \
+        "$WORK/$layout-run/completed/linux/build-manifest.json"
+    assert "$layout retains executable permissions carried by the ZIP" test -x \
+        "$WORK/$layout-run/completed/linux/artifacts/tool-linux"
+    assert "$layout retains the selected executable bytes" cmp -s "$producer/artifacts/tool-linux" \
+        "$WORK/$layout-run/completed/linux/artifacts/tool-linux"
+done
+for layout in mixed unlisted corrupt; do
+    manifest="$WORK/selected-manifest.json"
+    if [[ "$layout" == mixed ]]; then manifest=''; fi
+    delivery_plan "$layout" "$manifest" || exit 1
+    run_code "reject $layout CI delivery" 1 "$ROOT/dsr" --json release build-plan \
+        --plan "$WORK/$layout-plan.json" --output-dir "$WORK/$layout-run"
+    assert "$layout fails before publishing a recovery candidate" jq -e \
+        '.jobs.linux.candidate==null and .jobs.linux.complete==null' "$WORK/$layout-run/state.json"
+done
+jq 'del(.builds[0].manifest_sha256)' "$WORK/flat-plan.json" > "$WORK/unpinned-detached.json" || exit 1
+run_code 'require an independent manifest pin for a detached delivery' 4 "$ROOT/dsr" --json release build-plan \
+    --plan "$WORK/unpinned-detached.json" --output-dir "$WORK/unpinned-detached-run"
+mv "$WORK/selected-manifest.json" "$WORK/offline-manifest.json" || exit 1
+mv "$WORK/flat-delivery.zip" "$WORK/offline-delivery.zip" || exit 1
+run_code 'resume with both producer inputs offline' 0 "$ROOT/dsr" --json release build-plan \
+    --plan "$WORK/flat-plan.json" --output-dir "$WORK/flat-run"
+assert 'offline resume reuses the verified attempt' jq -e \
+    '(.jobs.linux.attempts|length)==1' "$WORK/flat-run/state.json"
+jq --arg hash "$(_slsa_sha256 "$zip")" --argjson size "$(wc -c < "$zip")" '
+    .artifacts=[.artifacts[0]+{name:"deliverable.zip",archive_format:"zip",sha256:$hash,size_bytes:$size}]' \
+    "$producer/manifest.json" > "$WORK/zip-manifest.json" || exit 1
+delivery_plan zip-payload "$WORK/zip-manifest.json" || exit 1
+jq --arg hash "$(_slsa_sha256 "$WORK/zip-manifest.json")" '.builds[0].manifest_sha256=$hash' \
+    "$WORK/zip-payload-plan.json" > "$WORK/single-zip-plan.json" || exit 1
+run_code 'a separately selected single ZIP remains a release asset' 0 "$ROOT/dsr" --json release build-plan \
+    --plan "$WORK/single-zip-plan.json" --output-dir "$WORK/single-zip-run"
+assert 'the ZIP is retained byte for byte as a deliverable' cmp -s "$zip" \
+    "$WORK/single-zip-run/completed/linux/artifacts/deliverable.zip"
+
 # actions/upload-artifact can wrap an already exported shard in its own ZIP.
 python3 -I - "$WORK" "$zip" <<'PY' || exit 1
 from pathlib import Path

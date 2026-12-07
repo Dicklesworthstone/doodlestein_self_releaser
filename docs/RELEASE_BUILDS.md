@@ -85,6 +85,18 @@ and content checks as a directory import. A completed job is retained and
 reverified on subsequent runs, even if the ZIP has been removed. Existing
 `manifest` plus `artifacts_dir` jobs continue to work.
 
+CI producers can put `build-manifest.json` and every selected asset directly
+at the root of a ZIP. If the producer uploads only the assets, add a
+`manifest` field to the import job with the absolute path to the separately
+delivered producer manifest. This also works with `github_artifact` below.
+Supply `manifest_sha256` for those exact manifest bytes and `archive_sha256`
+for the delivered ZIP. The coordinator checks the separate manifest before
+requesting an Actions artifact. Each asset must appear once under the exact
+name recorded in the manifest. Extra files or a mixture of flat and prefixed
+paths fail admission. A single selected ZIP remains a release asset when the
+manifest is supplied separately. Executable bits are preserved when the ZIP
+records Unix permissions.
+
 If collection fails or is interrupted after the manifest has been selected,
 the coordinator keeps that attempt's private transport and extracted files.
 Repeating the same plan and output directory retries admission from those
@@ -318,7 +330,7 @@ when the plan requests default features; a producer cannot silently disable
 defaults or add features to that plan. Multiple requested binaries must all pass the
 existing source, resolved-feature, and executable checks.
 
-An import job has exactly `id`, `driver: "import"`, `targets`, `manifest`,
+A directory import job uses `id`, `driver: "import"`, `targets`, `manifest`,
 `manifest_sha256`, and `artifacts_dir`. It can be combined with either build
 driver. It never runs a compiler, and its output hash must be selected in advance.
 
