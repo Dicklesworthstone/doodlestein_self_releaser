@@ -479,10 +479,18 @@ def rollback_retained(args):
     need(re.fullmatch(r"[0-9a-f]{64}", args.generation) and 1 <= args.timeout <= 86400,
          "expected a generation SHA-256 and timeout from 1 to 86400 seconds", 4)
     prefix, public = plain(args.prefix, "dir"), plain(args.public_key, "file")
-    need(public != prefix and prefix not in public.parents and public != Path(str(prefix) + ".lock"),
-         "use a trust key outside the installation prefix and lock", 4)
     need(public.stat().st_size <= 8192, "public key exceeds size limit", 4)
-    key_pin = digest(public)
+    selected_inputs = {"trusted.pub": public}
+    if args.recipe is not None:
+        selected_inputs["recipe.json"] = plain(args.recipe, "file")
+    if args.release_contract is not None:
+        need(args.targets is not None, "rollback contract requires the selected target matrix", 4)
+        selected_inputs["contract.json"] = plain(args.release_contract, "file")
+    input_pins = {}
+    for label, path in selected_inputs.items():
+        need(prefix not in path.parents and path != Path(str(prefix) + ".lock") and path.stat().st_size <= 1048576,
+             "rollback trust inputs must be small files outside the prefix and lock", 4)
+        input_pins[label] = digest(path)
     owner = dict(schema_version=1, kind="dsr-release-install-root", repository=args.repo,
                  target=installation_host()["target"])
     os.umask(0o077)
@@ -512,12 +520,27 @@ def rollback_retained(args):
          "invalid retained generation paths")
     with tempfile.TemporaryDirectory(prefix=".dsr-rollback-", dir=prefix.parent) as temporary:
         work = Path(temporary)
-        copy_pinned(public, work / "trusted.pub", key_pin)
+        for label, path in selected_inputs.items():
+            copy_pinned(path, work / label, input_pins[label])
+        for field, actual in (("tag", "tag"), ("sha", "source_sha"), ("builder", "builder"),
+                              ("statement_sha256", "statement_sha256"), ("manifest_sha256", "build_manifest_sha256"),
+                              ("invocation_id", "invocation_id")):
+            value = getattr(args, field)
+            need(value is None or value == receipt[actual], "generation differs from selected " + field)
+        if args.recipe is not None:
+            need(recipe(load(work / "recipe.json"), receipt.get("release_contract")) == selected,
+                 "generation differs from selected installation recipe")
+        if args.release_contract is not None:
+            record = describe_contract(work / "contract.json", args.targets, work)
+            need(record["contract_sha256"] == receipt.get("release_contract_sha256") and
+                 record["contract"] == receipt.get("release_contract"), "generation differs from selected release contract")
         tokens = (work / "trusted.pub").read_text().splitlines()
         need(len(tokens) >= 2 and tokens[1] == receipt["public_key"], "generation used a different signing key")
         copy_pinned(directory / "release.intoto.jsonl", work / "statement", receipt["statement_sha256"])
         copy_pinned(directory / "release.intoto.jsonl.minisig", work / "signature", receipt["signature_sha256"])
         targets = load(work / "statement")["predicate"]["buildDefinition"]["externalParameters"]["targets"]
+        if args.targets is not None:
+            need(sorted(args.targets.split(",")) == sorted(targets), "generation differs from selected target matrix")
         policy = dict(repo=args.repo, tag=receipt["tag"], source_sha=receipt["source_sha"], builder=receipt["builder"],
                       invocation_id=receipt["invocation_id"], manifest_sha256=receipt["build_manifest_sha256"],
                       targets=sorted(targets))
@@ -527,8 +550,8 @@ def rollback_retained(args):
         helper(["bash", "-c", 'source "$1/slsa_remote.sh" && _slr_require local && _slr_policy "$2/statement" "$2/signature" "$2/trusted.pub" "$2/policy"',
                 "_", str(module), str(work)], work)
         verify_generation(directory, receipt)
-        need(digest(public) == key_pin and digest(receipt_path) == args.generation,
-             "selected key or generation receipt changed before activation")
+        need(all(digest(path) == input_pins[label] for label, path in selected_inputs.items()) and
+             digest(receipt_path) == args.generation, "selected trust policy or generation receipt changed before activation")
         if not args.dry_run:
             activate_generation(prefix, owner, before, desired, work)
     return dict(kind="dsr-release-install", status="planned" if args.dry_run else "installed", exit_code=0,
@@ -547,6 +570,9 @@ try:
         parser = Parser(description="Reactivate a retained installation using a generation SHA-256 saved independently at install time.", allow_abbrev=False)
         for flag in ("prefix", "repo", "generation", "public-key"):
             parser.add_argument("--" + flag, required=True)
+        for flag in ("recipe", "tag", "sha", "builder", "targets", "release-contract", "statement-sha256",
+                     "manifest-sha256", "invocation-id"):
+            parser.add_argument("--" + flag)
         parser.add_argument("--dry-run", action="store_true")
         parser.add_argument("--timeout", type=int, default=900)
         flags = [a.split("=", 1)[0] for a in sys.argv[3:] if a.startswith("--")]

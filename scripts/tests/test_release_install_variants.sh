@@ -671,6 +671,10 @@ def runtime_bundle_cases(snapshot, matrix, contract_file):
     check("signed release matrix rejects unknown data recipe compiler", data_state(prefix) == before)
     policy = dict(schema_version=1, repo=repo, tag=tag, source_sha=pin, builder=builder, targets=matrix,
                   recipes=[shared], release_contract=load(contract_file))
+    statement = snapshot / "release.intoto.jsonl"
+    evidence = load(statement)
+    policy.update(statement_sha256=digest(statement), manifest_sha256=evidence["dsr_evidence"]["manifest_sha256"],
+                  invocation_id=evidence["predicate"]["runDetails"]["metadata"]["invocationId"])
     script = work / "dataset-installer.sh"
     invoke([root / "dsr", "--json", "installer", "generate-release", "--policy", save(work / "dataset-policy.json", policy),
             "--public-key", public, "--output", script], label="generate data-only installer")
@@ -708,6 +712,21 @@ def runtime_bundle_cases(snapshot, matrix, contract_file):
               preview.get("verification") == "pinned-retained-generation" and preview["authenticated"] and
               preview["previous_generation"] == first["generation"] and not preview["activated"] and
               data_state(prefix) == previous)
+        standalone = ["bash", script, "--prefix", prefix, "--rollback-generation"]
+        invoke([*standalone, first["generation"]], 7, "generated recovery rejects a different recipe signed by the same publisher")
+        invoke([*standalone, generation, "--snapshot", snapshot], 4, "generated recovery rejects download selection")
+        for flag, value in (("--tag", "v9.0.0"), ("--sha", "b"*40), ("--builder", "dsr:another-builder"),
+                            ("--invocation-id", "another-run"), ("--statement-sha256", "0"*64),
+                            ("--manifest-sha256", "0"*64), ("--targets", "linux/386")):
+            retained(generation, flag, value, expected=7)
+        less_specific = dict(load(contract_file))
+        less_specific.pop("required_variants")
+        for asset in less_specific["required_assets"]:
+            asset.pop("target_triple", None)
+        retained(generation, "--targets", ",".join(matrix), "--release-contract",
+                 save(work / "different-recovery-contract.json", less_specific), expected=7)
+        check("mismatching release, build, recipe and contract leave the active generation untouched",
+              data_state(prefix) == previous)
         other_key = work / "different-rollback-key.pub"
         other_key.write_text("untrusted comment: different key\n" + "A"*55 + "B\n")
         retained(generation, expected=7, key=other_key)
@@ -734,6 +753,13 @@ def runtime_bundle_cases(snapshot, matrix, contract_file):
               (prefix / "current").lstat().st_ino == pointer)
         check("offline rollback restores an independently loadable plugin",
               retained(first["generation"])["activated"] and load_plugin() == "1")
+        offline_dataset = json.loads(invoke([*standalone, generation], label="standalone offline data rollback").stdout)
+        check("standalone installer restores its own exact signed dataset with the snapshot disconnected",
+              offline_dataset["authenticated"] and offline_dataset["activated"] and
+              offline_dataset["verification"] == "pinned-retained-generation" and
+              offline_dataset["generation"] == generation and
+              load(prefix / "current/share/model/metadata.json")["version"] == 1)
+        retained(first["generation"])
     finally:
         offline.rename(snapshot)
     (prefix / "current/bin/stray").write_text("unexpected command")

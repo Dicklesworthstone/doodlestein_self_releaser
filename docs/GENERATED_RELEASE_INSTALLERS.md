@@ -367,6 +367,23 @@ the generator does not install dependencies or change shell startup files.
 
 ## Upgrade, rollback and trust boundaries
 
+Save the `generation` digest from successful installation alongside the
+generated installer in your deployment records. If the snapshot and release
+service later become unavailable, the original standalone installer can
+reactivate its retained generation using that independently saved digest:
+
+```bash
+bash demo-v1.2.3.sh --prefix /home/alice/.local/demo --rollback-generation "$SAVED_GENERATION_SHA256"
+```
+
+Use the same compiler variant as the original installation when selection is
+explicit. The installer checks the retained files, the pinned signer and
+provenance, and its embedded release identity, target matrix and recipe before
+switching the active pointer. Embedded manifest, statement, invocation and
+release-contract pins also apply. A different recipe signed by the same
+publisher cannot be selected with this installer. Add `--dry-run` to verify
+without switching. This operation requires the complete retained generation.
+
 For a new release, generate a new script with its new reviewed policy. Run that
 script with runtime `--replace` to permit changing an existing managed prefix.
 The existing installation engine authenticates and stages every selected executable and runtime file

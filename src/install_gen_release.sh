@@ -150,6 +150,7 @@ try:
     parser = Parser(description="Install the fixed signed release embedded in this installer.", allow_abbrev=False)
     parser.add_argument("--prefix", help="Managed installation prefix with an existing parent")
     parser.add_argument("--snapshot", help="Use a complete local snapshot, without any network access")
+    parser.add_argument("--rollback-generation", help="Recover this installer's retained release and recipe using a previously saved installation SHA-256")
     parser.add_argument("--target-triple", help="Choose an exact embedded compiler variant; otherwise match a standard GNU/musl pair to the host libc")
     parser.add_argument("--replace", action="store_true")
     parser.add_argument("--allow-draft", action="store_true", help="Explicitly permit a draft when fetching")
@@ -162,6 +163,11 @@ try:
     need(len(flags) == len(set(flags)), "duplicate installer option")
     args = parser.parse_args()
     need(not interrupted, "installation interrupted", 5)
+    if args.rollback_generation is not None:
+        need(re.fullmatch(r"[0-9a-f]{64}", args.rollback_generation) and args.snapshot is None and
+             args.download_cache is None and args.download_jobs is None and not args.allow_draft and
+             not args.replace and not args.inspect,
+             "--rollback-generation takes an installation SHA-256 and excludes download, replace and inspection options")
     if args.target_triple is not None:
         need(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}", args.target_triple) is not None and
              ".." not in args.target_triple, "invalid compiler variant")
@@ -246,11 +252,15 @@ try:
             selection["target_triple"] = selected[0]["target_triple"]
         (work / "recipe.json").write_text(json.dumps(selected[0]) + "\n")
         (work / "trusted.pub").write_text("untrusted comment: generated installer pinned key\n" + bundle["public_key"] + "\n")
-        command = ["bash", str(work / "release_install.sh"), "--prefix", str(prefix), "--recipe", str(work / "recipe.json"),
+        command = ["bash", str(work / "release_install.sh")]
+        if args.rollback_generation is not None:
+            command.extend(["rollback", "--generation", args.rollback_generation])
+        command.extend(["--prefix", str(prefix), "--recipe", str(work / "recipe.json"),
                    "--public-key", str(work / "trusted.pub"), "--repo", policy["repo"], "--tag", policy["tag"],
                    "--sha", policy["source_sha"], "--builder", policy["builder"], "--targets", ",".join(policy["targets"]),
-                   "--timeout", str(args.timeout)]
-        command += ["--snapshot", args.snapshot] if args.snapshot is not None else ["--fetch"]
+                   "--timeout", str(args.timeout)])
+        if args.rollback_generation is None:
+            command += ["--snapshot", args.snapshot] if args.snapshot is not None else ["--fetch"]
         if args.download_jobs is not None:
             command += ["--download-jobs", str(args.download_jobs)]
         if args.download_cache is not None:
