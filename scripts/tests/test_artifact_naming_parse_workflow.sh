@@ -396,6 +396,82 @@ test_gh_release_upload_run() {
     assert_json_array_min_length "$result" 0 "Result is valid JSON array"
 }
 
+test_static_gh_release_payload() {
+    skip_if_no_yq || return 0
+    local dir result command
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/dsr-gh-workflow.XXXXXXXX") || return 1
+    cat > "$dir/workflow.yml" <<'YAML'
+jobs:
+  build:
+    steps:
+      - uses: actions/upload-artifact@v4
+        with:
+          name: transport-${{ env.VERSION }}-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/staged-${{ matrix.target }}.tar.gz
+      - run: gh release upload "$TAG" "dist/cli-${{ matrix.target }}.tar.gz" --clobber
+YAML
+    result=$(
+        config_get_tool_field() { if [[ "$2" == workflow ]]; then echo workflow.yml; fi; }
+        config_get_artifact_naming() { :; }
+        config_get_install_script_path() { :; }
+        config_get_install_script_compat() { :; }
+        config_get_arch_alias() { :; }
+        config_get_target_triple() { :; }
+        DSR_CONFIG_DIR="$dir/config" DSR_REPOS_FILE="$dir/no-registry" \
+            artifact_naming_generate_dual_for_tool demo v1 linux amd64 tar.gz "$dir"
+    )
+    assert_eq 'cli-x86_64-unknown-linux-gnu.tar.gz' "$(jq -r '.versioned' <<< "$result")" \
+        "Explicit gh archive outranks transport label and differently named staged payload"
+    assert_eq 'cli-x86_64-unknown-linux-gnu.tar.gz' "$(jq -r '.compat' <<< "$result")" \
+        "Installer alias shares the archive explicitly uploaded by gh"
+
+    cat > "$dir/header" <<'YAML'
+jobs:
+  release:
+    steps:
+      - uses: actions/upload-artifact@v4
+        with:
+          name: transport-${{ env.VERSION }}-${{ matrix.goos }}-${{ matrix.goarch }}
+      - run: |
+YAML
+    for command in \
+        'gh release upload "${{ github.ref_name }}" dist/cli-${{ matrix.target }}.tgz' \
+        'gh release upload "v1" "dist/cli-${{ matrix.target }}.zip"'; do
+        cat "$dir/header" > "$dir/command.yml"
+        printf '          %s\n' "$command" >> "$dir/command.yml"
+        result=$(artifact_naming_parse_workflow "$dir/command.yml" release-patterns)
+        assert_eq '["cli-${target_triple}"]' "$(jq -c . <<< "$result")" \
+            "Standalone gh upload accepts inert quoting and supported archive suffix"
+    done
+    for command in \
+        'gh release upload "$TAG" "dist/cli-${{ matrix.target }}.zip" | tee upload.log' \
+        'echo gh release upload "$TAG" "dist/cli-${{ matrix.target }}.zip"' \
+        'gh release upload "$TAG" "$(touch "$DSR_TEST_EXEC_MARKER")cli-${{ matrix.target }}.zip"' \
+        'gh release upload "$TAG" "dist/cli-${{ matrix.target }}.zip" checksums.sha256' \
+        'gh release upload # cli-${{ matrix.target }}.zip' \
+        "gh release upload 'v1' 'dist/cli-\$TARGET.zip'" \
+        'gh release upload "$TAG" "dist/cli-${{ matrix.target || matrix.os }}.zip"'; do
+        cat "$dir/header" > "$dir/command.yml"
+        printf '          %s\n' "$command" >> "$dir/command.yml"
+        result=$(DSR_TEST_EXEC_MARKER="$dir/executed" artifact_naming_parse_workflow "$dir/command.yml" release-patterns)
+        assert_eq 'transport-${version}-${os}-${arch}' "$(_an_choose_workflow_pattern "$result")" \
+            "Ambiguous shell text retains fallback naming"
+    done
+    cat "$dir/header" > "$dir/command.yml"
+    cat >> "$dir/command.yml" <<'YAML'
+          cat <<'END'
+          gh release upload "$TAG" "dist/cli-${{ matrix.target }}.zip"
+          END
+YAML
+    result=$(artifact_naming_parse_workflow "$dir/command.yml" release-patterns)
+    assert_eq 'transport-${version}-${os}-${arch}' "$(_an_choose_workflow_pattern "$result")" \
+        "Quoted heredoc contents cannot select a published archive"
+    assert_eq false "$([[ -e "$dir/executed" ]] && echo true || echo false)" \
+        "Workflow command substitutions are never executed"
+    rm -f -- "$dir/workflow.yml" "$dir/header" "$dir/command.yml"
+    rmdir -- "$dir"
+}
+
 # =============================================================================
 # TEST: MATRIX VARIABLE NORMALIZATION
 # =============================================================================
@@ -644,6 +720,7 @@ main() {
     start_phase "gh_release_upload_run"
     phase_tests=$TEST_COUNT
     test_gh_release_upload_run
+    test_static_gh_release_payload
     end_phase "pass" $((TEST_COUNT - phase_tests))
 
     # Phase 4: Matrix Variable Normalization

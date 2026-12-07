@@ -366,7 +366,9 @@ artifact_naming_parse_workflow() {
                 # step's basename selection, even after a directory move.
                 selected=false
                 for selector in "${release_inputs[@]}"; do
-                    if [[ "$basename" == $selector ]]; then selected=true; break; fi
+                    # Release file selectors intentionally carry wildcard patterns.
+                    # shellcheck disable=SC2254
+                    case "$basename" in $selector) selected=true; break ;; esac
                 done
                 "$selected" || continue
             fi
@@ -414,6 +416,58 @@ artifact_naming_parse_workflow() {
             _an_log_debug "Found gh release upload: $normalized"
         fi
     done <<< "$run_steps"
+
+    # A complete, simple gh command identifies the published archive just
+    # like an action-gh-release input. Restrict preferred discovery to one
+    # standalone command, so text inside shell programs or heredocs keeps the
+    # existing fallback priority. Workflow text is never evaluated.
+    local static_uploads word index tag asset
+    local -a upload_words=()
+    static_uploads=$(yq -o=json '.jobs[].steps[] | select(has("run")) | .run' "$workflow_path" 2>/dev/null |
+        jq -r 'select(type == "string") | split("\n") |
+            map(select(test("^[[:space:]]*$") | not)) |
+            select(length == 1) | .[0]' 2>/dev/null) || static_uploads=""
+    while IFS= read -r line; do
+        # Single quotes preserve shell variable bytes. Keep those commands
+        # in fallback discovery instead of applying shell-variable aliases.
+        [[ "$line" != *\'* ]] || continue
+        line=$(_an_normalize_pattern "$line")
+        case "$line" in
+            *'$('*) continue ;;
+            *'`'*|*\\*|*';'*|*'|'*|*'&'*|*'<'*|*'>'*|*'#'*) continue ;;
+        esac
+        read -r -a upload_words <<< "$line"
+        if [[ ${#upload_words[@]} -eq 6 ]]; then
+            [[ "${upload_words[5]}" == --clobber ]] || continue
+        else
+            [[ ${#upload_words[@]} -eq 5 ]] || continue
+        fi
+        [[ "${upload_words[0]}" == gh && "${upload_words[1]}" == release &&
+           "${upload_words[2]}" == upload ]] || continue
+        for index in 3 4; do
+            word="${upload_words[$index]}"
+            case "$word" in
+                \"*\") word="${word:1:${#word}-2}" ;;
+            esac
+            upload_words[$index]="$word"
+        done
+        tag="${upload_words[3]}" asset="${upload_words[4]}"
+        [[ -n "$tag" && "$tag" != -* && "$tag" != *\"* && "$tag" != *\'* &&
+           -n "$asset" && "$asset" != -* && "$asset" != *\"* && "$asset" != *\'* ]] || continue
+        basename="${asset##*/}"
+        case "$basename" in
+            *.tar.gz|*.tar.xz) normalized="${basename%.tar.*}" ;;
+            *.tgz|*.zip) normalized="${basename%.*}" ;;
+            *) continue ;;
+        esac
+        _an_resolvable_pattern "$normalized" || continue
+        case "$normalized" in
+            *'${target}'*|*'${target_triple}'*) ;;
+            *) [[ "$normalized" == *'${os}'* && "$normalized" == *'${arch}'* ]] || continue ;;
+        esac
+        patterns+=("$normalized")
+        published+=("$normalized")
+    done <<< "$static_uploads"
 
     # Release inputs own their filenames. A staged archive is stronger
     # evidence than its transport label when the release step uses a glob.
