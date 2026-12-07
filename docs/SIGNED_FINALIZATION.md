@@ -34,6 +34,29 @@ dsr release finalize --export-prepared /srv/transfer/tool.zip \
   --integrity-dir /srv/proofs --public-key /srv/keys/release.pub
 ```
 
+On the publisher, provide the ZIP digest from the export, the independently
+reviewed preparation receipt digest and your trusted public key. The import
+authenticates the payloads, signatures and selected provenance before making
+the directory available. It can run offline. An identical retry verifies the
+existing files in place. An altered or incomplete directory causes an error.
+Retained outputs must still belong to the current user and grant access only
+to that user. The importer accepts a ZIP delivered by another account when
+its selected digest and signed contents verify.
+
+```bash
+dsr release finalize --import-prepared /srv/incoming/tool.zip \
+  --archive-sha256 "$TRANSFER_SHA256" --receipt-sha256 "$REVIEWED_RECEIPT_SHA256" \
+  --public-key /srv/keys/release.pub --inputs-dir /srv/verified/tool > imported.json
+mapfile -t inputs < <(jq -r '.finalize_args[]' imported.json)
+dsr release finalize "${inputs[@]}" --create-draft --promote
+```
+
+Both transfer modes support `--dry-run`. Import returns the verified
+publication arguments as a JSON array. Its suggested metadata directory sits
+beside the imported inputs so retries can recheck the exact original inventory.
+The transfer ZIP can be up to 8 GiB. The preparation receipt and build manifest
+can each be up to 64 MiB. The usual archive member and expansion limits apply.
+
 ```bash
 dsr release finalize --prepared-receipt ./prepared.json \
   --receipt-sha256 "$REVIEWED_RECEIPT_SHA256" \

@@ -51,6 +51,13 @@ transport_pin=$(jq -er .details.archive_sha256 "$work/result.json") || exit 1
 run 0 "${cli[@]}" --export-prepared "$publisher/signed.zip" "${export_args[@]}" || exit 1
 [[ "$(digest "$publisher/signed.zip")" == "$transport_pin" ]] || exit 1
 run 0 "${cli[@]}" --export-prepared "$publisher/signed.zip" "${export_args[@]}" || exit 1
+chmod 644 "$publisher/signed.zip" || exit 1
+run 2 "${cli[@]}" --export-prepared "$publisher/signed.zip" "${export_args[@]}" --dry-run || exit 1
+chmod 600 "$publisher/signed.zip" || exit 1
+run 4 "${cli[@]}" --export-prepared "$signer/proofs/overlap.zip" --prepared-receipt "$publisher/receipt.json" \
+    --receipt-sha256 "$pin" --build-manifest "$signer/bundle/release/build-manifest.json" \
+    --artifacts "$signer/bundle/release/artifacts" --integrity-dir "$signer/proofs/" --public-key "$work/key.pub" || exit 1
+[[ ! -e "$signer/proofs/overlap.zip" ]] || exit 1
 python3 - "$publisher/signed.zip" "$publisher/receipt.json" <<'PY' || exit 1
 import json, sys, zipfile
 with open(sys.argv[2], "rb") as f:
@@ -65,6 +72,7 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
     assert archive.read("artifacts/demo") == b"payload\n"
 PY
 printf 'another transfer' > "$publisher/conflict.zip" || exit 1
+run 2 "${cli[@]}" --export-prepared "$publisher/conflict.zip" "${export_args[@]}" --dry-run || exit 1
 run 2 "${cli[@]}" --export-prepared "$publisher/conflict.zip" "${export_args[@]}" || exit 1
 [[ "$(cat "$publisher/conflict.zip")" == 'another transfer' ]] || exit 1
 cp -R "$signer/bundle/release/artifacts" "$signer/proofs" "$publisher/" || exit 1
@@ -72,6 +80,34 @@ cp "$signer/bundle/release/build-manifest.json" "$publisher/build.json" || exit 
 # All producer-local absolute paths in the receipt now refer to missing files.
 mv "$signer" "$work/disconnected" || exit 1
 pin=$(digest "$publisher/receipt.json") || exit 1
+import_args=(--archive-sha256 "$transport_pin" --receipt-sha256 "$pin" --public-key "$work/key.pub")
+python3 -c 'import sys; open(sys.argv[1], "xb").truncate(8 * 1024**3 + 1)' "$publisher/oversize.zip" || exit 1
+run 2 "${cli[@]}" --import-prepared "$publisher/oversize.zip" "${import_args[@]}" --inputs-dir "$publisher/oversize" || exit 1
+[[ ! -e "$publisher/oversize" ]] || exit 1
+run 0 "${cli[@]}" --import-prepared "$publisher/signed.zip" "${import_args[@]}" --inputs-dir "$publisher/received" --dry-run || exit 1
+[[ ! -e "$publisher/received" ]] || exit 1
+run 0 "${cli[@]}" --import-prepared "$publisher/signed.zip" "${import_args[@]}" --inputs-dir "$publisher/received" || exit 1
+jq -er '.details | select(.status=="imported") | .finalize_args[]' "$work/result.json" > "$work/finalize.args" || exit 1
+mapfile -t received_args < "$work/finalize.args"
+run 0 "${cli[@]}" "${received_args[@]}" --dry-run || exit 1
+first_inode=$(ls -id "$publisher/received" | awk '{print $1}')
+run 0 "${cli[@]}" --import-prepared "$publisher/signed.zip" "${import_args[@]}" --inputs-dir "$publisher/received" || exit 1
+[[ "$(ls -id "$publisher/received" | awk '{print $1}')" == "$first_inode" ]] || exit 1
+chmod 777 "$publisher/received/proofs" || exit 1
+run 2 "${cli[@]}" --import-prepared "$publisher/signed.zip" "${import_args[@]}" --inputs-dir "$publisher/received" || exit 1
+chmod 700 "$publisher/received/proofs" || exit 1
+printf changed > "$publisher/received/artifacts/demo" || exit 1
+run 2 "${cli[@]}" --import-prepared "$publisher/signed.zip" "${import_args[@]}" --inputs-dir "$publisher/received" || exit 1
+[[ "$(cat "$publisher/received/artifacts/demo")" == changed ]] || exit 1
+cp "$publisher/signed.zip" "$publisher/extra.zip" || exit 1
+python3 - "$publisher/extra.zip" <<'PY' || exit 1
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "a") as archive:
+    archive.writestr("proofs/private-note", "unreviewed data")
+PY
+run 2 "${cli[@]}" --import-prepared "$publisher/extra.zip" --archive-sha256 "$(digest "$publisher/extra.zip")" \
+    --receipt-sha256 "$pin" --public-key "$work/key.pub" --inputs-dir "$publisher/unreviewed" || exit 1
+[[ ! -e "$publisher/unreviewed" ]] || exit 1
 publish=("${cli[@]}" --prepared-receipt "$publisher/receipt.json" --artifacts "$publisher/artifacts"
     --integrity-dir "$publisher/proofs" --public-key "$work/key.pub" --build-manifest "$publisher/build.json")
 run 0 "${publish[@]}" --receipt-sha256 "$pin" --dry-run || exit 1
