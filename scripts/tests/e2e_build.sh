@@ -437,11 +437,20 @@ test_build_uses_selected_checkout() {
         fail "build admitted a tag pointing at an ordinary Git object"
         exec_stderr
     fi
+    local live_output="$TEST_TMPDIR/noncommit-build-output"
+    exec_run "$DSR_CMD" --json build checkout-tool --version 1.0.0 --no-sync --output-dir "$live_output"
+    if [[ "$(exec_status)" == 4 && ! -e "$live_output" ]] && exec_stdout | jq -e \
+        --arg head "$selected_sha" '.details.head_sha==$head and .details.tag_sha==null and .details.git_exit_code!=0' >/dev/null; then
+        pass "live build rejects the non-commit tag before staging output"
+    else
+        fail "live build continued beyond release tag admission"
+        exec_stderr
+    fi
     git -C "$selected" update-ref refs/tags/v1.0.0 "$selected_sha" "$input_object" || {
         fail "restore release tag fixture"
         harness_teardown
         return
-    fi
+    }
 
     local real_git operation
     real_git=$(type -P git)
