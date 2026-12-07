@@ -518,6 +518,17 @@ test_annotated_tag_sha() {
   [[ -n "$sha" ]] && [[ ${#sha} -eq 40 ]]
 }
 
+test_tag_sha_requires_literal_ref() {
+  local shadow=refs/refs/tags/missing-release status=0
+  git -C "$TEST_REPO" update-ref "$shadow" HEAD || return 1
+  if git_ops_tag_sha "$TEST_REPO" missing-release >/dev/null 2>&1 ||
+     git_ops_tag_sha "$TEST_REPO" 'v1.0.0^{}' >/dev/null 2>&1; then
+    status=1
+  fi
+  git -C "$TEST_REPO" update-ref -d "$shadow" || return 1
+  return "$status"
+}
+
 test_list_tags() {
   local tags
   tags=$(git_ops_list_tags "$TEST_REPO")
@@ -648,6 +659,7 @@ main() {
   run_test "tag_not_exists" test_tag_not_exists
   run_test "tag_sha" test_tag_sha
   run_test "annotated_tag_sha" test_annotated_tag_sha
+  run_test "tag_sha_requires_literal_ref" test_tag_sha_requires_literal_ref
   run_test "list_tags" test_list_tags
   run_test "list_tags_pattern" test_list_tags_pattern
 

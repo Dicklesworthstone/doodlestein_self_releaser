@@ -411,12 +411,76 @@ test_build_uses_selected_checkout() {
         exec_stderr
     fi
 
+    exec_run "$DSR_CMD" --json --dry-run build checkout-tool --version 9.8.7
+    if [[ "$(exec_status)" == 0 ]] && exec_stdout | jq -e '.details.mode == "dry_run"' >/dev/null; then
+        pass "ordinary build accepts a version without a local tag"
+    else
+        fail "ordinary build refused an absent local tag"
+        exec_stderr
+    fi
+
+    # A tag can legally name a blob. Release builds must resolve it to a
+    # commit before admitting the build; an empty peel is not a missing tag.
+    local input_object
+    input_object=$(git -C "$selected" rev-parse 'HEAD:input') &&
+        git -C "$selected" update-ref refs/tags/v1.0.0 "$input_object" "$selected_sha" || {
+            fail "prepare non-commit tag fixture"
+            harness_teardown
+            return
+        }
+    exec_run "${build[@]}"
+    if [[ "$(exec_status)" == 4 ]] && exec_stdout | jq -e '
+        .command == "build" and .status == "error" and
+        .details.head_sha != null and .details.tag_sha == null' >/dev/null; then
+        pass "build rejects an existing release tag that does not name a commit"
+    else
+        fail "build admitted a tag pointing at an ordinary Git object"
+        exec_stderr
+    fi
+    git -C "$selected" update-ref refs/tags/v1.0.0 "$selected_sha" "$input_object" || {
+        fail "restore release tag fixture"
+        harness_teardown
+        return
+    fi
+
+    local real_git operation
+    real_git=$(type -P git)
+    mkdir -p "$TEST_TMPDIR/git-shim"
+    cat > "$TEST_TMPDIR/git-shim/git" <<'GIT'
+#!/usr/bin/env bash
+case "$TAG_LOOKUP_STEP" in
+    existence) [[ "${!#}" == refs/tags/v1.0.0 && " $* " == *" --quiet "* ]] && exit 143 ;;
+    object)    [[ "${!#}" == refs/tags/v1.0.0 && " $* " == *" --hash "* ]] && exit 143 ;;
+    peel)      [[ "${!#}" == "${TAG_OBJECT}^{commit}" ]] && exit 143 ;;
+esac
+exec "$REAL_GIT" "$@"
+GIT
+    chmod +x "$TEST_TMPDIR/git-shim/git"
+    for operation in existence object peel; do
+        exec_run env "PATH=$TEST_TMPDIR/git-shim:$PATH" "TAG_LOOKUP_STEP=$operation" \
+            "TAG_OBJECT=$selected_sha" "REAL_GIT=$real_git" "${build[@]}"
+        if [[ "$(exec_status)" == 5 ]] && exec_stdout | jq -e '
+            .exit_code == 5 and .details.git_exit_code == 143' >/dev/null; then
+            pass "build retains an interrupted Git tag $operation lookup"
+        else
+            fail "build lost an interruption during the Git tag $operation lookup"
+            exec_stderr
+        fi
+    done
+
     git -C "$selected" -c user.name=Test -c user.email=test@example.invalid commit -qm advance --allow-empty
     advanced_sha=$(git -C "$selected" rev-parse HEAD)
+    # Git resolves refs/<name> before refs/tags/<name> for an unqualified
+    # revision. Only the exact release tag may authorize this checkout.
+    git -C "$selected" update-ref refs/v1.0.0 "$advanced_sha" || {
+        fail "prepare same-named Git ref"
+        harness_teardown
+        return
+    }
     exec_run "${hook[@]}" "${build[@]}"
     if [[ "$(exec_status)" == 4 ]] && exec_stdout | jq -e --arg selected "$advanced_sha" --arg tag "$selected_sha" \
         '.details.head_sha == $selected and .details.tag_sha == $tag' >/dev/null; then
-        pass "build rejects a moved checkout even when the caller is at its own tag"
+        pass "build rejects a moved checkout even with a same-named ref at HEAD"
     else
         fail "build ignored the selected checkout's release tag mismatch"
         exec_stderr

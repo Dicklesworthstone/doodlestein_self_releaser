@@ -4752,10 +4752,34 @@ EOF
         return 4
     fi
 
+    # Preserve a failed observation of the tag. Only a confirmed absence can
+    # take the ordinary build's version-file-only path.
+    _dsr_build_tag_read_error() {
+        local message="$1" raw_status="$2" observed_head="${3:-}" exit_status=4
+        if _act_artifact_transfer_interrupted "$raw_status"; then
+            exit_status=5
+        fi
+        log_error "$message (git exit $raw_status)"
+        if $JSON_MODE; then
+            json_envelope "build" "error" "$exit_status" "$(jq -nc --arg tool "$tool_name" \
+                --arg version "$tag" --arg message "$message" --arg head "$observed_head" \
+                --argjson code "$raw_status" '{tool:$tool,version:$version,error:$message,
+                    head_sha:(if $head == "" then null else $head end),tag_sha:null,git_exit_code:$code}')"
+        fi
+        return "$exit_status"
+    }
+
+    local tag_lookup_status=0
+    git_ops_tag_exists "$local_path" "$tag" || tag_lookup_status=$?
+    if ((tag_lookup_status > 1)); then
+        _dsr_build_tag_read_error "Could not inspect local release tag $tag" "$tag_lookup_status"
+        return $?
+    fi
+
     # Contract builds are release-identity builds: the requested tag must exist
     # and peel to the exact commit currently checked out.
     if $build_release_contract_enabled; then
-        if ! git_ops_tag_exists "$local_path" "$tag"; then
+        if ((tag_lookup_status == 1)); then
             log_error "Strict release contract requires local tag $tag"
             return 4
         fi
@@ -4774,14 +4798,17 @@ EOF
             return 4
         fi
         local build_tag_sha
-        build_tag_sha=$(git_ops_tag_sha "$local_path" "$tag" 2>/dev/null) || return 4
+        build_tag_sha=$(git_ops_tag_sha "$local_path" "$tag" 2>/dev/null) || {
+            _dsr_build_tag_read_error "Could not resolve local release tag $tag to a commit" "$?" "$build_source_sha"
+            return $?
+        }
         if [[ ! "$build_source_sha" =~ ^[0-9a-f]{40}$ || "$build_source_sha" != "$build_tag_sha" ]]; then
             log_error "Strict release contract requires HEAD to equal the peeled local tag $tag"
             return 4
         fi
         build_source_ref="$tag"
         build_source_args=(--git-sha "$build_source_sha" --git-ref "$build_source_ref")
-    elif ! git_ops_tag_exists "$local_path" "$tag"; then
+    elif ((tag_lookup_status == 1)); then
         log_warn "Tag $tag does not exist in $local_path"
         log_info "Creating tag with: dsr version tag $tool_name"
         # For now, proceed anyway - the version might be in version files but not tagged
@@ -4790,9 +4817,15 @@ EOF
         # commit under it would publish binaries that are not the tagged code
         # (dsr release refuses that manifest; fail here, before building).
         local ordinary_head_sha ordinary_tag_sha
-        ordinary_head_sha=$(git -C "$local_path" rev-parse --verify HEAD 2>/dev/null) || ordinary_head_sha=""
-        ordinary_tag_sha=$(git_ops_tag_sha "$local_path" "$tag" 2>/dev/null) || ordinary_tag_sha=""
-        if [[ -n "$ordinary_tag_sha" && "$ordinary_head_sha" != "$ordinary_tag_sha" ]]; then
+        ordinary_head_sha=$(git -C "$local_path" rev-parse --verify 'HEAD^{commit}' 2>/dev/null) || {
+            _dsr_build_tag_read_error "Could not resolve the checkout commit for $tag" "$?"
+            return $?
+        }
+        ordinary_tag_sha=$(git_ops_tag_sha "$local_path" "$tag" 2>/dev/null) || {
+            _dsr_build_tag_read_error "Could not resolve local release tag $tag to a commit" "$?" "$ordinary_head_sha"
+            return $?
+        }
+        if [[ -z "$ordinary_tag_sha" || "$ordinary_head_sha" != "$ordinary_tag_sha" ]]; then
             log_error "$tag is $ordinary_tag_sha, but $local_path is at ${ordinary_head_sha:-an unknown commit}"
             log_info "Check out $tag (git -C '$local_path' checkout $tag) and build again"
             if $JSON_MODE; then

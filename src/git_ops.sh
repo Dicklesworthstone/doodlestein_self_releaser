@@ -217,45 +217,36 @@ git_ops_dirty_status() {
 # Tag Operations
 # ============================================================================
 
-# Check if a tag exists
-# Args: repo_path tag
-# Returns: 0 if exists, 1 if not
+# Check an exact tag ref. Git returns 1 for an absent ref in quiet verify
+# mode; callers that distinguish failures also receive the original status.
 git_ops_tag_exists() {
   local repo_path="$1"
   local tag="$2"
 
-  if ! git_ops_is_repo "$repo_path"; then
-    return 1
+  if [[ -z "$repo_path" || -z "$tag" ]]; then
+    log_error "Repository path and tag are required"
+    return 2
   fi
 
-  if [[ -z "$tag" ]]; then
-    log_error "Tag is empty"
-    return 1
-  fi
-
-  # Use show-ref --verify for exact match
-  git -C "$repo_path" show-ref --tags --verify "refs/tags/$tag" >/dev/null 2>&1
+  git -C "$repo_path" show-ref --tags --verify --quiet "refs/tags/$tag" >/dev/null 2>&1
 }
 
-# Get the commit SHA that a tag points to
-# Args: repo_path tag
-# Returns: SHA on stdout, or error
+# Print the commit behind an exact lightweight or annotated tag.
 git_ops_tag_sha() {
   local repo_path="$1"
   local tag="$2"
 
-  if [[ -z "$tag" ]]; then
-    log_error "Tag is empty"
-    return 1
+  if [[ -z "$repo_path" || -z "$tag" ]]; then
+    log_error "Repository path and tag are required"
+    return 2
   fi
 
-  if ! git_ops_tag_exists "$repo_path" "$tag"; then
-    log_error "Tag does not exist: $tag"
-    return 1
-  fi
-
-  # Dereference tag to commit (handles annotated tags)
-  git -C "$repo_path" rev-parse --verify "${tag}^{commit}" 2>/dev/null
+  # Resolve the literal ref first. Even a fully qualified string passed to
+  # rev-parse can contain revision syntax or match another ref namespace.
+  local object_sha
+  object_sha=$(git -C "$repo_path" show-ref --verify --hash "refs/tags/$tag" 2>/dev/null) || return $?
+  [[ "$object_sha" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || return 1
+  git -C "$repo_path" rev-parse --verify "${object_sha}^{commit}" 2>/dev/null
 }
 
 # List tags matching a pattern
