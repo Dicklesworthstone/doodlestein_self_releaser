@@ -1053,6 +1053,14 @@ regular companion file named by `include_files`; every path component must be
 free of symlinks. Unsafe paths, missing files, and collisions with a binary fail
 the target instead of silently producing an incomplete release archive.
 
+For a native Rust release, omit `build_cmd` to compile the declared executable
+family with Cargo. DSR builds the selected binaries across workspace members,
+including packages outside Cargo's `default-members`. It uses the committed
+`Cargo.lock`, the configured `build_profile` (default `release`), and the
+compiler target selected for each job. A singleton uses `binary_name`. DSR
+requires Cargo to report one executable provider for each selected name.
+An explicit global or platform-specific `build_cmd` still takes precedence.
+
 Ordinary (non-strict) builds apply the same rule to archives a build lane
 already produced: an act or prebuilt archive in the configured format is
 checked for its `include_files` members rather than trusted because the

@@ -474,9 +474,10 @@ fi
 cp "$WORK/reviewed-config.yaml" "$ACT_REPOS_DIR/nativevariants.yaml" || exit 1
 
 # A real Cargo workspace exercises native-side packaging before cmd_build
-# collects anything: both binaries, their libc, the configured include file,
+# collects anything: the three binaries, their libc, the configured include file,
 # and the variant identity must survive that extra archive boundary.
-mkdir -p "$WORK/workspace-source/src" "$WORK/workspace-source/helper/src" || exit 1
+mkdir -p "$WORK/workspace-source/src/bin" "$WORK/workspace-source/helper/src" \
+    "$WORK/workspace-source/worker/src" || exit 1
 cp "$WORK/source/src/main.rs" "$WORK/workspace-source/src/main.rs" || exit 1
 cp "$WORK/source/build.rs" "$WORK/workspace-source/build.rs" || exit 1
 cp "$WORK/source/LICENSE" "$WORK/workspace-source/LICENSE" || exit 1
@@ -486,9 +487,14 @@ name = "nativevariants"
 version = "1.2.3"
 edition = "2021"
 [workspace]
-members = ["helper"]
+members = ["helper", "worker"]
+default-members = ["."]
 resolver = "2"
+[profile.ship]
+inherits = "release"
 TOML
+printf 'compile_error!("this development binary is not in the release family");\n' \
+    > "$WORK/workspace-source/src/bin/dev-only.rs"
 cat > "$WORK/workspace-source/helper/Cargo.toml" <<'TOML'
 [package]
 name = "nativehelper"
@@ -500,22 +506,50 @@ fn main() {
     println!("nativehelper {}", if cfg!(target_env = "musl") { "musl" } else { "gnu" });
 }
 RUST
+cat > "$WORK/workspace-source/worker/Cargo.toml" <<'TOML'
+[package]
+name = "worker-package"
+version = "1.2.3"
+edition = "2021"
+[[bin]]
+name = "nativeworker"
+path = "src/main.rs"
+TOML
+cat > "$WORK/workspace-source/worker/src/main.rs" <<'RUST'
+fn main() {
+    println!("nativeworker {}", if cfg!(target_env = "musl") { "musl" } else { "gnu" });
+}
+RUST
 cargo generate-lockfile --offline --manifest-path "$WORK/workspace-source/Cargo.toml" || exit 1
 git -C "$WORK/workspace-source" init -q -b main || exit 1
 git -C "$WORK/workspace-source" add Cargo.toml Cargo.lock src/main.rs build.rs LICENSE \
-    helper/Cargo.toml helper/src/main.rs || exit 1
+    src/bin/dev-only.rs helper/Cargo.toml helper/src/main.rs worker/Cargo.toml worker/src/main.rs || exit 1
 git -C "$WORK/workspace-source" -c user.name=Fixture -c user.email=fixture@example.invalid \
-    commit -qm 'real two-binary native workspace' || exit 1
+    commit -qm 'real three-binary native workspace with a CLI-only default member' || exit 1
 WORKSPACE_SOURCE="$WORK/workspace-source" yq \
     '.tool_name = "nativeworkspace" | .repo = "example/nativeworkspace" |
-     .local_path = strenv(WORKSPACE_SOURCE) | .workspace_binaries = ["nativevariants","nativehelper"] |
-     .build_cmd = "cargo build --workspace --release --locked --offline"' \
+     .local_path = strenv(WORKSPACE_SOURCE) | .workspace_binaries = ["nativevariants","nativehelper","nativeworker"] |
+     .build_profile = "ship" | .env.CARGO_NET_OFFLINE = "true" | del(.build_cmd)' \
     "$WORK/reviewed-config.yaml" > "$ACT_REPOS_DIR/nativeworkspace.yaml" || exit 1
+check 'generated recipe selects every configured target in the custom profile' test \
+    "$(act_get_build_cmd nativeworkspace "$PLATFORM")" = \
+    'cargo build --locked --message-format=json-render-diagnostics --profile ship --workspace --bin nativevariants --bin nativehelper --bin nativeworker'
+yq '.workspace_binaries_by_target = {"darwin/arm64":["nativehelper"],"windows/amd64":[],"windows/arm64":["nativeworker.exe"]} |
+    .cross_compile."linux/amd64".build_cmd = "cargo build --locked --bin explicit"' \
+    "$ACT_REPOS_DIR/nativeworkspace.yaml" > "$ACT_REPOS_DIR/overridefamily.yaml" || exit 1
+check 'a platform family replaces the global binary list' test "$(act_get_build_cmd overridefamily darwin/arm64)" = \
+    'cargo build --locked --message-format=json-render-diagnostics --profile ship --workspace --bin nativehelper'
+check 'an empty platform family builds the configured primary' test "$(act_get_build_cmd overridefamily windows/amd64)" = \
+    'cargo build --locked --message-format=json-render-diagnostics --profile ship --workspace --bin nativevariants'
+check 'Windows release names select Cargo target names without their suffix' test "$(act_get_build_cmd overridefamily windows/arm64)" = \
+    'cargo build --locked --message-format=json-render-diagnostics --profile ship --workspace --bin nativeworker'
+check 'an explicit platform command keeps its existing selection' test "$(act_get_build_cmd overridefamily linux/amd64)" = \
+    'cargo build --locked --bin explicit'
 WORKSPACE_OUTPUT="$WORK/workspace-output"
 STATUS=0
 cmd_build nativeworkspace --version 1.2.8 --no-sync --jobs 2 --output-dir "$WORKSPACE_OUTPUT" \
     > "$WORK/workspace-build.json" 2> "$WORK/workspace-build.log" || STATUS=$?
-check 'real two-binary workspace packages both native libc variants' test "$STATUS" -eq 0
+check 'real three-binary workspace packages both native libc variants from its declared family' test "$STATUS" -eq 0
 if [[ $STATUS -ne 0 ]]; then cat "$WORK/workspace-build.log" >&2; fi
 WORKSPACE_MANIFEST="$WORKSPACE_OUTPUT/nativeworkspace-v1.2.8-manifest.json"
 check 'workspace command retains both explicit native results' jq -e \
@@ -532,9 +566,9 @@ if [[ -f "$WORKSPACE_MANIFEST" ]]; then
             --arg triple "$triple" --arg archive "$archive" --arg compat "$compat" \
             '[.artifacts[] | select(.name == $archive or .name == $compat)] |
              length == 2 and all(.[]; .target_triple == $triple and .archive_format == "tar.gz")' "$WORKSPACE_MANIFEST"
-        check "workspace $variant archive contains both binaries and configured license" test \
-            "$(tar -tzf "$WORKSPACE_OUTPUT/$archive" | sort)" = $'LICENSE\nnativehelper\nnativevariants'
-        for binary in nativevariants nativehelper; do
+        check "workspace $variant archive contains all three binaries and configured license" test \
+            "$(tar -tzf "$WORKSPACE_OUTPUT/$archive" | sort)" = $'LICENSE\nnativehelper\nnativevariants\nnativeworker'
+        for binary in nativevariants nativehelper nativeworker; do
             tar -xOzf "$WORKSPACE_OUTPUT/$archive" "$binary" > "$WORK/workspace-$variant-$binary" || exit 1
             chmod +x "$WORK/workspace-$variant-$binary" || exit 1
             check "workspace $variant $binary has the correct compiled libc" test \
@@ -546,6 +580,20 @@ if [[ -f "$WORKSPACE_MANIFEST" ]]; then
             cmp -s "$WORKSPACE_OUTPUT/$archive" "$WORKSPACE_OUTPUT/$compat"
     done
 fi
+
+# Two different Cargo packages can compile the same binary successfully while
+# racing for the same output filename. The generated recipe must reject it.
+cp "$WORK/workspace-source/worker/src/main.rs" "$WORK/workspace-source/src/bin/nativeworker.rs" || exit 1
+git -C "$WORK/workspace-source" add src/bin/nativeworker.rs || exit 1
+git -C "$WORK/workspace-source" -c user.name=Fixture -c user.email=fixture@example.invalid \
+    commit -qm 'introduce an ambiguous worker executable provider' || exit 1
+run_code 'an ambiguous workspace binary fails collection after a successful compiler run' 6 "$WORK/ambiguous-worker" \
+    act_run_native_build nativeworkspace "$PLATFORM" 1.2.9 \
+    44444444-4444-4444-8444-444444444444 '' '' '' localnative "$GNU_TRIPLE"
+check 'compiler provider error identifies the ambiguity' grep -Fq \
+    'Cargo must report exactly one executable provider' "$WORK/ambiguous-worker.log"
+check 'ambiguous Cargo products cannot enter the release inventory' jq -e \
+    '.status=="failed" and .artifact_paths==[] and .collected_sha256==null' "$WORK/ambiguous-worker.json"
 
 printf '\nNative variant integration: %s passed, %s failed\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]

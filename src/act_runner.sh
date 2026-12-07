@@ -10873,11 +10873,64 @@ act_get_build_cmd() {
         return 4
     fi
 
-    if [[ -n "$platform" ]]; then
-        yq -r ".cross_compile.\"$platform\".build_cmd // .build_cmd // \"\"" "$config_file" 2>/dev/null
-    else
-        yq -r '.build_cmd // ""' "$config_file" 2>/dev/null
+    local document="${3:-}" command profile binaries binary
+    if [[ -z "$document" ]]; then
+        document=$(yq -o=json -I=0 '.' "$config_file") || return 4
     fi
+    command=$(jq -c --arg platform "$platform" '
+        if $platform == "" then .build_cmd else .cross_compile[$platform].build_cmd // .build_cmd end
+    ' <<< "$document") || return 4
+    if [[ "$command" != null ]]; then
+        jq -r '.' <<< "$command"
+        return
+    fi
+    [[ $(jq -r '.language' <<< "$document") == rust ]] || return 0
+
+    # Cargo's default members can omit the daemon or worker in a workspace.
+    # Select exactly the executable family that collection will package.
+    profile=$(jq -er '.build_profile // "release" | strings |
+        select(test("\\A[A-Za-z0-9_][A-Za-z0-9_-]*\\z"))' <<< "$document") || {
+        _log_error "Invalid Cargo profile for $tool_name"; return 4;
+    }
+    binaries=$(_act_workspace_binaries_for_target "$config_file" "$platform" diagnostic-native) || return 4
+    if [[ -z "$binaries" ]]; then
+        binaries=$(jq -er '.binary_name | strings |
+            select(test("\\A[A-Za-z0-9][A-Za-z0-9._+-]*\\z"))' <<< "$document") || {
+            _log_error "A generated Cargo build needs binary_name or workspace_binaries for $tool_name"; return 4;
+        }
+    fi
+    command="cargo build --locked --message-format=json-render-diagnostics --profile $profile --workspace"
+    while IFS= read -r binary; do
+        if [[ "$platform" == windows/* && "${binary,,}" == *.exe ]]; then
+            binary="${binary:0:-4}"
+        fi
+        _act_is_safe_basename "$binary" || return 4
+        command+=" --bin $binary"
+    done <<< "$binaries"
+    printf '%s\n' "$command"
+}
+
+# Cargo warns and exits successfully if multiple workspace packages own the
+# same binary name. Its JSON stream identifies each provider before either
+# one's output can enter a release under the shared filename.
+_act_generated_cargo_outputs_match() {
+    local log="$1" platform="$2" binaries="$3"
+    jq -neR --arg platform "$platform" --arg binaries "$binaries" '
+        ($platform|startswith("windows/")) as $windows |
+        ($binaries|split("\n")|map(if $windows then sub("\\.exe$";"";"i") else . end)) as $names |
+        reduce (inputs|fromjson?|objects) as $row ({finished:0,outputs:{}};
+            if $row.reason=="build-finished" and $row.success==true then .finished+=1
+            elif $row.reason=="compiler-artifact" and ($row.target.kind|index("bin"))!=null and
+                 ($names|index($row.target.name))!=null then
+                $row.target.name as $bin |
+                if ($row.package_id|type)=="string" and ($row.package_id|length)>0 and
+                   ($row.executable|type)=="string" and
+                   (($row.executable|gsub("\\\\";"/")|split("/")|last)==
+                    ($bin + (if $windows then ".exe" else "" end)))
+                then .outputs[$bin]+=1 else error("invalid Cargo executable record") end
+            else . end) |
+        . as $result | .finished==1 and all($names[]; $result.outputs[.]==1)
+    ' "$log" >/dev/null
 }
 
 # _act_token_is_safe <value> <kind>
@@ -15993,7 +16046,12 @@ act_run_native_build() {
     fi
 
     local_path=$(act_get_local_path "$tool_name")
-    build_cmd=$(act_get_build_cmd "$tool_name" "$platform") || return 4
+    local recipe_document generated_cargo
+    recipe_document=$(yq -o=json -I=0 '.' "$config_file") || return 4
+    generated_cargo=$(jq -r --arg platform "$platform" '
+        .language=="rust" and ((.cross_compile[$platform].build_cmd // .build_cmd)==null)
+    ' <<< "$recipe_document") || return 4
+    build_cmd=$(act_get_build_cmd "$tool_name" "$platform" "$recipe_document") || return 4
     if ! build_env=$(act_get_build_env "$tool_name" "$platform" "$selected_triple"); then
         jq -nc --arg platform "$platform" --arg triple "$selected_triple" \
             '{platform: $platform, target_triple: $triple, status: "error", exit_code: 4,
@@ -17621,6 +17679,12 @@ EOF
         fi
     fi
 
+    if [[ $exit_code -eq 0 && "$generated_cargo" == true ]] &&
+       ! _act_generated_cargo_outputs_match "$log_file" "$platform" "${workspace_binaries:-$binary_name}"; then
+        exit_code=4
+        command_output_error="Cargo must report exactly one executable provider for each configured binary"
+        _log_error "$command_output_error"
+    fi
     if [[ $exit_code -eq 0 && "$command_output_plan" != null ]]; then
         local command_binaries="${workspace_binaries:-$binary_name}" command_output_status=0
         command_outputs=$(_act_command_resolve_outputs "$host" "$command_output_plan" "$command_binaries" \
