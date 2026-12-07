@@ -6,7 +6,7 @@ command -v minisign >/dev/null || { echo 'SKIP: minisign required for signed rec
 work=$(mktemp -d) || exit 1
 trap 'rm -rf -- "$work"' EXIT
 work=$(cd "$work" && pwd -P) || exit 1
-export HOME="$work/home" DSR_STATE_DIR="$work/state"
+export HOME="$work/home" DSR_STATE_DIR="$work/state" DSR_CONFIG_DIR="$work/config"
 signer="$work/signer"; publisher="$work/publisher"
 mkdir -p "$signer/input" "$publisher" "$HOME" "$work/bin" || exit 1
 printf '#!/bin/sh\necho unexpected >> "%s"\nexit 99\n' "$work/network" > "$work/bin/gh"
@@ -113,6 +113,11 @@ publish=("${cli[@]}" --prepared-receipt "$publisher/receipt.json" --artifacts "$
 run 0 "${publish[@]}" --receipt-sha256 "$pin" --dry-run || exit 1
 jq -e --arg pin "$pin" '.details.prepared_receipt_sha256==$pin and .details.provenance_policy.builder=="test:signer"
     and .details.prepared_signatures and .details.payload_plan.artifacts[0].name=="demo"' "$work/result.json" >/dev/null || exit 1
+mkdir -p "$DSR_CONFIG_DIR/repos.d" || exit 1
+printf 'repo: owner/demo\nformulas:\n  managers: [scoop]\n' > "$DSR_CONFIG_DIR/repos.d/demo.yaml" || exit 1
+run 0 "${publish[@]}" --receipt-sha256 "$pin" --update-formulas --dry-run || exit 1
+jq -e '.details.formulas.status=="planned" and .details.formulas.plan.tool=="demo"
+    and .details.formulas.plan.managers==["scoop"]' "$work/result.json" >/dev/null || exit 1
 run 4 "${publish[@]}" --dry-run || exit 1
 run 4 "${publish[@]}" --receipt-sha256 "$pin" --repo owner/other || exit 1
 run 2 "${publish[@]}" --receipt-sha256 "$(printf '0%.0s' {1..64})" --create-draft || exit 1

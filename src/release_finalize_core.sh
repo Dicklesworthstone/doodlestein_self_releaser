@@ -912,6 +912,85 @@ _rf_read_prepared_receipt() (
     ' "$snapshot" || { _rf_log 'Expected one completed local signature preparation receipt'; return 4; }
 )
 
+# Freeze the existing release/fallback delivery configuration before starting
+# builds or publishing prepared signatures. Raw module entry points can run outside the installed CLI.
+_rf_formula_require() {
+    if ! declare -F log_info >/dev/null; then
+        source "$_RELEASE_FINALIZE_DIR/logging.sh" || return 3
+    fi
+    if ! declare -F _formulas_delivery_plan >/dev/null; then
+        source "$_RELEASE_FINALIZE_DIR/release_formulas.sh" || return 3
+    fi
+    command -v python3 >/dev/null || return 3
+}
+
+_rf_formula_plan() {
+    local tool
+    _rf_formula_require || return $?
+    tool=$(jq -er .tool "$1") || return 4
+    _formulas_delivery_plan "$tool" > "$2"
+}
+
+_rf_formula_cli() {
+    bash "$_RELEASE_FINALIZE_DIR/../dsr" --json release formulas "$@"
+}
+
+_rf_deliver_finalized_formulas() {
+    local publication="$1" retained_dir="$2" plan="$3" selection="$4" build_pin="$5"
+    local retained receipt pin repo tag sha tool id
+    # Bind the exact engine output to the authenticated release selection before
+    # retaining it for an independent delivery retry. A failed handoff must
+    # never become a request to rerun publication.
+    id=$(jq -ers --slurpfile plans "$plan" --arg build_pin "$build_pin" '
+        select(length==1)|.[0]|$plans[0] as $p|
+        select((.status=="published" or .status=="complete") and .exit_code==0 and
+            .verification.release.draft==false and .verification.repository.full_name==$p.repo and
+            .verification.release.tag_name==$p.tag and .verification.tag_commit==$p.source_sha and
+            .payloads.tool==$p.tool and .payloads.manifest_sha256==$build_pin)|
+        .verification.release.id|select(type=="number" and .==floor and .>0 and .<=9007199254740991)
+    ' "$publication") || return 7
+    repo=$(jq -er .repo "$plan") && tag=$(jq -er .tag "$plan") &&
+        sha=$(jq -er .source_sha "$plan") && tool=$(jq -er .tool "$plan") || return 4
+    pin=$(_slsa_sha256 "$publication") || return 1
+    [[ -d "$retained_dir" && "$(cd -- "$retained_dir" && pwd -P)" == "$retained_dir" ]] || return 4
+    retained=$(mktemp -d "$retained_dir/formulas.XXXXXXXX") || return 1
+    receipt="$retained/publication.json"
+    cp -- "$publication" "$receipt" && chmod 400 "$receipt" || return 1
+    [[ "$(_slsa_sha256 "$receipt")" == "$pin" ]] || return 7
+    if ! declare -F _gh_operation_interrupted >/dev/null; then
+        source "$_RELEASE_FINALIZE_DIR/github.sh" || return 3
+    fi
+    _formulas_deliver_release "$tool" "$tag" "$repo" "$id" "$sha" "$selection" "$receipt" "$pin" _rf_formula_cli \
+        > "$retained/delivery.json" || return $?
+    jq -ces --arg receipt "$receipt" --arg pin "$pin" '
+        select(length==1)|.[0]|select(.exit_code|type=="number" and .==floor and .>=0 and .<=255)|
+        .+{publication_receipt:$receipt,publication_receipt_sha256:$pin}' "$retained/delivery.json"
+}
+
+# Preserve the successful publication when downstream delivery fails. Only the
+# retained, original publication receipt can authorize a later standalone retry.
+_rf_finish_formula_delivery() {
+    local publication="$1" retained_dir="$2" plan="$3" selection="$4" build_pin="$5"
+    local original_result="$6" formulas formula_rc=0 publication_status rc
+    publication_status=$(jq -er .status "$publication") || return 4
+    if [[ "$publication_status" == ready ]]; then
+        formulas='{"status":"waiting_for_publication","exit_code":1}'
+    else
+        formulas=$(_rf_deliver_finalized_formulas "$publication" "$retained_dir" "$plan" \
+            "$selection" "$build_pin") || formula_rc=$?
+        if ((formula_rc != 0)); then
+            formulas=$(jq -nc --argjson code "$formula_rc" '{status:"failed",exit_code:$code,
+                error:"Publication evidence could not be admitted for package delivery"}') || return 1
+        fi
+    fi
+    rc=$(jq -er .exit_code <<< "$formulas") || return 4
+    jq -ce --argjson rc "$rc" --slurpfile delivery /dev/fd/3 '
+        .formulas=$delivery[0] |
+        if $rc==0 then . else .publication_status=.status|.status="incomplete"|.exit_code=$rc end
+    ' 3<<< "$formulas" <<< "$original_result" || return 1
+    return "$rc"
+}
+
 _rf_execute() {
     set -uo pipefail
     umask 077
@@ -926,7 +1005,7 @@ _rf_execute() {
     local build_snapshot='' build_pin='' public_snapshot='' integrity_documents=''
     local _RF_INTEGRITY_ROOT='' _RF_INTEGRITY_OUTPUT='' _RF_INTEGRITY_SELECTION='' _RF_INTEGRITY_DOCUMENTS=''
     local _RF_INTEGRITY_BUILD='' _RF_INTEGRITY_ASSETS=''
-    local receipt_path='' receipt_pin='' reviewed=null
+    local receipt_path='' receipt_pin='' reviewed=null update_formulas=false formula_selection=null
     local prepare_only=false prepared_signatures=false prepared_plan=null integrity_snapshot='' integrity_work=''
     local _RF_PREPARED_PUBLIC_KEY='' _RF_PREPARED_TOKEN=''
     local create_draft=false release_name='' release_notes='' prerelease=false retry_creation=false
@@ -988,6 +1067,7 @@ _rf_execute() {
             --prepare-signatures-only) prepare_only=true; require_signatures=true; shift ;;
             --prepared-signatures) prepared_signatures=true; shift ;;
             --dry-run|-n) dry=true; shift ;;
+            --update-formulas) [[ "$update_formulas" == false ]] || return 4; update_formulas=true; shift ;;
             --retry-uncertain) retry_uncertain=true; shift ;;
             -*) _rf_log "Unknown option: $1"; return 4 ;;
             *) [[ -z "$root" ]] || return 4; root="$1"; shift ;;
@@ -995,6 +1075,9 @@ _rf_execute() {
     done
     if [[ "$_RF_MAKE_LATEST" == true && ( "$promote" != true || "$prerelease" == true ) ]]; then
         _rf_log '--make-latest requires --promote and a stable release'; return 4
+    fi
+    if [[ "$update_formulas" == true && -z "$receipt_path" ]]; then
+        _rf_log 'Package delivery requires a matrix plan or a prepared receipt'; return 4
     fi
     if [[ -n "$receipt_path" ]]; then
         [[ -n "$receipt_pin" && -n "$build_manifest" && -n "$integrity_dir" && -n "$public_key" &&
@@ -1136,6 +1219,15 @@ _rf_execute() {
             3<<< "$reviewed" 4<<< "$prepared_plan" 5<<< "$provenance_policy" 6<<< "$prepared_provenance" >/dev/null || {
             _rf_log 'Locally authenticated release proofs differ from the reviewed preparation'; return 7;
         }
+        if [[ "$update_formulas" == true ]]; then
+            # Only the locally verified build manifest chooses the tool. The
+            # signing receipt supplies its digest even on a disconnected host.
+            local authenticated_tool
+            authenticated_tool=$(jq -er --arg pin "$expected_build_pin" \
+                'select(.manifest_sha256==$pin)|.tool' <<< "$upload_plan") || return 7
+            _rf_formula_require || return $?
+            formula_selection=$(_formulas_delivery_plan "$authenticated_tool") || return $?
+        fi
     fi
     if [[ "$prepare_only" == true ]]; then
         _rf_prepare_signatures_only
@@ -1160,7 +1252,7 @@ _rf_execute() {
     fi
     if [[ "$dry" == true ]]; then
         jq -nc --arg repo "$repo" --arg tag "$tag" --arg sha "$sha" --arg format "$format" --argjson promote "$promote" --argjson latest "$_RF_MAKE_LATEST" --arg selected "$selected" \
-            --arg receipt "$receipt_pin" --arg event "$dispatch_event" --argjson signed "$require_signatures" --argjson prepared "$prepared_signatures" --arg key "$integrity_token" --slurpfile preparation_docs /dev/fd/3 \
+            --argjson formulas "$formula_selection" --arg receipt "$receipt_pin" --arg event "$dispatch_event" --argjson signed "$require_signatures" --argjson prepared "$prepared_signatures" --arg key "$integrity_token" --slurpfile preparation_docs /dev/fd/3 \
             --slurpfile payload_docs /dev/fd/4 --slurpfile provenance_docs /dev/fd/5 '
             if ($preparation_docs|length)!=1 or ($payload_docs|length)!=1 or ($provenance_docs|length)!=1
             then error("invalid finalization plan documents") else
@@ -1183,7 +1275,8 @@ _rf_execute() {
                      (if $latest then "promote and verify as latest" elif $promote then "promote without changing latest" else "retain release mode" end)])} |
              if $latest then .+{make_latest:true} else . end |
              if $event!="" then .+{dispatch_event:$event} else . end |
-             if $receipt=="" then . else .+{prepared_receipt_sha256:$receipt} end end' \
+             if $receipt=="" then . else .+{prepared_receipt_sha256:$receipt} end |
+             if $formulas==null then . else .+{formulas:{status:"planned",plan:$formulas}} end end' \
             3<<< "$preparation_plan" 4<<< "$upload_plan" 5<<< "$provenance_policy"
         return $?
     fi
@@ -1661,6 +1754,14 @@ _rf_execute_locked() {
     if [[ "$provenance_result" != null ]]; then
         final_result=$(_rf_set_json provenance "$provenance_result" <<< "$final_result") || return 1
     fi
+    if [[ "$update_formulas" == true && "$dispatch_rc" == 0 ]]; then
+        printf '%s\n' "$final_result" > "$work/publication.json" || return 1
+        jq -nc --arg repo "$repo" --arg tag "$tag" --arg sha "$sha" --arg tool "$authenticated_tool" \
+            '{repo:$repo,tag:$tag,source_sha:$sha,tool:$tool}' > "$work/formulas-identity.json" || return 1
+        _rf_finish_formula_delivery "$work/publication.json" "$session" "$work/formulas-identity.json" \
+            "$formula_selection" "$expected_build_pin" "$final_result"
+        return $?
+    fi
     printf '%s\n' "$final_result" || return 1
     return "$dispatch_rc"
 }
@@ -1740,6 +1841,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
                 'Provenance: --require-provenance --provenance-builder ID (requires a signature policy and build manifest)' \
                 'Local signing: --prepare-signatures-only --integrity-dir DIR --build-manifest FILE --public-key FILE [--secret-key FILE]' \
                 'Prepared only: --prepared-signatures --integrity-dir DIR --public-key FILE (never signs; build manifest optional unless uploading)' \
+                'Prepared publisher package delivery: --prepared-receipt FILE --receipt-sha256 HEX --update-formulas' \
                 'Handoff: --tool NAME --dispatch-repos OWNER/A,OWNER/B [--dispatch-event NAME] [--dispatch-run-id ID] [--dispatch-state-dir DIR] [--retry-uncertain]' \
                 'Interactive terminals require Python 3 to preserve signing prompts and terminal ownership.' \
                 'Default: attach and verify SBOMs, retaining draft mode. --promote explicitly publishes the draft.' \

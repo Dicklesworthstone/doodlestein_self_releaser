@@ -263,6 +263,9 @@ slsa_verify_remote() {
 }
 gh() {
     trace promote
+    if [[ -e "$CASE/change-bucket-on-promote" ]]; then
+        printf 'formulas:\n  scoop_bucket: owner/changed-bucket\n' > "$DSR_CONFIG_DIR/config.yaml"
+    fi
     [[ $(jq -cS . "${*: -1}") == '{"draft":false,"make_latest":"false"}' ]] || return 99
     jq '.release.draft=false' "$CASE/context.json" > "$CASE/next.json"
     mv "$CASE/next.json" "$CASE/context.json"
@@ -443,6 +446,8 @@ new_case proof-name-collision
 add_companion Release.Intoto.Jsonl.Minisig additional 'selected payload with a reserved name'
 run_code 'payload and provenance names must be disjoint before signing' 4 finalize --prepare-signatures-only
 assert 'proof-name collision performs no signing or release operations' test ! -s "$CASE/calls"
+}
+provenance_prepared_cases() {
 new_case prepared
 prepare_offline() {
     release_finalize "$CASE/artifacts" --repo owner/tool --tag v1.0.0 --sha "$SOURCE_SHA" \
@@ -450,7 +455,7 @@ prepare_offline() {
         --prepare-signatures-only --public-key "$CASE/key.pub" --secret-key "$CASE/key.key" --integrity-dir "$CASE/proofs" \
         --require-provenance --provenance-builder "$BUILDER" "$@"
 }
-for opt in --create-draft --promote --prepared-signatures; do
+for opt in --create-draft --promote --prepared-signatures --update-formulas; do
     run_code 'offline preparation rejects release operations' 4 prepare_offline "$opt"
 done
 run_code 'offline preview selects signed provenance without writing proofs' 0 prepare_offline --dry-run
@@ -486,10 +491,74 @@ mv "$CASE/held-signature" "$CASE/proofs/release.intoto.jsonl.minisig"
 run_code 'prepared provenance supports local authentication-only planning' 0 prepared --dry-run
 assert 'prepared planning creates no state' test ! -e "$CASE/state"
 from_receipt() {
-    release_finalize --prepared-receipt "$CASE/prepared-receipt.json" --receipt-sha256 "$(_rf_hash "$CASE/prepared-receipt.json")" \
+    release_finalize --prepared-receipt "$CASE/prepared-receipt.json" --receipt-sha256 "${PREPARED_TEST_PIN:-$(_rf_hash "$CASE/prepared-receipt.json")}" \
         --artifacts "$CASE/artifacts" --build-manifest "$BUILD" --integrity-dir "$CASE/proofs" --public-key "$CASE/key.pub" \
         --output-dir "$CASE/meta" --state-dir "$CASE/state" "$@"
 }
+# Freeze the publisher's configured destinations before the promotion call.
+# The package adapter reads the real, retained finalization receipt by digest.
+export DSR_CONFIG_DIR="$CASE/config"
+mkdir -p "$DSR_CONFIG_DIR/repos.d"
+printf 'repo: owner/tool\nformulas:\n  managers: [scoop]\n' > "$DSR_CONFIG_DIR/repos.d/tool.yaml"
+printf 'formulas:\n  scoop_bucket: owner/reviewed-bucket\n' > "$DSR_CONFIG_DIR/config.yaml"
+_rf_formula_cli() {
+    local selected receipt digest bucket
+    receipt=$(arg --finalized-result "$@") && digest=$(arg --receipt-sha256 "$@") &&
+        bucket=$(arg --scoop-bucket "$@") || return 4
+    selected=$(_formulas_finalization_selection "$receipt" "$digest") || return $?
+    trace package-delivery
+    [[ "$bucket" == owner/reviewed-bucket && " $* " == *' --skip-homebrew '* ]] || return 4
+    if [[ -e "$CASE/stop-package" ]]; then
+        printf '%s\n' '{"command":"release-formulas","status":"error","exit_code":7,"details":{"error":"asset changed"}}'
+        return 7
+    fi
+    jq -nc --arg digest "$digest" --slurpfile selected /dev/fd/3 '
+        {command:"release-formulas",status:"success",exit_code:0,details:{
+          tool:$selected[0].tool,repo:$selected[0].repo,tag:$selected[0].tag,release_id:$selected[0].release_id,
+          git_sha:$selected[0].sha,dry_run:false,finalization_receipt_sha256:$digest}}' 3<<< "$selected"
+}
+run_code 'raw prepared-signatures mode rejects automatic package delivery' 4 prepared --update-formulas
+PREPARED_TEST_PIN=$(printf '0%.0s' {1..64})
+run_code 'invalid prepared receipt pin blocks both publication and package delivery' 2 from_receipt --promote --update-formulas
+unset PREPARED_TEST_PIN
+run_code 'prepared publisher previews package selection entirely locally' 0 from_receipt --dry-run --update-formulas
+assert 'authenticated manifest chooses the planned tool and frozen bucket' jq -e '
+    .formulas.plan.tool=="tool" and .formulas.plan.managers==["scoop"] and .formulas.plan.scoop_bucket=="owner/reviewed-bucket"' "$CASE/result.json"
+assert 'bad receipt and dry planning leave publication and package boundaries untouched' test ! -s "$CASE/calls"
+assert 'dry publisher leaves no state or retained package receipt' test ! -e "$CASE/state"
+touch "$CASE/stop-package" "$CASE/change-bucket-on-promote"
+run_code 'publication survives a failed downstream package check' 7 from_receipt --promote --update-formulas
+assert 'original approved bucket survived configuration change during promotion' jq -e '
+    .publication_status=="published" and .formulas.plan.scoop_bucket=="owner/reviewed-bucket" and
+    .formulas.status=="failed" and .formulas.exit_code==7' "$CASE/result.json"
+local retained pin state_file recovery
+retained=$(jq -er .formulas.publication_receipt "$CASE/result.json") || return 1
+pin=$(jq -er .formulas.publication_receipt_sha256 "$CASE/result.json") || return 1
+state_file=$(jq -er .state_file "$CASE/result.json") || return 1
+assert 'recovery evidence lives in the finalizer session alongside its durable state' \
+    test "${retained%/formulas.*}" = "${state_file%/state.json}"
+assert 'standalone recovery still selects the exact original published bytes' test "$(_rf_hash "$retained")" = "$pin"
+assert 'recovery metadata retains the immutable publication selection' jq -e --arg pin "$pin" --arg path "$retained" \
+    '.formulas.recovery_command|contains($pin) and contains($path) and contains("owner/reviewed-bucket")' "$CASE/result.json"
+rm "$CASE/stop-package" "$CASE/change-bucket-on-promote"
+# Replay exactly the argv emitted in the recovery command, without eval.
+python3 - "$CASE/result.json" > "$CASE/retry.argv" <<'PY'
+import json, shlex, sys
+with open(sys.argv[1]) as stream:
+    argv = shlex.split(json.load(stream)["formulas"]["recovery_command"])
+assert argv[:3] == ["dsr", "release", "formulas"]
+sys.stdout.buffer.write(b"\0".join(a.encode() for a in argv[3:]) + b"\0")
+PY
+local -a retry_args=()
+_rf_formula_require || return $?
+while IFS= read -r -d '' recovery; do retry_args+=("$recovery"); done < "$CASE/retry.argv"
+assert 'standalone package retry uses the saved receipt without repeating promotion' _rf_formula_cli "${retry_args[@]}"
+assert 'exactly one promotion after the independent package retry' test "$(count promote)" = 1
+printf 'formulas:\n  scoop_bucket: owner/reviewed-bucket\n' > "$DSR_CONFIG_DIR/config.yaml"
+run_code 'prepared publisher can complete package delivery on an already published release' 0 from_receipt --promote --update-formulas
+assert 'successful package delivery retains its original prepared and publication pins' jq -e --arg pin "$(_rf_hash "$CASE/prepared-receipt.json")" \
+    '.prepared_receipt_sha256==$pin and .status=="published" and .formulas.status=="completed" and
+     .formulas.publication_receipt_sha256==.formulas.result.finalization_receipt_sha256' "$CASE/result.json"
 run_code 'publisher uses the signing receipt without a private key' 0 from_receipt --promote
 assert 'publication retains the reviewed digest' jq -e --arg pin "$(_rf_hash "$CASE/prepared-receipt.json")" \
     '.prepared_receipt_sha256==$pin and .status=="published"' "$CASE/result.json"
@@ -547,11 +616,13 @@ PY
         assert 'invalid collection is never promoted' test "$(count promote)" = 0
     done
 }
-if [[ "${1:-}" == --additional-assets-only ]]; then
+if [[ "${1:-}" == --prepared-only ]]; then
+    provenance_prepared_cases
+elif [[ "${1:-}" == --additional-assets-only ]]; then
     provenance_additional_asset_cases
 else
     dsr_test_groups provenance_completion_cases provenance_failure_cases provenance_receipt_cases \
-        provenance_recovery_cases provenance_additional_asset_cases || exit 1
+        provenance_recovery_cases provenance_prepared_cases provenance_additional_asset_cases || exit 1
 fi
 printf '\nProvenance-gated finalization: %s passed, %s failed\n' "$((checks-failures))" "$failures"
 [[ "$failures" == 0 ]]

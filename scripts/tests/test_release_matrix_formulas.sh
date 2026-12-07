@@ -80,7 +80,7 @@ run_code 'mismatched build manifest prevents package delivery' 7 pipeline --prom
 assert 'published release is preserved after rejection' jq -e '.publication_status=="published" and
     .status=="incomplete" and .formulas.exit_code==7' "$WORK/result.json"
 assert 'mismatched release did not invoke the package CLI' test ! -e "$WORK/delivery"
-MODE=package-failure
+MODE='package-failure'
 run_code 'a package preflight failure preserves the successful publication' 7 pipeline --promote
 assert 'package failure carries a bound standalone recovery command' jq -e '
     .publication_status=="published" and .formulas.status=="failed" and

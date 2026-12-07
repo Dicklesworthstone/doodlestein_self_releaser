@@ -10144,7 +10144,7 @@ USAGE:
     dsr release finalize --build-set SET --bundle-dir DIR [--dry-run]
     dsr release finalize --build-set SET --bundle-dir DIR --prepare-signatures-only --integrity-dir DIR --public-key FILE [--secret-key FILE]
 
-    dsr release finalize --prepared-receipt FILE --receipt-sha256 HEX --artifacts DIR --build-manifest FILE --integrity-dir DIR --public-key FILE [--create-draft] [--promote [--make-latest]]
+    dsr release finalize --prepared-receipt FILE --receipt-sha256 HEX --artifacts DIR --build-manifest FILE --integrity-dir DIR --public-key FILE [--create-draft] [--promote [--make-latest]] [--update-formulas]
     dsr release finalize --export-prepared FILE.zip --prepared-receipt FILE --receipt-sha256 HEX --artifacts DIR --build-manifest FILE --integrity-dir DIR --public-key FILE
     dsr release finalize --import-prepared FILE.zip --archive-sha256 HEX --receipt-sha256 HEX --public-key FILE --inputs-dir DIR
 

@@ -52,8 +52,8 @@ state creation. A plan is not a verification result.
 
 ## Deliver a finalized matrix release to Homebrew and Scoop
 
-Add `--update-formulas` to `--build-plan` or `--build-set` to deliver in the same
-invocation. DSR reads the configured managers, tap, bucket and package name
+Add `--update-formulas` to `--build-plan`, `--build-set`, or a separate
+publisher's `--prepared-receipt` invocation to deliver in the same command. DSR reads the configured managers, tap, bucket and package name
 before it begins building. A dry run shows that selection. An existing published
 release can be delivered directly. A draft needs promotion before delivery.
 
@@ -66,6 +66,9 @@ The result includes each manager's delivery outcome under `formulas`. If deliver
 fails after publication, `publication_status` records the original outcome and
 `formulas.recovery_command` retries against the retained publication receipt.
 It uses the same asset and destination selection without repeating the builds.
+For a prepared publisher, the authenticated manifest selects the tool. Its
+publication receipt is retained alongside the finalization session's `state.json`
+under `--state-dir` or the default DSR state directory.
 
 For delivery on a separate host, save the JSON result of a successful, published matrix finalization and retain
 its SHA-256 on the publishing host. Pass that digest separately to the package

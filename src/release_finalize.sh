@@ -32,57 +32,6 @@ _rf_build_plan_selection_matches() {
     }
 }
 
-# Freeze the existing release/fallback delivery configuration before starting
-# any builders. Raw module entry points can run outside the installed CLI.
-_rf_formula_plan() {
-    local tool
-    if ! declare -F log_info >/dev/null; then
-        source "$_RELEASE_FINALIZE_ENTRY_DIR/logging.sh" || return 3
-    fi
-    if ! declare -F _formulas_delivery_plan >/dev/null; then
-        source "$_RELEASE_FINALIZE_ENTRY_DIR/release_formulas.sh" || return 3
-    fi
-    command -v python3 >/dev/null || return 3
-    tool=$(jq -er .tool "$1") || return 4
-    _formulas_delivery_plan "$tool" > "$2"
-}
-
-_rf_formula_cli() {
-    bash "$_RELEASE_FINALIZE_ENTRY_DIR/../dsr" --json release formulas "$@"
-}
-
-_rf_deliver_matrix_formulas() {
-    local publication="$1" bundle="$2" plan="$3" selection="$4" build_pin="$5"
-    local retained receipt pin repo tag sha tool id
-    # Bind the exact engine output to the matrix that was collected before
-    # retaining it for an independent delivery retry. A failed handoff must
-    # never become a request to rerun publication.
-    id=$(jq -ers --slurpfile plans "$plan" --arg build_pin "$build_pin" '
-        select(length==1)|.[0]|$plans[0] as $p|
-        select((.status=="published" or .status=="complete") and .exit_code==0 and
-            .verification.release.draft==false and .verification.repository.full_name==$p.repo and
-            .verification.release.tag_name==$p.tag and .verification.tag_commit==$p.source_sha and
-            .payloads.tool==$p.tool and .payloads.manifest_sha256==$build_pin)|
-        .verification.release.id|select(type=="number" and .==floor and .>0 and .<=9007199254740991)
-    ' "$publication") || return 7
-    repo=$(jq -er .repo "$plan") && tag=$(jq -er .tag "$plan") &&
-        sha=$(jq -er .source_sha "$plan") && tool=$(jq -er .tool "$plan") || return 4
-    pin=$(_slsa_sha256 "$publication") || return 1
-    _rb_path "$bundle" || return 4
-    retained=$(mktemp -d "$bundle/formulas.XXXXXXXX") || return 1
-    receipt="$retained/publication.json"
-    cp -- "$publication" "$receipt" && chmod 400 "$receipt" || return 1
-    [[ "$(_slsa_sha256 "$receipt")" == "$pin" ]] || return 7
-    if ! declare -F _gh_operation_interrupted >/dev/null; then
-        source "$_RELEASE_FINALIZE_ENTRY_DIR/github.sh" || return 3
-    fi
-    _formulas_deliver_release "$tool" "$tag" "$repo" "$id" "$sha" "$selection" "$receipt" "$pin" _rf_formula_cli \
-        > "$retained/delivery.json" || return $?
-    jq -ces --arg receipt "$receipt" --arg pin "$pin" '
-        select(length==1)|.[0]|select(.exit_code|type=="number" and .==floor and .>=0 and .<=255)|
-        .+{publication_receipt:$receipt,publication_receipt_sha256:$pin}' "$retained/delivery.json"
-}
-
 # Build-plan/set mode owns repo/tag/SHA/tool and the aggregate manifest. Publication
 # policy remains explicit and is still checked by the existing engine.
 _rf_build_set_execute() {
@@ -411,24 +360,9 @@ _rf_build_set_execute() {
         '.+{bundle:$bundle[0]} | (if $builds[0]==null then . else .+{builds:$builds[0]} end) |
          if $packaging[0]==null then . else .+{packaging:$packaging[0]} end' "$work/finalization.json") || return 1
     if [[ "$update_formulas" == true && "$rc" == 0 ]]; then
-        local formulas formula_rc=0 publication_status
-        publication_status=$(jq -er .status "$work/finalization.json") || return 4
-        if [[ "$publication_status" == ready ]]; then
-            formulas='{"status":"waiting_for_publication","exit_code":1}'
-        else
-            formulas=$(_rf_deliver_matrix_formulas "$work/finalization.json" "$bundle" "$work/plan.json" \
-                "$(<"$work/formulas-plan.json")" "$selected_pin") || formula_rc=$?
-            if ((formula_rc != 0)); then
-                formulas=$(jq -nc --argjson code "$formula_rc" '{status:"failed",exit_code:$code,
-                    error:"Publication evidence could not be admitted for package delivery"}') || return 1
-            fi
-        fi
-        rc=$(jq -er .exit_code <<< "$formulas") || return 4
-        result=$(_rf_set_json formulas "$formulas" <<< "$result") || return 1
-        if ((rc != 0)); then
-            result=$(jq -c --argjson rc "$rc" '.publication_status=.status|.status="incomplete"|.exit_code=$rc' \
-                <<< "$result") || return 1
-        fi
+        _rf_finish_formula_delivery "$work/finalization.json" "$bundle" "$work/plan.json" \
+            "$(<"$work/formulas-plan.json")" "$selected_pin" "$result"
+        return $?
     fi
     printf '%s\n' "$result"
     return "$rc"
