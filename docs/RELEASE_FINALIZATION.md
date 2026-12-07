@@ -50,6 +50,28 @@ without requiring another Syft scan. `--dry-run` (or `DRY_RUN=true`) validates
 arguments and prints a plan without authentication, API calls, scans or persistent
 state creation. A plan is not a verification result.
 
+## Deliver a finalized matrix release to Homebrew and Scoop
+
+Save the JSON result of a successful, published matrix finalization and retain
+its SHA-256 on the publishing host. Pass that digest separately to the package
+delivery host. The result selects the tool, tag, source commit, release ID and
+original payload asset IDs. DSR fetches the verified aggregate SBOM by its asset
+ID and checks its digest before using its payload checksums.
+
+```bash
+dsr --json --dry-run release formulas --finalized-result published.json \
+  --receipt-sha256 "$PUBLISHED_RESULT_SHA256"
+
+dsr --json release formulas --finalized-result published.json \
+  --receipt-sha256 "$PUBLISHED_RESULT_SHA256" --push
+```
+
+Both the public JSON envelope and the raw finalization result are supported.
+Python 3 is required to read the pinned file. Existing recipe selection,
+package aliases, casks and manager-specific options also apply. Both managers
+finish preflight before the first commit. Repeat the same pinned command to
+resume a partial push.
+
 ## Complete a manually reviewed strict release
 
 The separate public command `dsr release finalize <tool> <version>` consumes the

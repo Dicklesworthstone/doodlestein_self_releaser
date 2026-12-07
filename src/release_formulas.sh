@@ -437,15 +437,122 @@ _formulas_scoop() {
     ' "$recipe"
 }
 
+# Authenticate before decoding. Only immutable publication fields cross the
+# handoff; producer workspaces, file paths and download URLs are never used.
+_formulas_finalization_selection() {
+    python3 - "$1" "$2" <<'PY'
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+
+
+def unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return result
+
+
+def require(condition):
+    if not condition:
+        raise ValueError("incomplete or inconsistent published release evidence")
+
+
+def positive(value):
+    return type(value) is int and 0 < value <= 2**53 - 1
+
+
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode))
+        data = stream.read()
+    if hashlib.sha256(data).hexdigest() != sys.argv[2]:
+        sys.exit(7)
+    result = json.loads(data, object_pairs_hook=unique_object)
+    if "command" in result:
+        require(result["command"] == "release-finalize" and result["status"] == "success"
+                and type(result["exit_code"]) is int and result["exit_code"] == 0)
+        result = result["details"]
+    require(result["kind"] == "dsr-release-finalization-result"
+            and result["status"] in ("published", "complete") and result["dry_run"] is False
+            and type(result["exit_code"]) is int and result["exit_code"] == 0)
+    verification, publication = result["verification"], result["payloads"]
+    repo, release, sha = verification["repository"], verification["release"], verification["tag_commit"]
+    require(verification["kind"] == "dsr-sbom-remote-verification" and verification["status"] == "verified"
+            and verification["verification_policy"] == "expected-manifest-sha256" and release["draft"] is False
+            and publication["kind"] == "dsr-release-payload-publication" and publication["status"] == "verified"
+            and publication["dry_run"] is False and repo == publication["repository"]
+            and positive(repo["id"]) and positive(release["id"])
+            and {k: v for k, v in release.items() if k != "draft"} ==
+                {k: v for k, v in publication["release"].items() if k != "draft"}
+            and sha == publication["tag_commit"] and re.fullmatch("[0-9a-f]{40}", sha) and sha != "0" * 40)
+    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*", repo["full_name"])
+            and re.fullmatch(r"v[0-9][A-Za-z0-9._+-]*", release["tag_name"])
+            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", publication["tool"])
+            and re.fullmatch("[0-9a-f]{64}", publication["manifest_sha256"]))
+    manifest = verification["manifest"]
+    extension = {"spdx": "spdx.json", "cyclonedx": "cdx.json"}[verification["format"]]
+    require(positive(manifest["asset_id"]) and manifest["name"] == "sbom-manifest." + extension
+            and re.fullmatch("[0-9a-f]{64}", manifest["sha256"]))
+    assets, ids = {}, {manifest["asset_id"]}
+    for asset in publication["assets"]:
+        name, asset_id, size = asset["name"], asset["id"], asset["size"]
+        require(isinstance(name, str) and name and name not in assets and asset_id not in ids
+                and asset["state"] == "uploaded" and positive(asset_id) and positive(size))
+        assets[name] = {"id": asset_id, "size": size}
+        ids.add(asset_id)
+    require(positive(verification["artifact_count"]) and len(assets) == verification["artifact_count"])
+    print(json.dumps({"repo": repo["full_name"], "release_id": release["id"], "sha": sha,
+                      "tag": release["tag_name"], "tool": publication["tool"], "assets": assets,
+                      "manifest": manifest, "format": verification["format"]}))
+except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as error:
+    print(f"Invalid finalization receipt: {error}", file=sys.stderr)
+    sys.exit(4)
+PY
+}
+
+# GitHub's asset digest may be absent. The reviewed finalization result pins
+# the aggregate SBOM by asset ID and SHA, and that document pins all payloads.
+_formulas_finalized_assets() {
+    local selection="$1" work="$2" repo release_id name id expected asset size rc=0
+    repo=$(jq -er .repo <<< "$selection") || return 4
+    id=$(jq -er .manifest.asset_id <<< "$selection") || return 4
+    expected=$(jq -er .manifest.sha256 <<< "$selection") || return 4
+    release_id=$(jq -er .release_id <<< "$selection") || return 4
+    name=$(jq -er .manifest.name <<< "$selection") || return 4
+    asset=$(_gh_find_release_asset "$repo" "$release_id" "$name") || rc=$?
+    ((rc == 0)) || { _formulas_failure_status "$rc" 7; return $?; }
+    size=$(jq -ers --argjson id "$id" --arg name "$name" --arg expected "$expected" '
+        select(length==1) | .[0] |
+        select(.id==$id and .name==$name and .state=="uploaded" and
+               ((.digest // "")=="" or .digest==("sha256:"+$expected))) |
+        .size | select(type=="number" and .==floor and .>0 and .<=9007199254740991)' <<< "$asset") || return 7
+    gh_download_release_asset "$repo" "$id" "$work/finalized-sbom.json" "$size" || rc=$?
+    ((rc == 0)) || { _formulas_failure_status "$rc" 8; return $?; }
+    [[ "$(_gh_asset_sha256 "$work/finalized-sbom.json")" == "$expected" ]] || return 7
+    jq -ces --slurpfile selected /dev/fd/3 '
+        select(length==1) | .[0] | $selected[0] as $s |
+        select(.kind=="dsr-sbom-release" and .schema_version==1 and .status=="complete" and .format==$s.format) |
+        [.artifacts[].artifact] as $rows |
+        select(($rows|map(.name)|sort)==($s.assets|keys) and
+               all($rows[]; .sha256|type=="string" and test("\\A[0-9a-f]{64}\\z"))) |
+        reduce $rows[] as $row ($s.assets; .[$row.name].sha256=$row.sha256)
+    ' 3<<< "$selection" "$work/finalized-sbom.json" > "$work/finalized-assets.json" || return 7
+}
+
 # Convert each existing download URL into an exact new asset name. Version
 # substitution is literal and does not rescan newly inserted version text.
 # Versionless compatibility names and all architecture/triple spellings remain
 # intact. No first-match platform regex and no guessed checksum-sidecar name.
 _formulas_plan_assets() {
-    local repo="$1" tag="$2" release_id="$3" scan="$4" work="$5"
+    local repo="$1" tag="$2" release_id="$3" scan="$4" work="$5" finalized_assets="${6:-}"
     local prefix="https://github.com/$repo/releases/download/"
     local url base rest old_tag old_name name fragment asset id size hash digest old_version new_tag
-    local cached receipt actual_size after plan_json status
+    local cached receipt actual_size after plan_json status selected_hash
     jq -es 'length == 1 and (.[0] | type == "object" and
         (.version == null or (.version | type) == "string") and
         (.urls | type == "array" and all(.[]; type == "string" and
@@ -502,6 +609,13 @@ _formulas_plan_assets() {
             (.size | type == "number" and floor == . and . > 0 and . <= 9007199254740991))' \
             <<< "$asset" >/dev/null || return 7
         id=$(jq -r '.id' <<< "$asset") size=$(jq -r '.size' <<< "$asset")
+        selected_hash=""
+        if [[ -n "$finalized_assets" ]]; then
+            selected_hash=$(jq -er --arg name "$name" --argjson id "$id" --argjson size "$size" '
+                .[$name] | select(.id==$id and .size==$size) | .sha256' "$finalized_assets") || {
+                log_error "Asset differs from finalized payload selection: $name"; return 7;
+            }
+        fi
         receipt="$work/asset-$id.json" cached="$work/asset-$id"
         if [[ ! -f "$receipt" ]]; then
             local download_status=0
@@ -522,6 +636,9 @@ _formulas_plan_assets() {
                 '{asset: $asset, sha256: $hash}' > "$receipt" || return 4
         fi
         hash=$(jq -r '.sha256' "$receipt") || return 4
+        if [[ -n "$selected_hash" && "$hash" != "$selected_hash" ]]; then
+            log_error "Downloaded bytes differ from finalized payload SHA-256: $name"; return 7
+        fi
         # An ID reused in another recipe must carry the same metadata, too.
         jq -e --argjson asset "$asset" '
             (.asset | {id,name,state,size,digest,created_at,updated_at}) ==
@@ -704,14 +821,14 @@ _formulas_deliver_release() {
 
 cmd_release_formulas() (
     local tool_name="" version="" package_name="" homebrew_tap="" scoop_bucket=""
-    local homebrew_kind=""
+    local homebrew_kind="" finalized_result="" receipt_pin="" selection="" admitted="" pin_status=0
     local expected_repo="" expected_release_id="" expected_sha=""
     local skip_homebrew=false skip_scoop=false push_changes=false
     local dry_run="${DRY_RUN:-false}" start_time
     start_time=$(date +%s)
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --tool|-t|--version|-V|--package-name|--homebrew-kind|--homebrew-tap|--scoop-bucket|--expected-repo|--expected-release-id|--expected-sha)
+            --tool|-t|--version|-V|--package-name|--homebrew-kind|--homebrew-tap|--scoop-bucket|--finalized-result|--receipt-sha256|--expected-repo|--expected-release-id|--expected-sha)
                 if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
                     _formulas_error 4 "Missing value for $1"; return 4
                 fi
@@ -722,6 +839,8 @@ cmd_release_formulas() (
                     --homebrew-kind) homebrew_kind="$2" ;;
                     --homebrew-tap) homebrew_tap="$2" ;;
                     --scoop-bucket) scoop_bucket="$2" ;;
+                    --finalized-result) finalized_result="$2" ;;
+                    --receipt-sha256) receipt_pin="$2" ;;
                     --expected-repo) expected_repo="$2" ;;
                     --expected-release-id) expected_release_id="$2" ;;
                     --expected-sha) expected_sha="$2" ;;
@@ -736,6 +855,7 @@ dsr release formulas - Update Homebrew and Scoop manifests
 
 USAGE:
     dsr release formulas <tool> <version> [options]
+    dsr release formulas --finalized-result FILE --receipt-sha256 SHA256 [options]
 
 OPTIONS:
     -t, --tool <name>          Configured tool
@@ -747,6 +867,8 @@ OPTIONS:
     --skip-homebrew            Update Scoop only
     --skip-scoop               Update Homebrew only
     --push                     Push verified commits to the cloned branches
+    --finalized-result FILE    Use payloads from a verified, published release finalization
+    --receipt-sha256 SHA256    Independently selected digest of the exact result file
     --expected-repo <repo>      Bind a delivery retry to its original repository
     --expected-release-id <id>  Bind it to the original published release ID
     --expected-sha <sha>        Bind it to the original source commit
@@ -774,6 +896,25 @@ HELP
                 shift ;;
         esac
     done
+    if [[ -n "$finalized_result$receipt_pin" ]]; then
+        if [[ -z "$finalized_result" || ! "$receipt_pin" =~ ^[0-9a-f]{64}$ ]]; then
+            _formulas_error 4 "Supply both a finalization result and its lowercase SHA-256"; return 4
+        fi
+        command -v python3 >/dev/null || { _formulas_error 3 "Python 3 is required to read a finalization result"; return 3; }
+        selection=$(_formulas_finalization_selection "$finalized_result" "$receipt_pin") || pin_status=$?
+        if ((pin_status != 0)); then
+            _formulas_operation_error "$pin_status" "$pin_status" "Cannot verify the selected finalization result"; return $?
+        fi
+        admitted=$(jq -er '[.tool,.tag,.repo,(.release_id|tostring),.sha]|@tsv' <<< "$selection") || return 4
+        local pinned_tool pinned_tag pinned_repo pinned_release pinned_sha
+        IFS=$'\t' read -r pinned_tool pinned_tag pinned_repo pinned_release pinned_sha <<< "$admitted"
+        if [[ ${tool_name:-$pinned_tool} != "$pinned_tool" || ( -n "$version" && ${version#v} != "${pinned_tag#v}" ) ||
+              ${expected_repo:-$pinned_repo} != "$pinned_repo" || ${expected_release_id:-$pinned_release} != "$pinned_release" ||
+              ${expected_sha:-$pinned_sha} != "$pinned_sha" ]]; then
+            _formulas_error 7 "Requested release differs from the published finalization result"; return 7
+        fi
+        tool_name=$pinned_tool version=$pinned_tag expected_repo=$pinned_repo expected_release_id=$pinned_release expected_sha=$pinned_sha
+    fi
     if [[ ! "$tool_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ||
           ! "$version" =~ ^v?[0-9][A-Za-z0-9._+-]*$ ||
           ( -n "$package_name" && ! "$package_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ) ]]; then
@@ -877,7 +1018,7 @@ HELP
     fi
 
     umask 077
-    local work state_root cleanup
+    local work state_root cleanup finalized_assets=""
     if [[ "$dry_run" == "true" ]]; then
         work=$(mktemp -d "${TMPDIR:-/tmp}/dsr-formulas.XXXXXXXX") || return 4
         printf -v cleanup 'rm -rf -- %q' "$work"
@@ -892,6 +1033,13 @@ HELP
     fi
     work=$(cd "$work" && pwd -P) || return 4
     trap 'exit 5' INT TERM HUP
+    if [[ -n "$selection" ]]; then
+        finalized_assets="$work/finalized-assets.json"
+        _formulas_finalized_assets "$selection" "$work" || status=$?
+        if ((status != 0)); then
+            _formulas_operation_error "$status" "$status" "Cannot verify finalized release payload checksums" "$work"; return $?
+        fi
+    fi
     printf '{}\n' > "$work/plan.json" || return 4
     local -a managers=()
     $skip_homebrew || managers+=(homebrew)
@@ -937,7 +1085,7 @@ HELP
             rendered[$path]="$slot.updated"
             "_formulas_$manager" scan "$recipe" "$work/plan.json" "${tag#v}" "$repo" "$recipe_kind" "$package_name" > "$slot.scan.json" || status=$?
             if ((status == 0)); then
-                _formulas_plan_assets "$repo" "$tag" "$release_id" "$slot.scan.json" "$work" || status=$?
+                _formulas_plan_assets "$repo" "$tag" "$release_id" "$slot.scan.json" "$work" "$finalized_assets" || status=$?
             fi
             if ((status == 0)); then
                 "_formulas_$manager" apply "$recipe" "$work/plan.json" "${tag#v}" "$repo" "$recipe_kind" "$package_name" > "$slot.updated" || status=$?
@@ -1032,7 +1180,7 @@ HELP
     [[ "$dry_run" == "true" ]] && workspace=""
     duration=$(($(date +%s) - start_time))
     details=$(jq -nc --arg tool "$tool_name" --arg package "$package_name" --arg version "${tag#v}" --arg tag "$tag" \
-        --arg repo "$repo" --arg sha "$source_sha" --argjson release_id "$release_id" \
+        --arg repo "$repo" --arg sha "$source_sha" --argjson release_id "$release_id" --arg receipt "$receipt_pin" \
         --arg work_dir "$workspace" --argjson results "$results" --slurpfile plan "$work/plan.json" \
         --argjson pushed "$any_pushed" --argjson dry_run "$dry_run" --argjson duration "$duration" \
         --argjson stopped "$terminal_status" --argjson skip_brew "$skip_homebrew" --argjson skip_scoop "$skip_scoop" \
@@ -1043,7 +1191,8 @@ HELP
             . + {tap: (.repo // null)}),
           scoop:(($results.scoop // {status:(if $stopped!=0 and ($skip_scoop|not) then "not_attempted" else "skipped" end),updated:false,pushed:false,error:null}) |
             . + {bucket: (.repo // null)}),
-          assets:$plan[0],pushed:$pushed,dry_run:$dry_run,duration_seconds:$duration}') || return 4
+          assets:$plan[0],pushed:$pushed,dry_run:$dry_run,duration_seconds:$duration} |
+          if $receipt=="" then . else .+{finalization_receipt_sha256:$receipt} end') || return 4
     printf '%s\n' "$details" > "$work/result.json" || return 4
     if [[ "${JSON_MODE:-false}" == "true" ]]; then
         json_envelope "release-formulas" "$overall" "$exit_code" "$details"

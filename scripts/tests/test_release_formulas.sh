@@ -156,6 +156,11 @@ _gh_find_release_asset() {
     printf 'asset %s %s %s\n' "$1" "$2" "$3" >> "$API_CALLS"
     formula_interrupt find-asset || return $?
     local result
+    if [[ "$SCENARIO" == finalized && "$3" == sbom-manifest.spdx.json ]]; then
+        jq -nc --arg name "$3" --argjson size "$(wc -c < "$CASE/aggregate.json")" \
+            '{id:77,name:$name,state:"uploaded",size:$size}'
+        return
+    fi
     [[ "$SCENARIO" != missing-arm || "$3" != *aarch64-pc-windows* ]] || return 1
     result=$(jq -c --arg name "$3" '[.[] | select(.name==$name)]' "$CASE/assets.json") || return 8
     [[ $(jq length <<< "$result") -eq 1 ]] || return 7
@@ -166,7 +171,8 @@ gh_download_release_asset() {
     formula_interrupt download || return $?
     [[ "$SCENARIO" != download-fails ]] || return 8
     [[ ! -e "$3" ]] || return 4
-    if [[ "$SCENARIO" == wrong-bytes ]]; then printf 'altered release bytes!\n' > "$3"
+    if [[ "$SCENARIO" == finalized && "$2" == 77 ]]; then cp "$CASE/aggregate.json" "$3"
+    elif [[ "$SCENARIO" == wrong-bytes ]]; then printf 'altered release bytes!\n' > "$3"
     elif [[ "$SCENARIO" == release-companion && "$2" == 26 ]]; then cp "$CASE/daemon" "$3"
     elif [[ "$SCENARIO" == arch-cask && "$2" == 12 ]]; then cp "$CASE/intel" "$3"
     else cp "$CASE/payload" "$3"; fi
@@ -829,7 +835,76 @@ formula_delivery_argument_admission_cases() {
     done
 }
 
+formula_finalization_cases() {
+    seed finalized || return 1
+    local hash sbom_sha receipt_pin before_brew before_scoop
+    hash="$HASH"
+    jq --arg hash "$hash" '{schema_version:1,kind:"dsr-sbom-release",status:"complete",format:"spdx",
+        artifacts:map({artifact:{name,sha256:$hash}})}' "$CASE/assets.json" > "$CASE/aggregate.json" || return 1
+    sbom_sha=$(_gh_asset_sha256 "$CASE/aggregate.json") || return 1
+    jq --arg sha "$SHA" --arg hash "$hash" --arg sbom "$sbom_sha" '
+      {id:2,node_id:"R_source",full_name:"owner/tool"} as $repo |
+      {id:9,node_id:"R_release",tag_name:"v1.0.1",draft:false,prerelease:false,target_commitish:$sha} as $release |
+      {kind:"dsr-release-finalization-result",status:"published",exit_code:0,dry_run:false,
+       verification:{kind:"dsr-sbom-remote-verification",status:"verified",repository:$repo,release:$release,
+         verification_policy:"expected-manifest-sha256",tag_commit:$sha,format:"spdx",artifact_count:length,
+         manifest:{name:"sbom-manifest.spdx.json",asset_id:77,sha256:$sbom}},
+       payloads:{kind:"dsr-release-payload-publication",status:"verified",dry_run:false,
+         repository:$repo,release:($release|.draft=true),tag_commit:$sha,manifest_sha256:$hash,tool:"tool",
+         assets:map(.digest=null)}}' "$CASE/assets.json" > "$CASE/finalized.json" || return 1
+    receipt_pin=$(_gh_asset_sha256 "$CASE/finalized.json") || return 1
+    before_brew=$(remote_sha homebrew) before_scoop=$(remote_sha scoop)
+    invoke false --finalized-result "$CASE/finalized.json" --receipt-sha256 "$hash" --push
+    check 'incorrect finalization pin fails before release access' equal "$RESULT" 7
+    check 'incorrect pin performs no API reads' test ! -s "$API_CALLS"
+    jq '.verification.release.draft=true' "$CASE/finalized.json" > "$CASE/draft.json"
+    invoke false --finalized-result "$CASE/draft.json" --receipt-sha256 "$(_gh_asset_sha256 "$CASE/draft.json")" --push
+    check 'draft evidence cannot select a package release' equal "$RESULT" 4
+    invoke false --finalized-result "$CASE/finalized.json" --receipt-sha256 "$receipt_pin" --expected-sha 1111111111111111111111111111111111111111 --push
+    check 'an explicit conflicting source fails before release access' equal "$RESULT" 7
+    check 'invalid release selections perform no API reads' test ! -s "$API_CALLS"
+
+    # The selected tag, release ID and source remain unchanged in each case.
+    cp "$CASE/assets.json" "$CASE/original-assets.json" || return 1
+    jq 'map(.digest=null) | .[4].id=25' "$CASE/original-assets.json" > "$CASE/assets.json"
+    invoke false --finalized-result "$CASE/finalized.json" --receipt-sha256 "$receipt_pin" --push
+    check 'same-name replacement Windows asset stops both package repositories' equal "$RESULT" 1
+    check 'mismatch identified the replaced Windows payload' grep -q 'Asset differs from finalized payload selection: .*aarch64-pc-windows' "$CASE/stderr.log"
+    check 'a Scoop mismatch blocks the preflighted Homebrew push' no_pushes
+    check 'replaced asset ID was never downloaded' bash -c '! grep -q "download owner/tool 25" "$1"' _ "$API_CALLS"
+
+    jq 'map(.digest=null)' "$CASE/original-assets.json" > "$CASE/assets.json"
+    printf 'replaced release bytes\n' > "$CASE/payload"
+    invoke false --finalized-result "$CASE/finalized.json" --receipt-sha256 "$receipt_pin" --push
+    check 'same-size altered bytes fail when GitHub supplies no digest' equal "$RESULT" 1
+    check 'checksum error names the finalized payload' grep -q 'Downloaded bytes differ from finalized payload SHA-256:' "$CASE/stderr.log"
+    check 'checksum mismatch leaves the Homebrew tip intact' equal "$(remote_sha homebrew)" "$before_brew"
+    check 'checksum mismatch leaves the Scoop tip intact' equal "$(remote_sha scoop)" "$before_scoop"
+    printf 'verified release bytes\n' > "$CASE/payload"
+    cp "$CASE/aggregate.json" "$CASE/original-aggregate.json" || return 1
+    printf ' ' >> "$CASE/aggregate.json"
+    invoke false --finalized-result "$CASE/finalized.json" --receipt-sha256 "$receipt_pin" --push
+    check 'changed aggregate bytes invalidate the handoff' equal "$RESULT" 7
+    check 'modified aggregate prevents both pushes' no_pushes
+    mv "$CASE/original-aggregate.json" "$CASE/aggregate.json" || return 1
+
+    jq '{command:"release-finalize",status:"success",exit_code:0,details:.}' "$CASE/finalized.json" > "$CASE/envelope.json"
+    receipt_pin=$(_gh_asset_sha256 "$CASE/envelope.json") || return 1
+    RESULT=0
+    JSON_MODE=true cmd_release_formulas --finalized-result "$CASE/envelope.json" --receipt-sha256 "$receipt_pin" \
+        --homebrew-tap owner/homebrew-tap --scoop-bucket owner/scoop-bucket --push \
+        > "$CASE/output.json" 2> "$CASE/stderr.log" || RESULT=$?
+    check 'published CLI envelope derives tool and version without positional arguments' equal "$RESULT" 0
+    check 'both package updates record the verified handoff' json_is "$CASE/output.json" \
+        ".details.finalization_receipt_sha256==\"$receipt_pin\" and .details.homebrew.pushed and .details.scoop.pushed and (.details.assets|length)==5"
+    check 'Scoop received the finalized payload hash' equal \
+        "$(command git --git-dir="$CASE/scoop.git" show main:bucket/tool.json | jq -r '.architecture."64bit".hash')" "$hash"
+    check 'Homebrew received all three finalized payload hashes' equal \
+        "$(command git --git-dir="$CASE/homebrew.git" show main:Formula/tool.rb | grep -c "$hash")" 3
+}
+
 case "${FORMULAS_TEST_SCOPE:-all}" in
+    finalized) formula_finalization_cases || exit 1; printf '\nResults: %s passed, %s failed\n' "$PASS" "$FAIL"; [[ "$FAIL" -eq 0 ]]; exit $? ;;
     delivery-parser) formula_delivery_argument_admission_cases || exit 1; printf '\nResults: %s passed, %s failed\n' "$PASS" "$FAIL"; [[ "$FAIL" -eq 0 ]]; exit $? ;;
     delivery-scoop) formula_delivery_scoop_cases || exit 1; printf '\nResults: %s passed, %s failed\n' "$PASS" "$FAIL"; [[ "$FAIL" -eq 0 ]]; exit $? ;;
     delivery) formula_delivery_scoop_cases && formula_delivery_dual_cases || exit 1; printf '\nResults: %s passed, %s failed\n' "$PASS" "$FAIL"; [[ "$FAIL" -eq 0 ]]; exit $? ;;
@@ -1079,6 +1154,7 @@ check 'help documents usage and manager options' grep -q -- '--homebrew-tap' "$C
 
 formula_routing_cases
 formula_cancellation_cases
+formula_finalization_cases || exit 1
 formula_scoop_layout_cases || exit 1
 formula_package_alias_cases || exit 1
 formula_partial_inventory_cases || exit 1
