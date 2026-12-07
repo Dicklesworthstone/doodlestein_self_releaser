@@ -1089,19 +1089,24 @@ compat alias that was a byte copy of it. When a lane `.sha256`, `.minisig` or
 (exit 1) naming the archive rather than ship a stale attestation or an
 incomplete archive. `flat_archive: true` opts out as before.
 
-Use `workspace_binaries_by_target` when executable families differ by platform.
-Each target entry replaces the complete `workspace_binaries` list for that
-target, including collection and archive verification. For example:
+Use `workspace_binaries_by_target` when executable families differ by platform
+or compiler triple. For example, the GNU build below ships an additional
+executable. The musl build inherits the three default binaries.
 
 ```yaml
-workspace_binaries: [ft, frankenterm-mux-server, frankenterm-pty-guardian]
+target_triples:
+  linux/amd64: [x86_64-unknown-linux-gnu, x86_64-unknown-linux-musl]
+workspace_binaries: [rch, rchd, rch-wkr]
 workspace_binaries_by_target:
-  windows/amd64: [ft, frankenterm-mux-server, frankenterm-pty-guardian, frankenterm-gui]
+  linux/amd64@x86_64-unknown-linux-gnu: [rch, rchd, rch-wkr, rabs-wrap]
+  windows/amd64: [rch]
 ```
 
-Unlisted targets retain the default list. Invalid lists and colliding Windows
-executable names fail before collection; native binaries do not belong in
-`workspace_archive_files`, which is reserved for companion files.
+The build and archive checks select the first declared list in this order:
+`platform@triple`, `platform`, then `workspace_binaries`. Each override
+replaces the complete list. An empty list selects only `binary_name`.
+Qualified keys must use a triple declared for their platform in
+`target_triples`. Use `workspace_archive_files` for companion files.
 
 ### Pinned Windows builds from Linux
 

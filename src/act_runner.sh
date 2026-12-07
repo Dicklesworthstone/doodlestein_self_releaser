@@ -363,7 +363,16 @@ _act_workspace_binaries_for_target() {
                 (type == "object" and all(.[]; names)) | not))
             then error("invalid workspace_binaries_by_target")
         else (.workspace_binaries_by_target // {}) as $overrides |
-            (if ($overrides | has($target)) then $overrides[$target]
+            (.target_triples // {}) as $declared |
+            def triples($p): $declared[$p] | if type == "array" then . else [.] end;
+            if any($overrides | keys[] | select(contains("@")) | split("@");
+                length != 2 or .[1] == "" or (.[1] as $t | triples(.[0]) | index($t) == null))
+            then error("workspace_binaries_by_target variant requires a declared target triple") else . end |
+            (if $triple != "" then $triple
+             else triples($target) | if length == 1 then .[0] // "" else "" end end) as $variant |
+            (if $variant != "" and ($overrides | has($target + "@" + $variant))
+             then $overrides[$target + "@" + $variant]
+             elif ($overrides | has($target)) then $overrides[$target]
              else (.workspace_binaries // []) end) as $binaries |
             if ($binaries | length) > 0 then $binaries
             elif $purpose != "release" then []
@@ -632,6 +641,7 @@ _act_workflow_payload_plans_json() {
     local tool="$1" version="$2" config_file="$ACT_REPOS_DIR/$1.yaml"
     local configured document enabled module_dir target job owners triples triple format names binaries binary repo_path
     local family families configured_format naming_ext outputs plan plans='{}' primary_owners='[]' all_names='{}'
+    local members_by_triple
     local owner flags arguments_sha256 workflow matrix_plan matrix_plans='{}' argument_plans='{}'
     configured=$(_act_workspace_additional_artifacts_json "$config_file" "" true) || return 4
     document=$(_config_read_single_mapping_json "$config_file") || return 4
@@ -740,23 +750,27 @@ _act_workflow_payload_plans_json() {
             _log_error "Workflow typed payloads require an archive or an explicit binary primary with a raw asset name for $target"
             return 4
         fi
-        triple=$(jq -r '.[0].target_triple' <<< "$families") || return 4
-        binaries=$(_act_workspace_binaries_for_target "$config_file" "$target" release "$triple") || return 4
-        [[ -n "$binaries" ]] || binaries=$(jq -r --arg tool "$tool" '.binary_name // $tool' <<< "$document") || return 4
-        local -a members=()
-        while IFS= read -r binary; do
-            _act_is_safe_basename "$binary" || return 4
-            if [[ "$target" == windows/* ]]; then
-                [[ "${binary,,}" != *.exe ]] || binary="${binary:0:${#binary}-4}"
-                binary="${binary}.exe"
+        members_by_triple='{}'
+        while IFS=$'\t' read -r triple format; do
+            binaries=$(_act_workspace_binaries_for_target "$config_file" "$target" release "$triple") || return 4
+            [[ -n "$binaries" ]] || binaries=$(jq -r --arg tool "$tool" '.binary_name // $tool' <<< "$document") || return 4
+            local -a members=()
+            while IFS= read -r binary; do
+                _act_is_safe_basename "$binary" || return 4
+                if [[ "$target" == windows/* ]]; then
+                    [[ "${binary,,}" != *.exe ]] || binary="${binary:0:${#binary}-4}"
+                    binary="${binary}.exe"
+                fi
+                members+=("$binary")
+            done <<< "$binaries"
+            if [[ "$format" == binary && ${#members[@]} != 1 ]]; then
+                _log_error "A raw workflow primary can carry only one configured executable for $target@$triple"
+                return 4
             fi
-            members+=("$binary")
-        done <<< "$binaries"
-        if ((${#members[@]} != 1)) && jq -e 'any(.[]; .archive_format == "binary")' <<< "$families" >/dev/null; then
-            _log_error "A raw workflow primary can carry only one configured executable for $target"
-            return 4
-        fi
-        binaries=$(printf '%s\n' "${members[@]}" | jq -Rsc 'split("\n")[:-1]') || return 4
+            binaries=$(printf '%s\n' "${members[@]}" | jq -Rsc 'split("\n")[:-1]') || return 4
+            members_by_triple=$(jq -c --arg triple "$triple" --argjson bins "$binaries" \
+                '. + {($triple):$bins}' <<< "$members_by_triple") || return 4
+        done < <(jq -r '.[] | [.target_triple,.archive_format] | @tsv' <<< "$families")
         outputs=$(jq -cn --argjson families "$families" \
             --argjson companions "$(jq -c --arg target "$target" '.[$target] // []' <<< "$configured")" '
             ([$families[] | . as $family | ([$family.primary,$family.compat] | unique)[] |
@@ -772,12 +786,13 @@ _act_workflow_payload_plans_json() {
         arguments_sha256=$(_act_sha256 /dev/stdin <<< "$flags") || return 4
         plan=$(jq -cn --arg target "$target" --arg job "$job" --arg version "$version" \
             --argjson families "$families" \
-            --argjson binaries "$binaries" --argjson outputs "$outputs" \
+            --argjson members "$members_by_triple" --argjson outputs "$outputs" \
             --arg arguments_sha256 "$arguments_sha256" \
             --argjson matrix "$(jq -c --arg target "$target" '.[$target] // null' <<< "$matrix_plans")" \
             '{target:$target,job:$job,version:$version,primaries:$families,
-              binaries:$binaries,outputs:$outputs,
-              act_arguments_sha256:$arguments_sha256,matrix:$matrix}') || return 4
+              binaries:$members[$families[0].target_triple],outputs:$outputs,
+              act_arguments_sha256:$arguments_sha256,matrix:$matrix} +
+              (if ($members | [.[]] | unique | length) > 1 then {binaries_by_triple:$members} else {} end)') || return 4
         plans=$(jq -c --arg target "$target" --argjson plan "$plan" '. + {($target):$plan}' <<< "$plans") || return 4
     done < <(jq -r '.[]' <<< "$enabled")
     printf '%s\n' "$plans"
@@ -788,9 +803,12 @@ _act_workflow_payload_plans_json() {
 # owning target's binary format and architecture. Full archive admission runs
 # first, including CRC/trailer, path, link and expansion checks.
 _act_validate_workflow_primary() {
-    local file="$1" plan="$2" format target members binary size mode executable
+    local file="$1" plan="$2" format target members binary size mode executable required_binaries
     format=$(jq -er --arg name "${file##*/}" '.outputs[$name] | select(.role == "primary") | .format' <<< "$plan") || return 4
     target=$(jq -r '.target' <<< "$plan") || return 4
+    required_binaries=$(jq -er --arg name "${file##*/}" '
+        if has("binaries_by_triple") then .binaries_by_triple[.outputs[$name].target_triple] else .binaries end |
+        select(type == "array" and length > 0 and all(.[]; type == "string" and length > 0))[]' <<< "$plan") || return 4
     packaging_validate_archive "$file" "$format" || return 4
     members=$(packaging_payload_members "$file" "$format") || return 4
     while IFS= read -r binary; do
@@ -804,7 +822,7 @@ _act_validate_workflow_primary() {
         [[ "$mode" != *x* ]] || executable=true
         _act_validate_target_binary_reader "$file::$binary" "$target" "$size" "$executable" \
             _act_read_archive_hex_bytes "$file" "$format" "$binary" || return 4
-    done < <(jq -r '.binaries[]' <<< "$plan")
+    done <<< "$required_binaries"
 }
 
 # Independent manifest admission repeats this check using a freshly resolved
@@ -9012,7 +9030,6 @@ _act_validate_strict_target_cargo_source_closure() {
     local tool="$1" platform="$2" version="$3" host="$4" source_root="$5" dependencies="$6"
     local selected_triple="${7:-}"
     local build_cmd build_env binary_name target_triple command_template configured selected target_slug
-    command_template=$(act_get_build_cmd "$tool" "$platform") || return 4
     binary_name=$(yq -r '.binary_name // ""' "$ACT_REPOS_DIR/${tool}.yaml") || return 4
     configured=$(act_get_configured_target_triples "$tool" "$platform") || return 4
     # Preserve singleton environment selection, including existing explicit
@@ -9027,6 +9044,7 @@ _act_validate_strict_target_cargo_source_closure() {
     while IFS= read -r selected; do
         build_env=$(act_get_build_env "$tool" "$platform" "$selected") || return 4
         target_triple=$(act_get_build_env_value "$build_env" CARGO_BUILD_TARGET 2>/dev/null || true)
+        command_template=$(act_get_build_cmd "$tool" "$platform" "" "$target_triple") || return 4
         build_cmd=$(act_substitute_build_cmd_tokens "$command_template" "${binary_name:-$tool}" \
             "$version" "${platform%%/*}" "${platform##*/}" "$target_triple") || return 4
         if ! _act_is_windows_host "$host"; then
@@ -10863,7 +10881,7 @@ act_sync_sources() {
 }
 
 # Get build command from config
-# Usage: act_get_build_cmd <tool_name> [platform]
+# Usage: act_get_build_cmd <tool_name> [platform] [config_json] [target_triple]
 act_get_build_cmd() {
     local tool_name="$1"
     local platform="${2:-}"
@@ -10886,7 +10904,7 @@ act_get_build_cmd() {
     fi
     [[ $(jq -r '.language' <<< "$document") == rust ]] || return 0
 
-    family=$(_act_generated_cargo_family "$config_file" "$platform" "$document") || return 4
+    family=$(_act_generated_cargo_family "$config_file" "$platform" "$document" "${4:-}") || return 4
     jq -r '. as $family | [(.|map(.profile)|unique[]) as $profile |
         "cargo build --locked --message-format=json-render-diagnostics --profile " + $profile + " --workspace" +
         ([$family[]|select(.profile==$profile)|" --bin " + .bin]|join(""))] | join(" && ")' <<< "$family"
@@ -10894,7 +10912,7 @@ act_get_build_cmd() {
 
 _act_generated_cargo_family() {
     local config_file="$1" platform="$2" document="$3" binaries
-    binaries=$(_act_workspace_binaries_for_target "$config_file" "$platform" diagnostic-native) || return 4
+    binaries=$(_act_workspace_binaries_for_target "$config_file" "$platform" diagnostic-native "${4:-}") || return 4
     if [[ -z "$binaries" ]]; then
         binaries=$(jq -er '.binary_name | strings |
             select(test("\\A[A-Za-z0-9][A-Za-z0-9._+-]*\\z"))' <<< "$document") || {
@@ -18961,8 +18979,8 @@ _act_build_task_plan() {
                 _log_error "Native target variants require a Rust build: $platform"
                 return 4
             fi
-            command_template=$(act_get_build_cmd "$tool" "$platform") || return 4
             while IFS= read -r triple; do
+                command_template=$(act_get_build_cmd "$tool" "$platform" "" "$triple") || return 4
                 command=$(act_substitute_build_cmd_tokens "$command_template" "$binary_name" "$version" \
                     "${platform%%/*}" "${platform##*/}" "$triple") || return 4
                 environment=$(act_get_build_env "$tool" "$platform" "$triple") || return 4

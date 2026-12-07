@@ -537,9 +537,10 @@ git -C "$WORK/workspace-source" add Cargo.toml Cargo.lock src/main.rs build.rs L
     src/bin/dev-only.rs helper/Cargo.toml helper/src/main.rs worker/Cargo.toml worker/src/main.rs || exit 1
 git -C "$WORK/workspace-source" -c user.name=Fixture -c user.email=fixture@example.invalid \
     commit -qm 'real three-binary native workspace with a CLI-only default member' || exit 1
-WORKSPACE_SOURCE="$WORK/workspace-source" yq \
+WORKSPACE_SOURCE="$WORK/workspace-source" MUSL_KEY="$PLATFORM@$MUSL_TRIPLE" yq \
     '.tool_name = "nativeworkspace" | .repo = "example/nativeworkspace" |
      .local_path = strenv(WORKSPACE_SOURCE) | .workspace_binaries = ["nativevariants","nativehelper","nativeworker"] |
+     .workspace_binaries_by_target[strenv(MUSL_KEY)] = ["nativevariants","nativehelper"] |
      .build_profile = "daemon-release" | .workspace_binary_profiles = {"nativevariants":"wrapper-release"} |
      .env.CARGO_NET_OFFLINE = "true" | del(.build_cmd)' \
     "$WORK/reviewed-config.yaml" > "$ACT_REPOS_DIR/nativeworkspace.yaml" || exit 1
@@ -557,11 +558,26 @@ check 'Windows release names select Cargo target names without their suffix' tes
     'cargo build --locked --message-format=json-render-diagnostics --profile daemon-release --workspace --bin nativeworker'
 check 'an explicit platform command keeps its existing selection' test "$(act_get_build_cmd overridefamily linux/amd64)" = \
     'cargo build --locked --bin explicit'
+MUSL_KEY="$PLATFORM@$MUSL_TRIPLE" PLATFORM="$PLATFORM" yq \
+    '.workspace_binaries_by_target[strenv(PLATFORM)] = ["nativeworker"] |
+     .workspace_binaries_by_target[strenv(MUSL_KEY)] = []' \
+    "$ACT_REPOS_DIR/nativeworkspace.yaml" > "$ACT_REPOS_DIR/emptyfamily.yaml" || exit 1
+check 'an exact empty variant selects only the primary above its platform and global families' test \
+    "$(act_get_build_cmd emptyfamily "$PLATFORM" "" "$MUSL_TRIPLE")" = \
+    'cargo build --locked --message-format=json-render-diagnostics --profile wrapper-release --workspace --bin nativevariants'
+check 'a sibling without an exact entry inherits the platform family' test \
+    "$(act_get_build_cmd emptyfamily "$PLATFORM" "" "$GNU_TRIPLE")" = \
+    'cargo build --locked --message-format=json-render-diagnostics --profile daemon-release --workspace --bin nativeworker'
+yq '.workspace_binaries_by_target."linux/amd64@misspelled" = ["nativevariants"]' \
+    "$ACT_REPOS_DIR/nativeworkspace.yaml" > "$ACT_REPOS_DIR/invalidfamily.yaml" || exit 1
+status=0
+act_get_build_cmd invalidfamily "$PLATFORM" "" "$GNU_TRIPLE" > /dev/null 2>&1 || status=$?
+check 'an undeclared variant family fails admission' test "$status" -eq 4
 WORKSPACE_OUTPUT="$WORK/workspace-output"
 STATUS=0
 cmd_build nativeworkspace --version 1.2.8 --no-sync --jobs 2 --output-dir "$WORKSPACE_OUTPUT" \
     > "$WORK/workspace-build.json" 2> "$WORK/workspace-build.log" || STATUS=$?
-check 'real three-binary workspace packages both native libc variants from its declared family' test "$STATUS" -eq 0
+check 'public build packages different executable families for the two libc variants' test "$STATUS" -eq 0
 if [[ $STATUS -ne 0 ]]; then cat "$WORK/workspace-build.log" >&2; fi
 WORKSPACE_MANIFEST="$WORKSPACE_OUTPUT/nativeworkspace-v1.2.8-manifest.json"
 check 'workspace command retains both explicit native results' jq -e \
@@ -578,9 +594,11 @@ if [[ -f "$WORKSPACE_MANIFEST" ]]; then
             --arg triple "$triple" --arg archive "$archive" --arg compat "$compat" \
             '[.artifacts[] | select(.name == $archive or .name == $compat)] |
              length == 2 and all(.[]; .target_triple == $triple and .archive_format == "tar.gz")' "$WORKSPACE_MANIFEST"
-        check "workspace $variant archive contains all three binaries and configured license" test \
-            "$(tar -tzf "$WORKSPACE_OUTPUT/$archive" | sort)" = $'LICENSE\nnativehelper\nnativevariants\nnativeworker'
-        for binary in nativevariants nativehelper nativeworker; do
+        expected_bins=(nativevariants nativehelper)
+        [[ "$variant" != gnu ]] || expected_bins+=(nativeworker)
+        check "workspace $variant archive contains exactly its declared executables and license" test \
+            "$(tar -tzf "$WORKSPACE_OUTPUT/$archive" | sort)" = "$(printf '%s\n' LICENSE "${expected_bins[@]}" | sort)"
+        for binary in "${expected_bins[@]}"; do
             tar -xOzf "$WORKSPACE_OUTPUT/$archive" "$binary" > "$WORK/workspace-$variant-$binary" || exit 1
             chmod +x "$WORK/workspace-$variant-$binary" || exit 1
             expected_profile=daemon
@@ -594,6 +612,77 @@ if [[ -f "$WORKSPACE_MANIFEST" ]]; then
             cmp -s "$WORKSPACE_OUTPUT/$archive" "$WORKSPACE_OUTPUT/$compat"
     done
 fi
+
+# Typed workflow primaries use the same per-variant executable declarations.
+# Exercise admission with the actual archives produced by the native workers.
+PLATFORM="$PLATFORM" GNU_TRIPLE="$GNU_TRIPLE" yq \
+    '.tool_name = "workflowfamily" | .repo = "example/workflowfamily" |
+     .act_job_map[strenv(PLATFORM)] = "build-variants" |
+     .artifact_naming = "nativeworkspace-${version}-${target_triple}" |
+     .install_script_compat = "nativeworkspace-${target_triple}" |
+     .workspace_additional_artifacts[strenv(PLATFORM)] =
+        [{"name":"compile-proof.txt","format":"file","target_triple":strenv(GNU_TRIPLE)}]' \
+    "$ACT_REPOS_DIR/nativeworkspace.yaml" > "$ACT_REPOS_DIR/workflowfamily.yaml" || exit 1
+workflow_plans=$(_act_workflow_payload_plans_json workflowfamily 1.2.8) || exit 1
+workflow_plan=$(jq -ce --arg platform "$PLATFORM" '.[$platform]' <<< "$workflow_plans") || exit 1
+for triple in "$GNU_TRIPLE" "$MUSL_TRIPLE"; do
+    check "workflow admission accepts the exact $triple archive" _act_validate_workflow_primary \
+        "$WORKSPACE_OUTPUT/nativeworkspace-1.2.8-$triple.tar.gz" "$workflow_plan"
+done
+mkdir "$WORK/wrong-workflow-family" || exit 1
+wrong_primary="$WORK/wrong-workflow-family/nativeworkspace-1.2.8-$GNU_TRIPLE.tar.gz"
+cp "$WORKSPACE_OUTPUT/nativeworkspace-1.2.8-$MUSL_TRIPLE.tar.gz" "$wrong_primary" || exit 1
+STATUS=0
+_act_validate_workflow_primary "$wrong_primary" "$workflow_plan" > /dev/null 2>&1 || STATUS=$?
+check 'workflow admission rejects the musl inventory relabeled as a GNU primary' test "$STATUS" -eq 4
+
+# The same tagged source has two exact contracted archive names. Strict
+# staging, archive admission and the final manifest must all use the family
+# selected by that primary's compiler triple.
+git -C "$WORK/workspace-source" tag v1.3.0 || exit 1
+PLATFORM="$PLATFORM" GNU_TRIPLE="$GNU_TRIPLE" MUSL_TRIPLE="$MUSL_TRIPLE" yq \
+    '.tool_name = "strictworkspace" | .repo = "example/strictworkspace" |
+     .hosts[strenv(PLATFORM)] = "localnative" | del(.env.CARGO_TARGET_DIR) |
+     .install_script_compat = .artifact_naming |
+     .release_contract.checksum_sidecar = "sha256" |
+     .release_contract.exact_primary_assets[strenv(PLATFORM) + "@" + strenv(GNU_TRIPLE)] =
+         "strictworkspace-1.3.0-" + strenv(GNU_TRIPLE) + ".tar.gz" |
+     .release_contract.exact_primary_assets[strenv(PLATFORM) + "@" + strenv(MUSL_TRIPLE)] =
+         "strictworkspace-1.3.0-" + strenv(MUSL_TRIPLE) + ".tar.gz"' \
+    "$ACT_REPOS_DIR/nativeworkspace.yaml" > "$ACT_REPOS_DIR/strictworkspace.yaml" || exit 1
+if [[ -n "${RUSTUP_HOME:-}" ]]; then
+    yq -i '.env.RUSTUP_HOME = strenv(RUSTUP_HOME)' "$ACT_REPOS_DIR/strictworkspace.yaml" || exit 1
+fi
+STRICT_OUTPUT="$WORK/strict-output"
+STATUS=0
+cmd_build strictworkspace --version 1.3.0 --jobs 2 --output-dir "$STRICT_OUTPUT" \
+    > "$WORK/strict-build.json" 2> "$WORK/strict-build.log" || STATUS=$?
+check 'strict release builds different families from a single pinned tag' test "$STATUS" -eq 0
+if [[ $STATUS -ne 0 ]]; then cat "$WORK/strict-build.log" >&2; fi
+STRICT_MANIFEST="$STRICT_OUTPUT/strictworkspace-v1.3.0-manifest.json"
+check 'strict manifest admits exactly the contracted GNU and musl archives' jq -e \
+    --arg gnu "$GNU_TRIPLE" --arg musl "$MUSL_TRIPLE" \
+    '.publishable and .source.git_ref == "v1.3.0" and
+     ([.artifacts[] | select(.archive_format=="tar.gz") |
+       [.target_triple,.name]] | sort) ==
+       ([$gnu,$musl] | map([., "strictworkspace-1.3.0-" + . + ".tar.gz"]) | sort)' "$STRICT_MANIFEST"
+for variant in gnu musl; do
+    triple="$TRIPLE_ARCH-unknown-linux-$variant"
+    archive="strictworkspace-1.3.0-$triple.tar.gz"
+    expected_bins=(nativehelper nativevariants)
+    [[ "$variant" != gnu ]] || expected_bins+=(nativeworker)
+    check "strict $variant inventory selects its exact family" test \
+        "$(tar -tzf "$STRICT_OUTPUT/$archive" | sort)" = "$(printf '%s\n' LICENSE "${expected_bins[@]}" | sort)"
+    check "strict $variant manifest authenticates the final archive" jq -e --arg name "$archive" \
+        --arg digest "$(_act_sha256 "$STRICT_OUTPUT/$archive")" \
+        '.artifacts | any(.name == $name and .sha256 == $digest and .publishable)' "$STRICT_MANIFEST"
+    other=$GNU_TRIPLE
+    [[ "$variant" != gnu ]] || other=$MUSL_TRIPLE
+    STATUS=0
+    _ACT_STRICT_TARGET_TRIPLE="$other" _act_validate_workspace_archive \
+        "$STRICT_OUTPUT/$archive" tar.gz "$PLATFORM" "$ACT_REPOS_DIR/strictworkspace.yaml" > /dev/null 2>&1 || STATUS=$?
+    check "native admission rejects $variant bytes under the sibling's family" test "$STATUS" -eq 4
+done
 
 # Two different Cargo packages can compile the same binary successfully while
 # racing for the same output filename. The generated recipe must reject it.
