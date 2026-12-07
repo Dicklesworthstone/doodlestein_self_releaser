@@ -72,6 +72,13 @@ run_code 'assemble the remaining owners while the first producer is offline' 0 "
 assert 'joined plan and completed set retain ownership and one shared compiler variant' jq -e \
     '.builds|map(.asset_names)==[["client"],["daemon"],["worker"]]' "$WORK/run/build-set.json"
 assert 'joined independent ZIPs produced every owned binary' cmp "$WORK/run/bundle/release/artifacts/daemon" "$WORK/daemon/artifacts/daemon"
+source "$ROOT/src/release_finalize.sh" || exit 1
+verified_set=$(cat "$WORK/run/build-set.json") || exit 1
+run_code 'finalizer accepts the exact imported manifest pins' 0 _rf_build_plan_selection_matches \
+    "$WORK/run/plan.json" "$verified_set"
+changed_set=$(jq '.builds[1].manifest_sha256=.builds[0].manifest_sha256' <<< "$verified_set") || exit 1
+run_code 'finalizer rejects a different component manifest pin at handoff' 7 _rf_build_plan_selection_matches \
+    "$WORK/run/plan.json" "$changed_set"
 cp "$WORK/run/state.json" "$WORK/saved-state.json" || exit 1
 jq 'del(.jobs.client.complete.asset_names)' "$WORK/saved-state.json" > "$WORK/run/state.json" || exit 1
 run_code 'resume rejects a checkpoint stripped of the original assignment' 2 "$ROOT/dsr" --json release build-plan \

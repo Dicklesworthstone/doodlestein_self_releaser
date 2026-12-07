@@ -6,19 +6,21 @@ _RELEASE_FINALIZE_ENTRY_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 source "$_RELEASE_FINALIZE_ENTRY_DIR/release_finalize_core.sh" || { return 3 2>/dev/null || exit 3; }
 
 # Reconcile the coordinator's canonical build set with the reviewed execution
-# plan. Paths/hashes are supplied by completed jobs; platform, ABI and public
-# name selections must not change at that handoff. Neither side proves builds
-# happened: the coordinator and collector admit the original evidence.
+# plan. Compiled jobs supply fresh manifest hashes. Imports must retain the
+# operator's original manifest pins along with their platform, ABI and names.
 _rf_build_plan_selection_matches() {
     # Complete allowed variant/asset matrices can exceed an exec argument.
     # Stream the canonical result without discarding any selection evidence.
     jq -es --slurpfile expected "$1" '
         length==1 and ($expected|length)==1 and (.[0] as $actual | $expected[0] as $p |
+        ($actual.builds | INDEX(.id)) as $completed |
         all(["repo","tool","tag","source_sha","required_targets"][];
             . as $key | $actual[$key]==$p[$key]) and
         all(["required_assets","required_variants"][]; . as $key |
             (($actual|has($key))==($p|has($key))) and
             (if $p|has($key) then $actual[$key]==$p[$key] else true end)) and
+        all($p.builds[] | select(.driver=="import");
+            . as $job | $completed[$job.id].manifest_sha256==$job.manifest_sha256) and
         ($actual.builds|map({id,targets} + (if has("asset_names") then {asset_names} else {} end) +
             (if has("executable_assets") then {executable_assets} else {} end) +
             (if has("variants") then {variants:.variants} else {} end)))==
