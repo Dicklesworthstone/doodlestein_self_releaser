@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # test_act_runner.sh - Unit tests for act_runner.sh module
 #
-# Usage: ./test_act_runner.sh [--tag-event-only | --workflow-isolation-only | --workflow-backend-cancellation-only | --worker-admission-cancel-only | --typed-companions-only | --shared-matrix-only | --workflow-variants-only | --variant-companions-only]
+# Usage: ./test_act_runner.sh [--tag-event-only | --workflow-isolation-only | --workflow-backend-cancellation-only | --worker-admission-cancel-only | --typed-companions-only | --shared-matrix-only | --workflow-variants-only | --variant-companions-only | --workflow-raw-only]
 #
 # Tests act integration functions without actually running Docker
 
@@ -1819,7 +1819,7 @@ worker = r'''source "$1" || exit $?
 act_load_repo_config typedact || exit $?
 status=0
 _act_run_target_worker typedact v1.0.0 44444444-4444-4444-8444-444444444444 \
-    "linux/$3" 1 "$2/$3.worker.log" "$2/$3.result.json" false null '{}' '' '' act-local release || status=$?
+    "${4:-linux}/$3" 1 "$2/$3.worker.log" "$2/$3.result.json" false null '{}' '' '' act-local release || status=$?
 [[ ! -f "$2/$3.result.json" ]] || cat "$2/$3.result.json"
 exit "$status"
 '''
@@ -1897,8 +1897,8 @@ def environment(case, concurrent=False):
         DSR_TYPED_RC="--matrix=target:linux/arm64")
     return env
 
-def launch(case, arch="amd64", concurrent=False):
-    return subprocess.Popen(["bash", "-c", worker, "_", str(module), str(case), arch],
+def launch(case, arch="amd64", concurrent=False, platform_os="linux"):
+    return subprocess.Popen(["bash", "-c", worker, "_", str(module), str(case), arch, platform_os],
         env=environment(case, concurrent), stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
 
 def finish(case, arch, process):
@@ -2219,6 +2219,64 @@ cmd_build typedact --version v1.0.0 --target linux/amd64 --no-sync --output-dir 
         check("an unconfigured companion compiler refuses before workflow execution",
               status == 4 and not (unknown / "requests.jsonl").exists())
 
+def raw_primaries():
+    with tarfile.open(fixtures / primary("amd64")) as archive:
+        elf = archive.extractfile("typedact").read()
+    pe = bytearray(512)
+    pe[:2] = b"MZ"
+    struct.pack_into("<I", pe, 60, 128)
+    pe[128:132] = b"PE\0\0"
+    struct.pack_into("<H", pe, 132, 0x8664)
+    struct.pack_into("<HHH", pe, 148, 240, 2, 0x20b)
+    for os_name, triple, extension, image in (
+            ("linux", triples["amd64"], "", elf),
+            ("windows", "x86_64-pc-windows-msvc", ".exe", bytes(pe))):
+        target = os_name + "/amd64"
+        primary_name = "typedact-1.0.0-" + os_name + "-amd64" + extension
+        alias = "typedact-" + os_name + "-amd64" + extension
+        raw = fixtures / primary_name
+        raw.write_bytes(image)
+
+        def configure(config):
+            config.update(archive_format="binary", targets=[target], target_triples={target: [triple]},
+                          act_job_map={target: "build-amd64"},
+                          workspace_additional_artifacts={target: [dict(name=metadata("amd64"), format="json")]})
+
+        for valid in (True, False):
+            case = make_case("raw-" + os_name + ("-valid" if valid else "-wrong-platform"), change=configure)
+            source_file = raw if valid else fixtures / primary("amd64")
+            save(case / "uploads.json", {"amd64": [dict(name="build.zip", members=[
+                dict(name="dist/" + name, source=str(path)) for name, path in (
+                    (primary_name, source_file), (alias, source_file),
+                    (metadata("amd64"), fixtures / metadata("amd64")))])]})
+            status, result = finish(case, "amd64", launch(case, platform_os=os_name))
+            if not valid:
+                check(target + ": archive bytes under raw names cannot produce reusable artifacts",
+                      status != 0 and not result.get("resume_artifacts"))
+                continue
+            require(target + ": worker collects executable, alias and typed metadata",
+                    status == 0 and result.get("artifact_count") == 3)
+            output = manifest(case, [result], "raw")
+            require(target + ": independent manifest binds original raw bytes and target",
+                    output and {(r["name"], r["target_triple"], r["sha256"]) for r in json.loads(
+                        output.read_text())["artifacts"]} == {(name, triple, digest(path)) for name, path in (
+                            (primary_name, raw), (alias, raw), (metadata("amd64"), fixtures / metadata("amd64")))})
+            check(target + ": raw primary is executable and complete inventory can resume",
+                  os.access(Path(result["workflow_payload_dir"]) / primary_name, os.X_OK) and reusable(case, result))
+
+    for label, overrides in (("multiple-executables", dict(workspace_binaries=["typedact", "helper"])),
+                             ("archive-suffix", dict(install_script_compat="${name}-${os}-${arch}.tar.gz")),
+                             ("metadata-suffix", dict(artifact_naming="${name}-${os}-${arch}.minisig"))):
+        case = make_case("raw-" + label, change=lambda config: config.update(archive_format="binary", **overrides))
+        status, result = finish(case, "amd64", launch(case))
+        check(label + ": invalid raw plan refuses before launching the workflow",
+              status != 0 and not (case / "amd64.launch.json").exists() and not result.get("resume_artifacts"))
+
+if sys.argv[2] in ("all", "raw"):
+    raw_primaries()
+if sys.argv[2] == "raw":
+    print("Raw workflow primaries: %d checks, %d failures" % (checks, len(failures)), flush=True)
+    sys.exit(bool(failures))
 if sys.argv[2] in ("all", "variants"):
     variant_companions()
 if sys.argv[2] in ("all", "variant-companions"):
@@ -3743,6 +3801,11 @@ main() {
     fi
     if [[ "${1:-}" == "--typed-companions-only" ]]; then
         test_typed_workflow_companions
+        [[ "$FAIL_COUNT" -eq 0 ]]
+        return
+    fi
+    if [[ "${1:-}" == "--workflow-raw-only" ]]; then
+        test_typed_workflow_companions raw
         [[ "$FAIL_COUNT" -eq 0 ]]
         return
     fi

@@ -218,7 +218,7 @@ dsr will pass each key/value as `--matrix key:value` when invoking act for that 
 
 #### Shared jobs with additional release assets
 
-A single matrix job can produce the primary archive and typed companions for
+A single matrix job can produce the primary executable or archive and typed companions for
 several configured targets. Each owner needs its own `act_matrix` filters:
 
 ```yaml
@@ -266,6 +266,12 @@ same bytes as its corresponding primary. DSR validates every archive's
 configured executables and architecture, retains the original compressed
 bytes, and binds each primary, alias and checksum to its configured target
 triple. Missing variants or contradictory aliases fail collection.
+
+For a tool that ships one executable per variant, set `archive_format: binary`
+to collect the raw executable alongside its companions. DSR checks each
+executable's format and architecture against its target and verifies that a
+supplied alias has identical bytes. Windows binary names use the `.exe`
+extension. Use an archive when a single primary must carry multiple executables.
 
 The metadata and runtime ZIP in this example remain platform-level assets,
 collected once. As with native `workspace_additional_artifacts`, the ordinary

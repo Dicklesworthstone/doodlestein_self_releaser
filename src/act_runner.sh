@@ -631,7 +631,7 @@ except (KeyError, TypeError, ValueError) as exc:
 _act_workflow_payload_plans_json() {
     local tool="$1" version="$2" config_file="$ACT_REPOS_DIR/$1.yaml"
     local configured document enabled module_dir target job owners triples triple format names binaries binary repo_path
-    local family families configured_format outputs plan plans='{}' primary_owners='[]' all_names='{}'
+    local family families configured_format naming_ext outputs plan plans='{}' primary_owners='[]' all_names='{}'
     local owner flags arguments_sha256 workflow matrix_plan matrix_plans='{}' argument_plans='{}'
     configured=$(_act_workspace_additional_artifacts_json "$config_file" "" true) || return 4
     document=$(_config_read_single_mapping_json "$config_file") || return 4
@@ -691,15 +691,16 @@ _act_workflow_payload_plans_json() {
             triples=$(jq -cn --arg triple "${triple%%$'\t'*}" '[$triple]') || return 4
         fi
         while IFS= read -r triple; do
-            if [[ "$configured_format" == binary && "$target" == windows/* ]]; then
-                format=exe
-            elif [[ "$configured_format" == none || "$configured_format" == binary ]]; then
-                format=none
+            if [[ "$configured_format" == binary || "$configured_format" == none ]]; then
+                format="$configured_format"
+                naming_ext=none
+                if [[ "$format" == binary && "$target" == windows/* ]]; then naming_ext=exe; fi
             else
                 format=$(_act_workspace_archive_format "$config_file" "$target" release "$triple") || return 4
+                naming_ext="$format"
             fi
             names=$(artifact_naming_generate_dual_for_tool "$tool" "$version" "${target%/*}" "${target#*/}" \
-                "$format" "$repo_path" release "$triple") || return 4
+                "$naming_ext" "$repo_path" release "$triple") || return 4
             primary_owners=$(jq -c --arg target "$target" --arg triple "$triple" --argjson names "$names" \
                 '. + ([$names.versioned, $names.compat] | unique | map({target:$target,target_triple:$triple,name:.}))' \
                 <<< "$primary_owners") || return 4
@@ -730,9 +731,13 @@ _act_workflow_payload_plans_json() {
             _log_error "Workflow job '$job' for $target has ambiguous primary or alias names; include the platform and variant in artifact_naming and install_script_compat (for example \${target_triple})"
             return 4
         fi
-        if ! jq -e 'all(.[]; .archive_format == "tar.gz" or .archive_format == "tar.xz" or .archive_format == "zip")' \
+        if ! jq -e --arg metadata "$(_act_manifest_metadata_name_pattern)" '
+                all(.[]; .archive_format == "tar.gz" or .archive_format == "tar.xz" or
+                .archive_format == "zip" or (.archive_format == "binary" and
+                all(.primary,.compat; ascii_downcase |
+                    (test("\\.(tar\\.gz|tgz|tar\\.xz|zip)$") or test($metadata)) | not)))' \
             <<< "$families" >/dev/null; then
-            _log_error "Workflow typed payloads require archived primaries for $target"
+            _log_error "Workflow typed payloads require an archive or an explicit binary primary with a raw asset name for $target"
             return 4
         fi
         triple=$(jq -r '.[0].target_triple' <<< "$families") || return 4
@@ -747,6 +752,10 @@ _act_workflow_payload_plans_json() {
             fi
             members+=("$binary")
         done <<< "$binaries"
+        if ((${#members[@]} != 1)) && jq -e 'any(.[]; .archive_format == "binary")' <<< "$families" >/dev/null; then
+            _log_error "A raw workflow primary can carry only one configured executable for $target"
+            return 4
+        fi
         binaries=$(printf '%s\n' "${members[@]}" | jq -Rsc 'split("\n")[:-1]') || return 4
         outputs=$(jq -cn --argjson families "$families" \
             --argjson companions "$(jq -c --arg target "$target" '.[$target] // []' <<< "$configured")" '
@@ -845,7 +854,10 @@ _act_validate_workflow_payload_result() {
         else
             paths=$(jq -c --arg path "$path" '. + [$path]' <<< "$paths") || return 4
             if [[ "$role" == primary ]]; then
-                _act_validate_workflow_primary "$path" "$plan" || return 4
+                # Raw executables already passed the target-binary check above.
+                if [[ "$format" != binary ]]; then
+                    _act_validate_workflow_primary "$path" "$plan" || return 4
+                fi
             else
                 [[ -f "$payload/${name%.sha256}" && ! -L "$payload/${name%.sha256}" ]] || return 4
                 sha=$(_act_sha256 "$payload/${name%.sha256}") || return 4
