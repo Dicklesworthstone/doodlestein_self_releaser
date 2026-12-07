@@ -94,8 +94,22 @@ for mutation in '.artifacts[2].members|=.[0:1]' \
 done
 
 plan_case recovery
+cp "$CASE/plan.json" "$CASE/combined-plan.json"
+for platform in linux windows; do
+    jq --arg id "$platform" '
+        .builds |= map(select(.id==$id)) | .required_targets=.builds[0].targets |
+        .required_targets as $targets | .required_assets |= map(select(.target as $t | $targets|index($t)))' \
+        "$CASE/combined-plan.json" > "$CASE/$platform-plan.json" || exit 1
+done
+cp "$CASE/linux-plan.json" "$CASE/plan.json"
+jq '.source_sha=("b"*40)' "$CASE/windows-plan.json" > "$CASE/wrong-source.json"
+run_code 'a second plan for another source stops signed finalization before builds' 4 plan_flow --add-plan "$CASE/wrong-source.json"
+assert 'incompatible plans create no coordinator state' test ! -e "$CASE/builds"
+assert 'incompatible plans make no release or signing calls' test ! -s "$CASE/calls"
+run_code 'a completed build set cannot take additional execution plans' 4 release_finalize_build_set \
+    --build-set "$CASE/set.json" --bundle-dir "$CASE/builds" --add-plan "$CASE/windows-plan.json" --dry-run
 mv "$CASE/windows/artifacts/tool-windows.exe" "$CASE/held.exe"
-run_code 'one failed import keeps the plan incomplete before packaging' 1 plan_flow
+run_code 'one failed import keeps the combined plan incomplete before packaging' 1 plan_flow --add-plan "$CASE/windows-plan.json"
 assert 'incomplete result retains actual coordinator progress' jq -e \
     '.status=="builds_incomplete" and .stage=="build" and .builds.completed_builds==1 and
      .builds.failed_builds==["windows"] and (has("packaging")|not)' "$CASE/result.json"
@@ -105,7 +119,8 @@ RETAINED="$CASE/builds/completed/linux/build-manifest.json"
 BEFORE=$(file_identity "$RETAINED")
 mv "$CASE/linux" "$CASE/offline-linux"
 mv "$CASE/held.exe" "$CASE/windows/artifacts/tool-windows.exe"
-run_code 'restored target resumes the real coordinator and reaches signed packaging' 0 plan_flow
+cp "$CASE/windows-plan.json" "$CASE/plan.json"
+run_code 'restored target resumes reordered plans and reaches signed packaging' 0 plan_flow --add-plan "$CASE/linux-plan.json"
 assert 'successful original job keeps its pinned bytes and inode' test "$BEFORE" = "$(file_identity "$RETAINED")"
 assert 'completed target is never scheduled again' jq -e \
     '(.jobs.linux.attempts|length)==1 and (.jobs.windows.attempts|length)==2 and
@@ -117,6 +132,7 @@ assert 'result binds builder, aggregate, package and signed manifest identities'
 ARCHIVE="$CASE/builds/bundle/packaged/release/artifacts/tool-windows.zip"
 BEFORE_ARCHIVE=$(file_identity "$ARCHIVE")
 mv "$CASE/windows" "$CASE/offline-windows"
+cp "$CASE/combined-plan.json" "$CASE/plan.json"
 run_code 'all original producers may disappear after completed imports' 0 plan_flow
 assert 'full retry preserves archive inode and bytes' test "$BEFORE_ARCHIVE" = "$(file_identity "$ARCHIVE")"
 assert 'full retry reuses one signed statement' test "$(count sign-provenance)" = 1

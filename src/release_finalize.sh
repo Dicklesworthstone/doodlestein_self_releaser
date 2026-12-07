@@ -39,20 +39,25 @@ _rf_build_set_execute() {
     local dispatch_run='' dispatch_state='' retry_delivery=false format=spdx metadata='' state=''
     local build_plan='' build_dir='' build_jobs=1 build_worker=0 cleanup
     local packaging_recipe='' packaging_source_repo='' package='' selected_manifest selected_artifacts selected_pin
-    local -a forwarded=() collect_args=() packaging_args=()
+    local -a forwarded=() collect_args=() packaging_args=() build_inputs=()
     local -A seen=()
     while (($#)); do
         option=$1
         [[ "$option" != -n ]] || option=--dry-run
-        [[ -n "$option" && -z "${seen[$option]:-}" ]] || return 4
+        [[ -n "$option" && ( "$option" == --add-plan || -z "${seen[$option]:-}" ) ]] || return 4
         seen[$option]=1
         case "$option" in
+            --add-plan)
+                [[ $# -ge 2 && -n "$2" && "$2" != --* && -f "$2" && ! -L "$2" ]] || return 4
+                build_inputs+=(--add-plan "$2")
+                shift 2 ;;
             --build-set|--bundle-dir|--build-plan|--build-dir|--build-jobs|--packaging-recipe|--packaging-source-repo|--format|--output-dir|--state-dir|--public-key|--secret-key|--integrity-dir|--release-name|--release-notes-file|--dispatch-repos|--dispatch-run-id|--dispatch-state-dir|--provenance-builder)
                 [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || return 4
                 value=$2
                 case "$option" in
                     --build-set) plan=$value ;; --bundle-dir) bundle=$value ;;
-                    --build-plan) build_plan=$value ;; --build-dir) build_dir=$value ;; --build-jobs) build_jobs=$value ;;
+                    --build-plan) build_plan=$value; build_inputs+=(--plan "$value") ;;
+                    --build-dir) build_dir=$value ;; --build-jobs) build_jobs=$value ;;
                     --packaging-recipe) packaging_recipe=$value ;;
                     --packaging-source-repo) packaging_source_repo=$value ;;
                     --format) format=$value ;; --output-dir) metadata=$value ;; --state-dir) state=$value ;;
@@ -86,7 +91,8 @@ _rf_build_set_execute() {
         ((build_jobs >= 1 && build_jobs <= 32)) || return 4
         bundle="$build_dir/bundle"
     else
-        [[ -f "$plan" && ! -L "$plan" && -z "$build_dir" && -z "${seen[--build-jobs]:-}" ]] || return 4
+        [[ -f "$plan" && ! -L "$plan" && -z "$build_dir" && -z "${seen[--build-jobs]:-}" &&
+           -z "${seen[--add-plan]:-}" ]] || return 4
     fi
     case "$format" in spdx|spdx-json|cyclonedx|cdx|cyclonedx-json) ;; *) return 4 ;; esac
     if [[ "$prepared" == true ]]; then
@@ -186,7 +192,7 @@ _rf_build_set_execute() {
     if [[ -n "$build_plan" ]]; then
         # Validate policy syntax above before any expensive builds. The engine
         # still authenticates keys and checks live release policy afterward.
-        bash "$_RELEASE_FINALIZE_ENTRY_DIR/release_builds.sh" --plan "$build_plan" \
+        bash "$_RELEASE_FINALIZE_ENTRY_DIR/release_builds.sh" "${build_inputs[@]}" \
             --output-dir "$build_dir" --jobs "$build_jobs" --dry-run > "$work/build-preview.json" || return $?
         jq -ecs 'if length==1 and (.[0]|.kind=="dsr-release-builds" and .status=="planned" and
             .exit_code==0 and .dry_run==true and .publishable==false)
@@ -346,7 +352,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
             printf '%s\n' 'Add --packaging-recipe RECIPE.json to either mode to package before signing and finalization.'
             printf '%s\n' 'Recipes with source_files or source_file also need --packaging-source-repo CHECKOUT for initial packaging.' \
                 'Companion Git objects are checked before builders start; completed packages can reverify offline.'
-            printf '\n%s\n' 'Build plan: --build-plan PLAN.json --build-dir DIR [--build-jobs N] [finalizer policy options]' \
+            printf '\n%s\n' 'Build plan: --build-plan PLAN.json [--add-plan PLAN.json ...] --build-dir DIR [--build-jobs N] [finalizer policy options]' \
                 'Execute native/xwin jobs, retain completed checkpoints, assemble every target, then finalize.' ;;
         --build-set|--build-plan) _rf_build_set_result cat "$@"; exit $? ;;
         *) release_finalize "$@"; exit $? ;;

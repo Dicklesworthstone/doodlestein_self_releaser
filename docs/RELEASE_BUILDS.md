@@ -661,6 +661,20 @@ finalizer engine, including its source, signature, SBOM, remote verification and
 recovery checks. Add `--promote` only when publishing the verified draft is intended.
 The sourced API is `release_finalize_build_plan` with the same arguments.
 
+When producers export separate plans, pass the first to `--build-plan` and
+each additional plan to `--add-plan`. For example:
+
+```bash
+dsr release finalize --build-plan /srv/linux/plan.json \
+  --add-plan /srv/windows/plan.json --build-dir /srv/release-run \
+  --create-draft --require-signatures --public-key /srv/keys/release.pub \
+  --secret-key /srv/keys/release.key
+```
+
+The coordinator checks the combined target and asset selections during
+preflight. Packaging and execution use that frozen plan. Passing the same
+plans in a different order reuses the same verified job checkpoints.
+
 Build-plan mode is mutually exclusive with `--build-set` and `--bundle-dir`.
 It owns repository, tag, source SHA, tool, manifest and payload-upload selection;
 do not supply `--repo`, `--tag`, `--sha`, `--tool`, `--build-manifest`, or
