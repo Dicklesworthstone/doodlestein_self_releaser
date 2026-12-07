@@ -641,12 +641,21 @@ def probe(args):
     finally:
         # Never poll/wait/reap the anchor until group retirement is complete:
         # its live or zombie PID prevents group-ID reuse during both signals.
+        # (Reaping it first would free that ID whenever no other member is
+        # left, and a later signal could reach a new, unrelated group.)
         anchor.stdin.close()
         for number, grace in ((signal.SIGTERM, 0.2), (signal.SIGKILL, 0)):
             try:
                 os.killpg(anchor.pid, number)
             except ProcessLookupError:
                 pass
+            except PermissionError:
+                # macOS refuses (EPERM) a group in which it finds no process to
+                # signal, as when the exited anchor's zombie is all that is
+                # left; Linux delivers to the zombie. Live members were still
+                # signalled. Elsewhere a refusal is a real error.
+                if sys.platform != "darwin":
+                    raise
             if grace:
                 time.sleep(grace)
         anchor.wait(timeout=2)
