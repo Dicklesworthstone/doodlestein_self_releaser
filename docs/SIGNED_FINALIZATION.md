@@ -21,6 +21,19 @@ Keep the private build manifest within your trusted release infrastructure. Give
 the publisher the receipt's SHA-256 through a trusted channel and supply its
 independently trusted public key.
 
+To transfer the signed release as one private ZIP, use absolute paths and the
+same public key that verified preparation. This command reads only the selected
+payloads and proofs. A signing key or unrelated file beside those inputs is
+excluded. The archive contains `prepared.json`, `build-manifest.json`,
+`artifacts/` and `proofs/`. Repeating the export produces the same digest.
+
+```bash
+dsr release finalize --export-prepared /srv/transfer/tool.zip \
+  --prepared-receipt /srv/prepared.json --receipt-sha256 "$REVIEWED_RECEIPT_SHA256" \
+  --artifacts /srv/bundle/release/artifacts --build-manifest /srv/bundle/release/build-manifest.json \
+  --integrity-dir /srv/proofs --public-key /srv/keys/release.pub
+```
+
 ```bash
 dsr release finalize --prepared-receipt ./prepared.json \
   --receipt-sha256 "$REVIEWED_RECEIPT_SHA256" \

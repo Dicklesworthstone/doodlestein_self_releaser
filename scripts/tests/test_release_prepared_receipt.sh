@@ -40,6 +40,33 @@ run 0 "${cli[@]}" --build-set "$signer/set.json" --bundle-dir "$signer/bundle" \
     --require-provenance --provenance-builder test:signer || exit 1
 jq -e '.details.status=="prepared" and .details.provenance_documents.signature.size>0' "$work/result.json" >/dev/null || exit 1
 cp "$work/result.json" "$publisher/receipt.json" || exit 1
+pin=$(digest "$publisher/receipt.json") || exit 1
+export_args=(--prepared-receipt "$publisher/receipt.json" --receipt-sha256 "$pin"
+    --build-manifest "$signer/bundle/release/build-manifest.json" --artifacts "$signer/bundle/release/artifacts"
+    --integrity-dir "$signer/proofs" --public-key "$work/key.pub")
+printf 'private signer note\n' > "$signer/proofs/operator-note" || exit 1
+run 0 "${cli[@]}" --export-prepared "$publisher/signed.zip" "${export_args[@]}" --dry-run || exit 1
+[[ ! -e "$publisher/signed.zip" ]] || exit 1
+transport_pin=$(jq -er .details.archive_sha256 "$work/result.json") || exit 1
+run 0 "${cli[@]}" --export-prepared "$publisher/signed.zip" "${export_args[@]}" || exit 1
+[[ "$(digest "$publisher/signed.zip")" == "$transport_pin" ]] || exit 1
+run 0 "${cli[@]}" --export-prepared "$publisher/signed.zip" "${export_args[@]}" || exit 1
+python3 - "$publisher/signed.zip" "$publisher/receipt.json" <<'PY' || exit 1
+import json, sys, zipfile
+with open(sys.argv[2], "rb") as f:
+    original = f.read()
+receipt = json.loads(original)["details"]
+expected = {"prepared.json", "build-manifest.json", "artifacts/demo"}
+expected.update("proofs/" + item["name"] for item in receipt["integrity_documents"])
+expected.update("proofs/" + item["name"] for item in receipt["provenance_documents"].values())
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    assert sorted(archive.namelist()) == sorted(expected)
+    assert archive.read("prepared.json") == original
+    assert archive.read("artifacts/demo") == b"payload\n"
+PY
+printf 'another transfer' > "$publisher/conflict.zip" || exit 1
+run 2 "${cli[@]}" --export-prepared "$publisher/conflict.zip" "${export_args[@]}" || exit 1
+[[ "$(cat "$publisher/conflict.zip")" == 'another transfer' ]] || exit 1
 cp -R "$signer/bundle/release/artifacts" "$signer/proofs" "$publisher/" || exit 1
 cp "$signer/bundle/release/build-manifest.json" "$publisher/build.json" || exit 1
 # All producer-local absolute paths in the receipt now refer to missing files.

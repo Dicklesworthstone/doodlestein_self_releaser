@@ -362,6 +362,14 @@ _rf_build_set_result() {
 release_finalize_build_set() { _rf_build_set_result cat "$@"; }
 release_finalize_build_plan() { _rf_build_set_result cat "$@"; }
 
+_rf_prepared_export_result() {
+    local writer="$1"
+    shift
+    # shellcheck source=src/release_prepared_transfer.sh
+    source "$_RELEASE_FINALIZE_ENTRY_DIR/release_prepared_transfer.sh" || return 3
+    _rf_result prepared-export 8 "$writer" _rf_export_prepared "$@"
+}
+
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     case "${1:-}" in
         --help|-h|'')
@@ -374,6 +382,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
                 'Companion Git objects are checked before builders start; completed packages can reverify offline.'
             printf '\n%s\n' 'Build plan: --build-plan PLAN.json [--add-plan PLAN.json ...] --build-dir DIR [--build-jobs N] [finalizer policy options]' \
                 'Execute native/xwin jobs, retain completed checkpoints, assemble every target, then finalize.' ;;
+        --export-prepared) _rf_prepared_export_result cat "$@"; exit $? ;;
         --build-set|--build-plan) _rf_build_set_result cat "$@"; exit $? ;;
         *) release_finalize "$@"; exit $? ;;
     esac
