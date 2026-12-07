@@ -430,7 +430,7 @@ def verify_generation(directory, expected):
              "installed runtime file changed: " + item["path"])
 
 
-def current_selection(prefix):
+def current_selection(prefix, owner):
     current = prefix / "current"
     if not current.exists() and not current.is_symlink():
         return None
@@ -440,15 +440,120 @@ def current_selection(prefix):
     directory = plain(prefix / target, "dir")
     old = load(directory / "receipt.json")
     need(isinstance(old, dict) and old.get("kind") == "dsr-authenticated-install-generation" and
-         old.get("repository") == args.repo and old.get("target") == selected["target"], "current is not this installation", 2)
+         old.get("repository") == owner["repository"] and old.get("target") == owner["target"], "current is not this installation", 2)
     observed = current.lstat()
     return target, observed.st_dev, observed.st_ino
+
+
+def lock_installation(prefix):
+    global lockfd
+    path = plain(str(prefix) + ".lock")
+    lockfd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    need(stat.S_ISREG(os.fstat(lockfd).st_mode), "invalid installation lock", 2)
+    try:
+        fcntl.flock(lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise Failure("installation already active", 2)
+
+
+def activate_generation(prefix, owner, before, desired, work):
+    global activated
+    held = os.fstat(lockfd)
+    named = plain(str(prefix) + ".lock", "file").stat()
+    need((held.st_dev, held.st_ino) == (named.st_dev, named.st_ino) and
+         load(prefix / "installation.json") == owner and current_selection(prefix, owner) == before,
+         "installation state changed before activation", 2)
+    if before is None or before[0] != desired:
+        os.symlink(desired, work / "current")
+        # A handled signal after the switch must report the committed state.
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT, signal.SIGHUP})
+        try:
+            os.replace(work / "current", prefix / "current")
+            activated = True
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+    need(os.readlink(prefix / "current") == desired, "installation pointer changed after activation")
+
+
+def rollback_retained(args):
+    need(re.fullmatch(r"[0-9a-f]{64}", args.generation) and 1 <= args.timeout <= 86400,
+         "expected a generation SHA-256 and timeout from 1 to 86400 seconds", 4)
+    prefix, public = plain(args.prefix, "dir"), plain(args.public_key, "file")
+    need(public != prefix and prefix not in public.parents and public != Path(str(prefix) + ".lock"),
+         "use a trust key outside the installation prefix and lock", 4)
+    need(public.stat().st_size <= 8192, "public key exceeds size limit", 4)
+    key_pin = digest(public)
+    owner = dict(schema_version=1, kind="dsr-release-install-root", repository=args.repo,
+                 target=installation_host()["target"])
+    os.umask(0o077)
+    need(load(prefix / "installation.json") == owner, "prefix belongs to a different installation", 2)
+    if not args.dry_run:
+        lock_installation(prefix)
+    need({p.name for p in prefix.iterdir()} == {"installation.json", "generations", "current"},
+         "unmanaged or incomplete installation prefix", 2)
+    before = current_selection(prefix, owner)
+    need(before is not None, "rollback requires an active installation", 2)
+    desired = "generations/" + args.generation
+    directory = plain(prefix / desired, "dir")
+    receipt_path = directory / "receipt.json"
+    receipt = load(receipt_path)
+    # Only an independently saved digest from a successful install authenticates
+    # the member hashes in this receipt. The publisher signed archive bytes.
+    need(isinstance(receipt, dict) and digest(receipt_path) == args.generation and
+         hashlib.sha256(canonical(receipt)).hexdigest() == args.generation,
+         "retained receipt differs from the selected generation")
+    need(receipt.get("schema_version") == 1 and receipt.get("kind") == "dsr-authenticated-install-generation" and
+         receipt.get("repository") == args.repo and receipt.get("target") == owner["target"],
+         "selected generation belongs to a different installation", 2)
+    selected = recipe(receipt["recipe"], receipt.get("release_contract"))
+    need(selected["target"] == owner["target"] and
+         [e["name"] for e in receipt["executables"]] == [e["name"] for e in selected["executables"]] and
+         all(member(e["path"]) and e["path"].startswith(("share/", "lib/", "libexec/")) for e in receipt.get("files", [])),
+         "invalid retained generation paths")
+    with tempfile.TemporaryDirectory(prefix=".dsr-rollback-", dir=prefix.parent) as temporary:
+        work = Path(temporary)
+        copy_pinned(public, work / "trusted.pub", key_pin)
+        tokens = (work / "trusted.pub").read_text().splitlines()
+        need(len(tokens) >= 2 and tokens[1] == receipt["public_key"], "generation used a different signing key")
+        copy_pinned(directory / "release.intoto.jsonl", work / "statement", receipt["statement_sha256"])
+        copy_pinned(directory / "release.intoto.jsonl.minisig", work / "signature", receipt["signature_sha256"])
+        targets = load(work / "statement")["predicate"]["buildDefinition"]["externalParameters"]["targets"]
+        policy = dict(repo=args.repo, tag=receipt["tag"], source_sha=receipt["source_sha"], builder=receipt["builder"],
+                      invocation_id=receipt["invocation_id"], manifest_sha256=receipt["build_manifest_sha256"],
+                      targets=sorted(targets))
+        if "release_contract" in receipt:
+            policy["release_contract"] = receipt["release_contract"]
+        write(work / "policy", policy)
+        helper(["bash", "-c", 'source "$1/slsa_remote.sh" && _slr_require local && _slr_policy "$2/statement" "$2/signature" "$2/trusted.pub" "$2/policy"',
+                "_", str(module), str(work)], work)
+        verify_generation(directory, receipt)
+        need(digest(public) == key_pin and digest(receipt_path) == args.generation,
+             "selected key or generation receipt changed before activation")
+        if not args.dry_run:
+            activate_generation(prefix, owner, before, desired, work)
+    return dict(kind="dsr-release-install", status="planned" if args.dry_run else "installed", exit_code=0,
+                verification="pinned-retained-generation", authenticated=True, remote_current=False, prefix=str(prefix),
+                generation=args.generation, previous_generation=before[0].split("/")[1], tag=receipt["tag"],
+                source_sha=receipt["source_sha"], statement_sha256=receipt["statement_sha256"],
+                bin_dir=str(prefix / "current/bin"), generation_bin_dir=str(directory / "bin"),
+                dry_run=args.dry_run, activated=activated)
 
 
 try:
     class Parser(argparse.ArgumentParser):
         def error(self, message):
             raise Failure(message, 4)
+    if sys.argv[2:3] == ["rollback"]:
+        parser = Parser(description="Reactivate a retained installation using a generation SHA-256 saved independently at install time.", allow_abbrev=False)
+        for flag in ("prefix", "repo", "generation", "public-key"):
+            parser.add_argument("--" + flag, required=True)
+        parser.add_argument("--dry-run", action="store_true")
+        parser.add_argument("--timeout", type=int, default=900)
+        flags = [a.split("=", 1)[0] for a in sys.argv[3:] if a.startswith("--")]
+        need(len(flags) == len(set(flags)), "duplicate rollback option", 4)
+        args = parser.parse_args(sys.argv[3:])
+        print(canonical(rollback_retained(args)).decode(), end="")
+        sys.exit(0)
     if sys.argv[2:3] == ["describe-host"]:
         parser = Parser(description="Describe the installation platform and running Linux C library; no writes or network.", allow_abbrev=False)
         parser.parse_args(sys.argv[3:])
@@ -719,14 +824,7 @@ try:
             if download_cache is not None:
                 result["download"].update(cache=str(download_cache), resumable=True, acquisition=acquisition)
         if not args.dry_run:
-            lock_path = plain(str(prefix) + ".lock")
-            lockfd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-            held = os.fstat(lockfd)
-            need(stat.S_ISREG(held.st_mode), "invalid installation lock", 2)
-            try:
-                fcntl.flock(lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise Failure("installation already active", 2)
+            lock_installation(prefix)
             plain(prefix)
             prefix.mkdir(mode=0o700, exist_ok=True)
             root_identity = dict(schema_version=1, kind="dsr-release-install-root", repository=args.repo, target=selected["target"])
@@ -740,7 +838,7 @@ try:
                 os.link(work / "installation.json", marker)
             generations = plain(prefix / "generations")
             generations.mkdir(mode=0o700, exist_ok=True)
-            before = current_selection(prefix)
+            before = current_selection(prefix, root_identity)
             desired = "generations/" + identity
             need(before is None or before[0] == desired or args.replace, "existing installation requires --replace", 2)
             final = plain(generations / identity)
@@ -751,21 +849,7 @@ try:
                 verify_generation(final, receipt)
             need(digest(public) == key_pin and digest(recipe_file) == recipe_pin, "selected key or recipe changed before activation")
             need(contract_file is None or digest(contract_file) == contract_pin, "selected release contract changed before activation")
-            named = plain(lock_path, "file").stat()
-            need((held.st_dev, held.st_ino) == (named.st_dev, named.st_ino) and load(marker) == root_identity and
-                 current_selection(prefix) == before, "installation state changed before activation", 2)
-            if before is None or before[0] != desired:
-                os.symlink(desired, work / "current")
-                # A handled signal must not report activated:false after the
-                # pointer switch succeeded. Defer it across this tiny commit
-                # boundary; a delivered signal then reports the actual state.
-                previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT, signal.SIGHUP})
-                try:
-                    os.replace(work / "current", prefix / "current")
-                    activated = True
-                finally:
-                    signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
-            need(os.readlink(prefix / "current") == desired, "installation pointer changed after activation")
+            activate_generation(prefix, root_identity, before, desired, work)
             result.update(activated=activated, previous_generation=None if before is None else before[0].split("/")[1])
         print(canonical(result).decode(), end="")
 except (Failure, OSError, ValueError, TypeError, KeyError, IndexError) as error:

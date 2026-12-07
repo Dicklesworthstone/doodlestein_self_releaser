@@ -414,6 +414,34 @@ selected. Offline results always report **`remote_current: false`**: the install
 does not claim the release is still public, its tag is unchanged, or the signer
 has not since been revoked.
 
+### Recover a retained generation offline
+
+When an installation succeeds, save its `generation` digest in your deployment
+record, outside the managed prefix. With `dsr --json installer install`, the
+value is `.details.generation`. A later upgrade retains the original files.
+You can reactivate them after the snapshot, recipe and artifact service have
+gone offline:
+
+```bash
+dsr --json installer rollback --prefix /home/alice/.local/demo --repo OWNER/REPO \
+    --generation "$SAVED_GENERATION_SHA256" --public-key /srv/keys/release.pub
+```
+
+The saved digest binds the installed receipt, including the hashes of files
+originally extracted from signed archives. Supply it from the trusted deployment
+record. A digest obtained only from the installation directory would allow a
+writer of that directory to select a different receipt. The release public key
+authenticates the retained provenance statement against its original repository,
+source, builder, manifest, invocation and any independent release contract.
+Rollback verifies every installed file, mode and directory selection before
+switching the existing prefix. The result includes the selected and previous
+generation, and identifies this check as `pinned-retained-generation`.
+
+Use `--dry-run` to perform the same verification and inspect the proposed
+selection. A retry against the already active generation verifies it again and
+preserves the active pointer. To recover a missing or damaged generation, use
+the original signed snapshot and installation policy in a fresh managed prefix.
+
 A pointer switch is not a transaction spanning separate pathname lookups. Two
 process launches straddling an upgrade can observe different generations, and
 already-running processes continue independently. Applications needing one fixed

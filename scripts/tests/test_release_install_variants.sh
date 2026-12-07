@@ -688,6 +688,54 @@ def runtime_bundle_cases(snapshot, matrix, contract_file):
     rollback = public_install("plugin-only-rollback", plugin, ("--replace",))
     check("rollback restores the original loadable plugin", rollback.get("generation") == first["generation"] and
           load_plugin() == "1" and not (prefix / "current/share").exists())
+    # A deployment record stores these two generation digests outside the
+    # mutable prefix. Disconnect the complete snapshot before recovery.
+    offline = snapshot.with_name("disconnected-snapshot")
+    snapshot.rename(offline)
+    def retained(identity, *flags, expected=0, key=public):
+        response = json.loads(invoke([root / "dsr", "--json", "installer", "rollback", "--prefix", prefix,
+            "--repo", repo, "--public-key", key, "--generation", identity, *flags],
+            expected, "retained rollback").stdout)
+        check("rollback has one consistent CLI result", response["exit_code"] == expected and
+              response["details"].get("action") == "rollback")
+        return response["details"]
+
+    try:
+        generation = changed["generation"]
+        previous = data_state(prefix)
+        preview = retained(generation, "--dry-run")
+        check("offline preview authenticates the exact older generation without activation",
+              preview.get("verification") == "pinned-retained-generation" and preview["authenticated"] and
+              preview["previous_generation"] == first["generation"] and not preview["activated"] and
+              data_state(prefix) == previous)
+        other_key = work / "different-rollback-key.pub"
+        other_key.write_text("untrusted comment: different key\n" + "A"*55 + "B\n")
+        retained(generation, expected=7, key=other_key)
+        retained("not-a-generation", expected=4)
+        old = prefix / "generations" / generation
+        for path in (old / "receipt.json", old / "release.intoto.jsonl.minisig", old / "share/model/metadata.json"):
+            data = path.read_bytes()
+            mode = stat.S_IMODE(path.stat().st_mode)
+            path.chmod(0o600)
+            path.write_bytes(data.replace(b'"remote_current":false', b'"remote_current":true') if path.name == "receipt.json" else data + b"!")
+            path.chmod(mode)
+            retained(generation, expected=7)
+            check("changed " + path.name + " cannot activate the selected generation",
+                  os.readlink(prefix / "current") == "generations/" + first["generation"])
+            path.chmod(0o600)
+            path.write_bytes(data)
+            path.chmod(mode)
+        restored = retained(generation)
+        check("pinned rollback can reactivate intact signed runtime data with all snapshots offline",
+              restored["activated"] and not restored["remote_current"] and restored["generation"] == generation and
+              load(prefix / "current/share/model/metadata.json")["version"] == 1)
+        pointer = (prefix / "current").lstat().st_ino
+        check("retry preserves the pointer inode", not retained(generation)["activated"] and
+              (prefix / "current").lstat().st_ino == pointer)
+        check("offline rollback restores an independently loadable plugin",
+              retained(first["generation"])["activated"] and load_plugin() == "1")
+    finally:
+        offline.rename(snapshot)
     (prefix / "current/bin/stray").write_text("unexpected command")
     drift = data_state(prefix)
     public_install("bundle-bin-drift", plugin, expected=7)

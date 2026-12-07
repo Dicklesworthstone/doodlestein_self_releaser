@@ -131,7 +131,7 @@ def emit(details, code, raw=None):
 
 
 try:
-    if action not in ("generate-release", "install", "describe-recipe", "describe-host"):
+    if action not in ("generate-release", "install", "rollback", "describe-recipe", "describe-host"):
         raise Failure("unknown authenticated installer action", 4)
     # Preserve exact values and duplicate options for the engine's strict
     # parser. Only the public global dry-run flag needs translation.
@@ -140,7 +140,7 @@ try:
         arguments.append("--dry-run")
     script = module / ("install_gen_release.sh" if action == "generate-release" else "release_install.sh")
     command = ["bash", str(script)]
-    if action in ("describe-recipe", "describe-host"):
+    if action in ("describe-recipe", "describe-host", "rollback"):
         command.append(action)
     command.extend(arguments)
     environment = {key: value for key, value in os.environ.items()

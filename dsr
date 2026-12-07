@@ -22450,7 +22450,7 @@ cmd_installer() {
 
     case "$subcmd" in
         generate|validate) ;;
-        generate-release|install|describe-recipe|describe-host)
+        generate-release|install|rollback|describe-recipe|describe-host)
             _dsr_require installer_release_cli
             installer_release_cli "$subcmd" "$@"
             return $?
@@ -22467,6 +22467,7 @@ USAGE:
     dsr installer validate <tool>... --shell powershell [--output-dir DIR]
     dsr installer generate-release --policy FILE --public-key FILE --output FILE [--dry-run]
     dsr installer install (--snapshot DIR | --fetch) --recipe FILE --prefix DIR [release policy...]
+    dsr installer rollback --prefix DIR --repo OWNER/REPO --generation SHA256 --public-key FILE [--dry-run]
     dsr installer describe-recipe --recipe FILE [--release-contract FILE --targets LIST]
     dsr installer describe-host
 
@@ -22499,6 +22500,8 @@ DESCRIPTION:
     generate-release captures an explicit pinned release policy and trust key
     in a standalone authenticated installer. install authenticates the complete
     signed snapshot and atomically selects an executable/runtime-data generation.
+    rollback verifies a retained generation using its independently saved digest
+    and the release public key, then switches the active prefix offline.
     These actions require exact release identity and trust inputs; they do not
     discover a release or fall back to source. Each action's --help lists its
     strict engine options. --json wraps its authoritative result in one envelope.
