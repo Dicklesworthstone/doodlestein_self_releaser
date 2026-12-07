@@ -263,7 +263,7 @@ directory and reserves its entire destination. Data trees go under `share/`. Fil
 other trees may occupy sibling paths. Overlapping selections, case-aliased
 destinations, invalid member names, links and trees containing no files are
 rejected. Data trees include empty files. Empty directories are omitted.
-All files receive mode 0644 and the directories needed to reach them receive
+Data and library files receive mode 0644 and the directories needed to reach them receive
 mode 0755.
 
 A recipe may select up to 64 trees and 4096 runtime files after expansion,
@@ -276,6 +276,17 @@ installs `dist/plugins/audio/backend.so` as `current/lib/plugins/audio/backend.s
 A library tree must come from the selected platform and compiler variant,
 and every installed member must be nonempty. Selecting `lib` reserves the
 whole library directory, including the names the platform loader resolves.
+
+For a complete private helper family, set `path` to `libexec` or a directory
+beneath it. For example,
+`{"path":"libexec","artifact":"demo-linux.tar.gz","member":"dist/helpers"}`
+installs `dist/helpers/worker` as `current/libexec/worker` and preserves nested
+helper paths. Every selected helper must be nonempty and receives mode 0755,
+including members whose archive mode omits execute permission. The archive must
+match the selected platform and compiler variant. A `libexec` tree reserves the
+entire helper directory. The public executable, helper family, libraries and data
+activate together and can be reauthenticated together for rollback.
+
 The installation receipt
 lists each file's exact member, destination, digest and size. Generation
 reuse and rollback verify that expanded inventory. Generated release

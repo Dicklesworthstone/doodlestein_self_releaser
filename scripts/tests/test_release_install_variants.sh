@@ -170,6 +170,15 @@ def make_snapshot(label, variants=(gnu, musl), explicit=True, with_data=False, w
             (payload / "private/replacement").write_text('#!/bin/sh\nprintf "helper-v2:%s\\n" "$1"\n')
             (payload / "private/replacement").chmod(0o644)
             members.append("private/replacement")
+            for family, source, nested in (("first", payload / "app", "check"),
+                                           ("second", payload / "private/replacement", "inspect")):
+                folder = payload / "private" / family
+                (folder / "plugins").mkdir(parents=True)
+                shutil.copy2(source, folder / "worker")
+                (folder / "worker").chmod(0o644)
+                (folder / "plugins" / nested).write_text(
+                    '#!/bin/sh\nprintf "family-' + family + ':%s\\n" "$1"\n')
+                members.extend(["private/" + family + "/worker", "private/" + family + "/plugins/" + nested])
         if with_data:
             (payload / "docs").mkdir()
             (payload / "docs/help.txt").write_text("Owned documentation for " + triple + "\n")
@@ -619,6 +628,7 @@ def runtime_library_cases():
     install("library-retained-drift", snapshot, selected, prefix, 7, policy_targets=matrix)
     check("changed retained library cannot be reused silently", data_state(prefix) == corrupt)
     private_helper_cases(snapshot, matrix, selected["files"][0])
+    helper_tree_cases(snapshot, matrix, selected["files"][0], contract)
 
 
 def private_helper_cases(snapshot, matrix, library):
@@ -669,6 +679,87 @@ def private_helper_cases(snapshot, matrix, library):
     check("changed private helper permissions block generation reuse", data_state(prefix) == drift)
 
 
+def helper_tree_cases(snapshot, matrix, library, contract):
+    archive = "payload-0.tar.gz"
+    selected = dict(schema_version=1, target=target, target_triple=gnu,
+                    executables=[dict(name="tool", artifact=archive, member="helper")],
+                    files=[library, dict(path="share/app/EMPTY", artifact=archive, member="docs/EMPTY")],
+                    trees=[dict(path="libexec", artifact=archive, member="private/first")])
+    prefix = work / "helper-tree-prefix"
+    response = invoke([root / "dsr", "--json", "installer", "install", "--snapshot", snapshot,
+                       "--recipe", save(work / "helper-tree-recipe.json", selected), "--prefix", prefix,
+                       "--repo", repo, "--tag", tag, "--sha", pin, "--builder", builder,
+                       "--targets", ",".join(matrix), "--public-key", public], label="public helper tree install")
+    envelope = json.loads(response.stdout)
+    first = envelope.get("details", {})
+    check("public installer activates its complete authenticated helper tree",
+          envelope.get("command") == "installer" and first.get("action") == "install" and
+          first.get("authenticated") is True and first.get("activated") is True)
+    if first.get("status") != "installed":
+        return
+    clean = {k: v for k, v in env.items() if not k.startswith("LD_")}
+    def execute(path):
+        return subprocess.check_output([prefix / "current" / path, "probe"], env=clean, cwd=work, text=True).strip()
+
+    inventory = {item["path"]: item for item in first["files"]}
+    helpers = ["libexec/worker", "libexec/plugins/check"]
+    check("public launcher runs native helper with its private library and nested helper",
+          execute("bin/tool") == "1" and execute(helpers[1]) == "family-first:probe" and
+          [p.name for p in (prefix / "current/bin").iterdir()] == ["tool"])
+    check("every helper has executable permissions, exact member identity and signed compiler ownership",
+          all(inventory[p]["mode"] == 0o755 and inventory[p]["target"] == target and
+              inventory[p]["target_triple"] == gnu and
+              inventory[p]["member"] == "private/first/" + p[len("libexec/"):] and
+              inventory[p]["sha256"] == digest(prefix / "current" / p) and
+              (prefix / "current" / p).stat().st_mode & 0o777 == 0o755 for p in helpers) and
+          first["libexec_dir"] == str(prefix / "current/libexec"))
+    check("library and empty data remain non-executable alongside executable helper trees",
+          inventory[library["path"]]["mode"] == 0o644 and
+          inventory["share/app/EMPTY"]["mode"] == 0o644 and
+          inventory["share/app/EMPTY"]["size_bytes"] == 0 and len(inventory) == 4)
+    before = data_state(prefix)
+    reused, _ = install("helper-tree-reuse", snapshot, selected, prefix, policy_targets=matrix)
+    check("same helper tree reuses all file and pointer identities",
+          reused.get("generation") == first["generation"] and not reused.get("activated") and data_state(prefix) == before)
+
+    upgraded = copy.deepcopy(selected)
+    upgraded["trees"][0]["member"] = "private/second"
+    policy = dict(schema_version=1, repo=repo, source_sha=pin, tag=tag, builder=builder,
+                  targets=matrix, recipes=[upgraded], release_contract=contract)
+    script = work / "helper-tree-install.sh"
+    invoke([root / "dsr", "--json", "installer", "generate-release", "--policy", save(work / "helper-tree-policy.json", policy),
+            "--public-key", public, "--output", script], label="generate contract-bound helper tree installer")
+    result = invoke(["bash", script, "--snapshot", snapshot, "--prefix", prefix, "--replace"],
+                    label="generated helper family upgrade")
+    changed = json.loads(result.stdout)
+    check("generated installer switches the entire helper family and preserves its content contract",
+          changed.get("previous_generation") == first["generation"] and changed.get("release_contract_sha256") and
+          execute("bin/tool") == "helper-v2:probe" and
+          execute("libexec/plugins/inspect") == "family-second:probe" and
+          not (prefix / "current/libexec/plugins/check").exists())
+    before = data_state(prefix)
+    for label, tree, files, status in (
+            ("shared", dict(path="libexec", artifact="resources.tar.gz", member="texts"), selected["files"], 4),
+            ("wrong-variant", dict(path="libexec", artifact="payload-1.tar.xz", member="docs"), selected["files"], 4),
+            ("raw", dict(path="libexec", artifact="alias-0", member="worker"), selected["files"], 4),
+            ("empty", dict(path="libexec", artifact=archive, member="docs"), selected["files"], 7),
+            ("missing", dict(path="libexec", artifact=archive, member="absent"), selected["files"], 7),
+            ("overlap", selected["trees"][0],
+             selected["files"] + [dict(path="libexec/other", artifact="alias-0")], 4)):
+        bad = dict(selected, trees=[tree], files=files)
+        install("helper-tree-" + label, snapshot, bad, prefix, status, ("--replace",), matrix)
+        check(label + " helper tree refusal preserves the working complete generation",
+              data_state(prefix) == before and execute("bin/tool") == "helper-v2:probe")
+    restored, _ = install("helper-tree-rollback", snapshot, selected, prefix, extra=("--replace",), policy_targets=matrix)
+    check("rollback reauthenticates and restores both original helpers and library",
+          restored.get("generation") == first["generation"] and execute("bin/tool") == "1" and
+          execute("libexec/plugins/check") == "family-first:probe")
+    (prefix / "current/libexec/plugins/check").chmod(0o644)
+    drift = data_state(prefix)
+    install("helper-tree-mode-drift", snapshot, selected, prefix, 7, policy_targets=matrix)
+    check("retained nested helper permission drift blocks reuse", data_state(prefix) == drift)
+
+
 def runtime_tree_cases():
     snapshot, _ = make_snapshot("runtime-trees", with_data=True, web_assets=True)
     targets = [target, "windows/arm64"]
@@ -703,7 +794,7 @@ def runtime_tree_cases():
             ("release-wide-library", dict(shared, path="lib/private"), [], 4),
             ("foreign-library-variant", dict(docs, path="lib/plugins", artifact="payload-1.tar.xz"), [], 4),
             ("empty-library", dict(docs, path="lib/plugins"), [], 7),
-            ("helper-tree", dict(docs, path="libexec/private"), [], 4)):
+            ("empty-helper", dict(docs, path="libexec/private"), [], 7)):
         bad = dict(selected, trees=[tree], files=extra_files)
         install("runtime-tree-" + label, snapshot, bad, prefix, status, ("--replace",), targets)
         check(label + " refusal preserves the active generation", data_state(prefix) == before)

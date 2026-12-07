@@ -92,6 +92,12 @@ The installer copies the regular files beneath that signed archive directory,
 preserves relative paths, and records a digest for each installed file.
 A tree at `lib` or under `lib/` installs private libraries or loadable plugins
 from an archive matching the selected platform and compiler variant.
+A tree at `libexec` or under `libexec/` installs a complete private helper family
+with nested paths and mode **0755** on every nonempty member. The selected
+archive follows the same platform and compiler binding as individual helpers.
+For example, `{"path":"libexec","artifact":"demo-linux.tar.gz","member":"helpers"}`
+includes all regular files under `helpers/` in the executable family's atomic
+generation and rollback.
 See [runtime data directories](RELEASE_INSTALLATION.md#install-a-directory-of-runtime-data)
 for selection limits and collision rules.
 
