@@ -14577,7 +14577,7 @@ _dispatch_release_binding() {
         local dispatch_repo="$1" dispatch_id="$2" dispatch_tag="$3" dispatch_sha="$4"
         local dispatch_url="$5" binding_expected_assets="$6" metadata inventory after_metadata after_inventory
         local binding_publication="${7:-null}" source_receipt="" source_metadata=""
-        local binding asset work='' asset_dir='' name size sha remote_sha
+        local binding asset legacy_assets work='' asset_dir='' name size sha remote_sha
         dispatch_repo=$(_dp_repo "$dispatch_repo") || return 4
         [[ "$dispatch_id" =~ ^[1-9][0-9]{0,15}$ && -n "$dispatch_tag" &&
            "$dispatch_tag" != *[[:cntrl:]]* && "$dispatch_sha" =~ ^[0-9a-f]{40}$ ]] || return 4
@@ -14630,7 +14630,11 @@ _dispatch_release_binding() {
         # The complete comparison above authenticates supplied API digests.
         # Only legacy digest-less rows need individual downloads; avoid a
         # process and whole-inventory scan per modern asset on large releases.
+        # A producer that stops partway must never authorize a partial set of
+        # content checks. Collect its exit status before consuming any rows.
+        legacy_assets=$(jq -c '.[] | select(.digest == null)' <<< "$inventory") || return 7
         while IFS= read -r asset; do
+            [[ -n "$asset" ]] || continue
             name=$(jq -r '.name' <<< "$asset") || return 7
             size=$(jq -r '.size' <<< "$asset") || return 7
             sha=$(jq -r --arg name "$name" '.[] | select(.name == $name) | .sha256' \
@@ -14639,7 +14643,7 @@ _dispatch_release_binding() {
             asset_dir="$work/$(jq -r '.id' <<< "$asset")"
             mkdir "$asset_dir" || return 1
             _gh_verify_uploaded_asset "$dispatch_repo" "$name" "$size" "$sha" "$asset" "$asset_dir" >/dev/null || return 7
-        done < <(jq -c '.[] | select(.digest == null)' <<< "$inventory")
+        done <<< "$legacy_assets"
         binding=$(jq -nc --arg tag "$dispatch_tag" --arg sha "$dispatch_sha" --arg url "$dispatch_url" \
             --slurpfile metadata /dev/fd/3 --slurpfile assets /dev/fd/4 --slurpfile expected /dev/fd/5 \
             --slurpfile publication /dev/fd/6 '
@@ -14693,7 +14697,7 @@ _dispatch_public_guard() {
 # regenerate different payload bytes. Recompute each ID and hash, validate its
 # body against the retained payload, and then validate the delivery history.
 _dispatch_saved_plan() {
-    local file="$1" plan source selected row destination event body material delivery digest
+    local file="$1" plan source selected rows row destination event body material delivery digest
     plan=$(jq -ce -s 'if length == 1 then .[0].plan else error("Multiple outbox documents") end' "$file") || return 2
     jq -e '
         def identifier: type == "number" and floor == . and . > 0 and . <= 9007199254740991;
@@ -14752,6 +14756,7 @@ _dispatch_saved_plan() {
         ($plan.release_binding.release_url | ascii_downcase | startswith("https://github.com/" + $source + "/releases/")) and
         ([$plan.requests[].body | fromjson | .event_type] | unique | length) == 1
     ' <<< "$plan" >/dev/null || return 2
+    rows=$(jq -c '.requests[]' <<< "$plan") || return 2
     while IFS= read -r row; do
         destination=$(jq -r '.repo' <<< "$row") || return 2
         body=$(jq -r '.body' <<< "$row") || return 2
@@ -14771,7 +14776,7 @@ _dispatch_saved_plan() {
             $row.body == ($row.body | fromjson | tojson)
         ' <<< "$plan" >/dev/null || return 2
         [[ "$(_dp_body "$event" "$(jq -c '.client_payload' <<< "$body")")" == "$body" ]] || return 2
-    done < <(jq -c '.requests[]' <<< "$plan")
+    done <<< "$rows"
     _dp_state_valid "$file" "$plan" || return 2
     printf '%s\n' "$plan"
 }
