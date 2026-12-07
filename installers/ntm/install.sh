@@ -1010,12 +1010,101 @@ _tc_bun_check_engine() {
         'if (!Bun.semver.satisfies(Bun.version, process.env.DSR_BOOTSTRAP_BUN_RANGE)) process.exit(1)'
 }
 
+# Resolve the already-admitted stable numeric range without requiring Bun to
+# be installed. Numeric triples keep release ordering independent of GitHub's
+# publication order. Partial versions, X ranges, caret/tilde bounds and hyphen
+# ranges follow npm's range expansion; the downloaded compiler independently
+# checks the original expression with Bun.semver before activation.
+# https://github.com/npm/node-semver#advanced-range-syntax
+_tc_bun_select_version() {
+    local engine="$1" inventory="$2"
+    jq -ers --arg engine "$engine" '
+        def parts: split(".") | map(select(test("^[0-9]+$")) | tonumber);
+        def floor_version($p): ($p + [0,0,0])[:3];
+        def next_version($p):
+            if ($p | length) == 0 then null
+            else ($p[:-1] + [($p[-1] + 1)] + [0,0,0])[:3] end;
+        def term($version; $text):
+            ($text | capture("^(?<op>[<>]=?|[=~^])?(?<value>.+)$")) as $term |
+            ($term.op // "") as $op | ($term.value | parts) as $parts |
+            ($parts | length) as $length | floor_version($parts) as $low |
+            next_version($parts) as $next |
+            if $op == ">=" then $version >= $low
+            elif $op == ">" then
+                if $length == 0 then false
+                elif $length < 3 then $version >= $next else $version > $low end
+            elif $op == "<" then $version < $low
+            elif $op == "<=" then
+                if $length == 0 then true
+                elif $length < 3 then $version < $next else $version <= $low end
+            elif $op == "~" then
+                $version >= $low and ($length == 0 or
+                    $version < next_version($parts[:2]))
+            elif $op == "^" then
+                $version >= $low and ($length == 0 or $version <
+                    (if $parts[0] > 0 or $length == 1 then next_version($parts[:1])
+                     elif $parts[1] > 0 or $length == 2 then next_version($parts[:2])
+                     else next_version($parts) end))
+            else
+                $version >= $low and (if $length == 0 then true
+                    elif $length == 3 then $version == $low else $version < $next end)
+            end;
+        def satisfies($version; $range):
+            if $range == "" then true else
+                any($range | split("||")[] | gsub("^\\s+|\\s+$"; "");
+                    if contains(" - ") then
+                        split(" - ") | (.[0] | parts) as $low | (.[1] | parts) as $high |
+                        $version >= floor_version($low) and
+                        (if ($high | length) == 3 then $version <= $high
+                         else $version < next_version($high) end)
+                    else all(split(" ")[] | select(length > 0); term($version; .)) end)
+            end;
+        if any(.[]; type != "string" or
+            (test("^(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})$") | not)) or
+            length > 1000 or length != (unique | length)
+        then error("invalid or repeated stable Bun release") else . end |
+        map(select(satisfies((. | parts); $engine))) |
+        if length == 0 then error("no compatible stable Bun release")
+        else max_by(parts) end
+    ' "$inventory" || return 7
+}
+
+# An upper-bound engines.bun range can intentionally exclude the current
+# latest release. Inspect a bounded complete inventory instead of downloading
+# an incompatible compiler and abandoning an otherwise installable project.
+# A truncated or changing inventory cannot claim a newest compatible version:
+# reject duplicate stable tags and require a terminal page within the cap.
+_tc_bun_release_version() {
+    local engine="$1" root="$2" page file count inventory="$2/release-versions.jsonl"
+    (set -C; : > "$inventory") || return 1
+    for ((page=1; page<=10; page++)); do
+        file="$root/releases-$page.json"
+        _tc_bootstrap_fetch "https://api.github.com/repos/oven-sh/bun/releases?per_page=100&page=$page" \
+            "$file" 8388608 || return $?
+        count=$(jq -ers '
+            if length == 1 and (.[0] | type == "array" and length <= 100 and all(.[];
+                type == "object" and (.tag_name | type == "string" and length > 0 and length <= 256 and
+                    (test("[[:cntrl:]]") | not)) and
+                (.draft | type == "boolean") and (.prerelease | type == "boolean")))
+            then .[0] | length else error("invalid Bun release inventory") end
+        ' "$file") || return 7
+        jq -r '.[] | select(.draft == false and .prerelease == false) | .tag_name |
+            select(test("^bun-v(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})$")) |
+            ltrimstr("bun-v") | @json' "$file" >> "$inventory" || return 7
+        ((count == 100)) || { _tc_bun_select_version "$engine" "$inventory"; return $?; }
+    done
+    _tc_log_error 'Bun release inventory did not finish within 10 pages; pin an exact packageManager version'
+    return 7
+}
+
 _tc_bootstrap_bun() {
     local tree="$1" root="$2" platform="$3" version engine requirements target libc checksums expected actual member candidate
     requirements=$(_tc_bun_requirements "$tree") || return $?
     version=$(jq -r '.version' <<< "$requirements") || return 4
     engine=$(jq -r '.engine' <<< "$requirements") || return 4
-    if [[ -z "$version" ]]; then
+    if [[ -z "$version" && -n "$engine" ]]; then
+        version=$(_tc_bun_release_version "$engine" "$root") || return $?
+    elif [[ -z "$version" ]]; then
         _tc_bootstrap_fetch 'https://api.github.com/repos/oven-sh/bun/releases/latest' "$root/release.json" 8388608 || return $?
         version=$(jq -ers 'if length == 1 and (.[0].tag_name|type == "string" and test("^bun-v[0-9]+\\.[0-9]+\\.[0-9]+$"))
             then .[0].tag_name|ltrimstr("bun-v") else error("invalid Bun release identity") end' "$root/release.json") || return 7
@@ -1154,9 +1243,11 @@ toolchain_status() {
 }
 
 # Export functions
+if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f toolchain_detect toolchain_detect_all toolchain_ensure toolchain_install toolchain_status
 export -f toolchain_detect_rust toolchain_detect_go toolchain_detect_bun toolchain_detect_node
 export -f toolchain_bootstrap
+fi
 #!/usr/bin/env bash
 # install_source.sh - pinned, opt-in source builds for standalone installers.
 # Embedded by install_gen.sh; no DSR installation is needed on the client.
@@ -1340,6 +1431,10 @@ _isb_run() (
         tail -n 40 "$log" >&2
         _isb_log "Command failed (exit $status); log: $log"
     fi
+    # A tool can receive a signal independently of the supervisor (for
+    # example, a compiler cancelled by its worker). Use the same installer
+    # status as a caught signal so no caller retries or reports build failure.
+    case "$status" in 130|131|141|143) return 5 ;; esac
     return "$status"
 )
 
@@ -1354,6 +1449,18 @@ _isb_git() (
     export GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1
     git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false "$@"
 )
+
+# Git transport and repository admission have different ordinary failure
+# codes. Preserve interruption before either boundary classifies the failure.
+_isb_acquisition_git() {
+    local refusal="$1" status
+    shift
+    _isb_git "$@" && return 0
+    status=$?
+    # Git also uses 129 for ordinary usage/configuration failures.
+    case "$status" in 130|131|141|143) return 5 ;; esac
+    return "$refusal"
+}
 
 _isb_checkout() (
     set +x
@@ -1389,21 +1496,22 @@ _isb_checkout() (
             -c http.extraHeader= "--config-env=http.https://github.com/$repo.git.extraHeader=DSR_INSTALLER_GIT_AUTHORIZATION"
             -c http.followRedirects=false -c http.sslVerify=true)
     fi
-    _isb_git "${git_options[@]}" init -q --template= "$dir" || return 8
+    _isb_acquisition_git 8 "${git_options[@]}" init -q --template= "$dir" || return $?
     # Compiler subprocesses (including Go's VCS stamping) invoke Git directly,
     # without this helper's -c override. Bind every acquired repository's own
     # worktree so a global core.worktree cannot select an unrelated checkout.
-    _isb_git "${git_options[@]}" -C "$dir" config --local core.worktree "$dir" || return 8
-    _isb_git ${git_options[@]+"${git_options[@]}"} -C "$dir" remote add origin "https://github.com/$repo.git" || return 8
-    _isb_git ${git_options[@]+"${git_options[@]}"} -C "$dir" fetch -q --depth=1 --no-tags --recurse-submodules=no origin "$ref" || return 8
-    local commit
-    commit=$(_isb_git ${git_options[@]+"${git_options[@]}"} -C "$dir" rev-parse --verify 'FETCH_HEAD^{commit}') || return 8
+    _isb_acquisition_git 8 "${git_options[@]}" -C "$dir" config --local core.worktree "$dir" || return $?
+    _isb_acquisition_git 8 ${git_options[@]+"${git_options[@]}"} -C "$dir" remote add origin "https://github.com/$repo.git" || return $?
+    _isb_acquisition_git 8 ${git_options[@]+"${git_options[@]}"} -C "$dir" fetch -q --depth=1 --no-tags --recurse-submodules=no origin "$ref" || return $?
+    local commit checked_out
+    commit=$(_isb_acquisition_git 8 ${git_options[@]+"${git_options[@]}"} -C "$dir" rev-parse --verify 'FETCH_HEAD^{commit}') || return $?
     [[ "$commit" =~ ^[0-9a-f]{40}$ || "$commit" =~ ^[0-9a-f]{64}$ ]] || return 8
     if [[ "$ref" =~ ^[0-9a-fA-F]{40}$ || "$ref" =~ ^[0-9a-fA-F]{64}$ ]]; then
         [[ "$commit" == "${ref,,}" ]] || return 8
     fi
-    _isb_git ${git_options[@]+"${git_options[@]}"} -C "$dir" -c advice.detachedHead=false checkout -q --detach "$commit" || return 8
-    [[ "$(_isb_git ${git_options[@]+"${git_options[@]}"} -C "$dir" rev-parse --verify 'HEAD^{commit}')" == "$commit" ]] || return 8
+    _isb_acquisition_git 8 ${git_options[@]+"${git_options[@]}"} -C "$dir" -c advice.detachedHead=false checkout -q --detach "$commit" || return $?
+    checked_out=$(_isb_acquisition_git 8 ${git_options[@]+"${git_options[@]}"} -C "$dir" rev-parse --verify 'HEAD^{commit}') || return $?
+    [[ "$checked_out" == "$commit" ]] || return 8
 )
 
 # Resolve only GitHub repository identities, never arbitrary submodule URLs.
@@ -1440,10 +1548,10 @@ _isb_acquire_submodules() {
     local commit entries_file="$_ISB_SOURCE_GRAPH_DIR/tree-$number" config_file="$_ISB_SOURCE_GRAPH_DIR/modules-$number"
     local -a paths=() pins=() context=(-C "$tree" -c "core.worktree=$tree")
     local -A declarations=() urls=() names_by_path=() folded_paths=()
-    commit=$(_isb_git "${context[@]}" rev-parse --verify 'HEAD^{commit}') || return 8
+    commit=$(_isb_acquisition_git 8 "${context[@]}" rev-parse --verify 'HEAD^{commit}') || return $?
     jq -nc --arg path "$prefix" --arg repo "$repo" --arg commit "$commit" \
         '{path:$path,repository:$repo,source_commit:$commit}' >> "$_ISB_SOURCE_GRAPH_DIR/repositories.jsonl" || return 1
-    _isb_git "${context[@]}" ls-tree -r -z --full-tree "$commit" > "$entries_file" || return 8
+    _isb_acquisition_git 8 "${context[@]}" ls-tree -r -z --full-tree "$commit" > "$entries_file" || return $?
     while IFS= read -r -d '' record; do
         _ISB_SOURCE_ENTRY_COUNT=$((_ISB_SOURCE_ENTRY_COUNT + 1))
         ((_ISB_SOURCE_ENTRY_COUNT <= 100000)) || { _isb_log 'Source graph exceeds 100000 tracked entries'; return 4; }
@@ -1465,8 +1573,8 @@ _isb_acquire_submodules() {
     # --no-includes prevents local/global files named by .gitmodules from
     # becoming dependency authority. Other fields (update, branch, ignore)
     # are never executed or used to relax commit/content verification.
-    _isb_git "${context[@]}" config --no-includes --null --file "$tree/.gitmodules" \
-        --get-regexp '^submodule\..*\.(path|url)$' > "$config_file" || return 4
+    _isb_acquisition_git 4 "${context[@]}" config --no-includes --null --file "$tree/.gitmodules" \
+        --get-regexp '^submodule\..*\.(path|url)$' > "$config_file" || return $?
     while IFS= read -r -d '' record; do
         [[ "$record" == *$'\n'* ]] || return 4
         key="${record%%$'\n'*}"; value="${record#*$'\n'}"
@@ -1509,7 +1617,8 @@ _isb_acquire_submodules() {
         full_path="${prefix:+$prefix/}$path"
         _isb_log "Fetching submodule $full_path at ${pins[$index]} ($child_repo)"
         _isb_checkout "$child_repo" "${pins[$index]}" "$tree/$path" || return $?
-        [[ "$(_isb_git -C "$tree/$path" -c "core.worktree=$tree/$path" rev-parse --verify 'HEAD^{commit}')" == "${pins[$index]}" ]] || return 8
+        commit=$(_isb_acquisition_git 8 -C "$tree/$path" -c "core.worktree=$tree/$path" rev-parse --verify 'HEAD^{commit}') || return $?
+        [[ "$commit" == "${pins[$index]}" ]] || return 8
         _isb_acquire_submodules "$child_repo" "$tree/$path" "$full_path" "$((depth + 1))" || return $?
     done
 }

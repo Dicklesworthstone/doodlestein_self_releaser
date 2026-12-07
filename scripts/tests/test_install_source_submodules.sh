@@ -10,13 +10,14 @@ set -uo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 SOURCE_MODULE="${DSR_TEST_INSTALL_SOURCE_MODULE:-$ROOT/src/install_source.sh}"
 TEST_MODE="${1:-}"
-[[ $# -eq 0 || ( $# -eq 1 && ( "$TEST_MODE" == --shipped-only || "$TEST_MODE" == --admission-only ) ) ]] || {
-    printf 'Usage: %s [--shipped-only|--admission-only]\n' "$0" >&2
+[[ $# -eq 0 || ( $# -eq 1 && ( "$TEST_MODE" == --shipped-only || "$TEST_MODE" == --admission-only ||
+    "$TEST_MODE" == --cancellation-only ) ) ]] || {
+    printf 'Usage: %s [--shipped-only|--admission-only|--cancellation-only]\n' "$0" >&2
     exit 4
 }
 dependencies=(git jq go ps tar cmp)
 [[ "$TEST_MODE" != --admission-only ]] || dependencies=(git jq cmp tar)
-[[ "$TEST_MODE" != --shipped-only ]] || dependencies+=(python3)
+if [[ "$TEST_MODE" == --shipped-only || "$TEST_MODE" == --cancellation-only ]]; then dependencies+=(python3); fi
 for dependency in "${dependencies[@]}"; do
     command -v "$dependency" >/dev/null 2>&1 || {
         printf 'SKIP: pinned source submodules require %s\n' "$dependency"
@@ -235,7 +236,7 @@ test_source_admission() (
     [[ $FAIL -eq 0 ]]
 )
 
-if [[ "$TEST_MODE" != --shipped-only ]]; then
+if [[ -z "$TEST_MODE" || "$TEST_MODE" == --admission-only ]]; then
     test_source_admission || exit $?
     [[ "$TEST_MODE" != --admission-only ]] || exit 0
 fi
@@ -396,7 +397,7 @@ test_shipped_installers() {
         printf 'SKIP: shipped entrypoints require a working native process watchdog\n' >&2
         return 3
     fi
-    python3 - "$ROOT" "$WORK" "$REAL_GO" "$ROOT_PIN" "$SHARED_PIN" "$LEAF_PIN" <<'PY'
+    python3 - "$ROOT" "$WORK" "$REAL_GO" "$ROOT_PIN" "$SHARED_PIN" "$LEAF_PIN" "$TEST_MODE" <<'PY'
 import base64
 import hashlib
 import io
@@ -404,6 +405,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -411,7 +413,7 @@ import sys
 import tarfile
 
 root, fixture = map(pathlib.Path, sys.argv[1:3])
-real_go, root_pin, shared_pin, leaf_pin = sys.argv[3:]
+real_go, root_pin, shared_pin, leaf_pin, test_mode = sys.argv[3:]
 work = fixture / "shipped"
 (work / "bin").mkdir(parents=True)
 (work / "home").mkdir()
@@ -507,8 +509,24 @@ head_pin = command([real_git, "-C", str(fixture / "root"), "rev-parse", "HEAD"])
 
 for name, executable in (("git", real_git), ("go", real_go)):
     wrapper = work / "bin" / name
-    wrapper.write_text('#!/usr/bin/env bash\nprintf \'%s %s\\n\' "' + name +
-                       '" "$*" >> "$DSR_SHIPPED_CALLS"\nexec "' + executable + '" "$@"\n')
+    wrapper.write_text(r'''#!/usr/bin/env bash
+name=${0##*/}
+printf '%s %s\n' "$name" "$*" >> "$DSR_SHIPPED_CALLS"
+interrupt() { printf 'signalling %s\n' "$name" >> "$DSR_SHIPPED_CALLS"; kill -TERM "$$"; }
+case "$name:${DSR_SHIPPED_MODE:-}" in
+    git:cancel-fetch) [[ " $* " != *' fetch '* ]] || interrupt ;;
+    git:fetch-usage)
+        if [[ " $* " == *' fetch '* ]]; then
+            printf 'git usage control\n' >> "$DSR_SHIPPED_CALLS"
+            set -- "$@" --dsr-invalid-usage-fixture
+        fi ;;
+    git:cancel-child-checkout)
+        if [[ " $* " == *'/deps/shared '* && " $* " == *' checkout '* ]]; then interrupt; fi ;;
+    go:cancel-list) [[ "$1" != list ]] || interrupt ;;
+    go:cancel-build) [[ "$1" != build ]] || interrupt ;;
+    go:build-error) [[ "$1" != build ]] || exit 1 ;;
+esac
+''' + 'exec ' + shlex.quote(executable) + ' "$@"\n')
     wrapper.chmod(0o755)
 (work / "bin/gh").write_text('#!/usr/bin/env bash\nexit 1\n')
 (work / "bin/gh").chmod(0o755)
@@ -582,6 +600,9 @@ def run(tool, label, options, mode="boundary"):
                             DSR_SHIPPED_HTTP=str(case / "http.jsonl"), DSR_SHIPPED_MODE=mode,
                             DSR_SHIPPED_REPOSITORY=policies[tool][0],
                             DSR_SHIPPED_RELEASES=str(work / f"{tool}-releases"), TMPDIR=str(case / "tmp"))
+    if test_mode == "--cancellation-only":
+        (case / "install").mkdir()
+        (case / "install" / tool).write_bytes(b"previous installation\n")
     if label == "source":
         caller, template = case / "caller", case / "template"
         initialized = command([real_git, "init", "-q", str(caller)], env=case_environment)
@@ -614,6 +635,27 @@ def run(tool, label, options, mode="boundary"):
 
 expected_graph = [{"path": "deps/shared", "repository": "example/shared", "source_commit": shared_pin},
                   {"path": "deps/shared/leaf", "repository": "example/leaf", "source_commit": leaf_pin}]
+if test_mode == "--cancellation-only":
+    for mode, expected_status in (("cancel-fetch", 5), ("fetch-usage", 8), ("cancel-child-checkout", 5), ("cancel-list", 5),
+                                  ("cancel-build", 5), ("build-error", 6)):
+        case, result, receipt = run("ntm", mode, ["--from-source", "--yes", "--version", "v1.0.0"], mode)
+        calls = (case / "calls").read_text()
+        check(f"{mode} reaches the installer caller with exit {expected_status}",
+              result.returncode == expected_status and receipt.get("status") == "error")
+        check(f"{mode} retains the previous installation without a success receipt",
+              (case / "install/ntm").read_bytes() == b"previous installation\n" and
+              not list((case / "tmp").rglob("receipt.json")))
+        marker = {"fetch-usage": "git usage control", "build-error": "go build "}.get(mode, "signalling ")
+        check(f"{mode} reached its fault without a watchdog timeout",
+              marker in calls and
+              not list((case / "tmp").rglob("*.timeout")))
+        if mode in ("cancel-fetch", "fetch-usage", "cancel-child-checkout"):
+            check(f"{mode} stops before package resolution or compilation", "go list " not in calls and "go build " not in calls)
+        if mode == "cancel-list":
+            check("interrupted package resolution stops before compilation", "go build " not in calls)
+    print(f"Shipped installer cancellation tests: {passed} passed, {failed} failed", flush=True)
+    raise SystemExit(1 if failed else 0)
+
 system = os.uname().sysname.lower()
 architecture = {"x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(os.uname().machine)
 for tool in ("bv", "ntm"):
@@ -671,7 +713,7 @@ raise SystemExit(1 if failed else 0)
 PY
 }
 
-if [[ "$TEST_MODE" == --shipped-only ]]; then
+if [[ "$TEST_MODE" == --shipped-only || "$TEST_MODE" == --cancellation-only ]]; then
     test_shipped_installers
     exit $?
 fi

@@ -181,6 +181,10 @@ _isb_run() (
         tail -n 40 "$log" >&2
         _isb_log "Command failed (exit $status); log: $log"
     fi
+    # A tool can receive a signal independently of the supervisor (for
+    # example, a compiler cancelled by its worker). Use the same installer
+    # status as a caught signal so no caller retries or reports build failure.
+    case "$status" in 130|131|141|143) return 5 ;; esac
     return "$status"
 )
 
@@ -195,6 +199,18 @@ _isb_git() (
     export GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1
     git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false "$@"
 )
+
+# Git transport and repository admission have different ordinary failure
+# codes. Preserve interruption before either boundary classifies the failure.
+_isb_acquisition_git() {
+    local refusal="$1" status
+    shift
+    _isb_git "$@" && return 0
+    status=$?
+    # Git also uses 129 for ordinary usage/configuration failures.
+    case "$status" in 130|131|141|143) return 5 ;; esac
+    return "$refusal"
+}
 
 _isb_checkout() (
     set +x
@@ -230,21 +246,22 @@ _isb_checkout() (
             -c http.extraHeader= "--config-env=http.https://github.com/$repo.git.extraHeader=DSR_INSTALLER_GIT_AUTHORIZATION"
             -c http.followRedirects=false -c http.sslVerify=true)
     fi
-    _isb_git "${git_options[@]}" init -q --template= "$dir" || return 8
+    _isb_acquisition_git 8 "${git_options[@]}" init -q --template= "$dir" || return $?
     # Compiler subprocesses (including Go's VCS stamping) invoke Git directly,
     # without this helper's -c override. Bind every acquired repository's own
     # worktree so a global core.worktree cannot select an unrelated checkout.
-    _isb_git "${git_options[@]}" -C "$dir" config --local core.worktree "$dir" || return 8
-    _isb_git ${git_options[@]+"${git_options[@]}"} -C "$dir" remote add origin "https://github.com/$repo.git" || return 8
-    _isb_git ${git_options[@]+"${git_options[@]}"} -C "$dir" fetch -q --depth=1 --no-tags --recurse-submodules=no origin "$ref" || return 8
-    local commit
-    commit=$(_isb_git ${git_options[@]+"${git_options[@]}"} -C "$dir" rev-parse --verify 'FETCH_HEAD^{commit}') || return 8
+    _isb_acquisition_git 8 "${git_options[@]}" -C "$dir" config --local core.worktree "$dir" || return $?
+    _isb_acquisition_git 8 ${git_options[@]+"${git_options[@]}"} -C "$dir" remote add origin "https://github.com/$repo.git" || return $?
+    _isb_acquisition_git 8 ${git_options[@]+"${git_options[@]}"} -C "$dir" fetch -q --depth=1 --no-tags --recurse-submodules=no origin "$ref" || return $?
+    local commit checked_out
+    commit=$(_isb_acquisition_git 8 ${git_options[@]+"${git_options[@]}"} -C "$dir" rev-parse --verify 'FETCH_HEAD^{commit}') || return $?
     [[ "$commit" =~ ^[0-9a-f]{40}$ || "$commit" =~ ^[0-9a-f]{64}$ ]] || return 8
     if [[ "$ref" =~ ^[0-9a-fA-F]{40}$ || "$ref" =~ ^[0-9a-fA-F]{64}$ ]]; then
         [[ "$commit" == "${ref,,}" ]] || return 8
     fi
-    _isb_git ${git_options[@]+"${git_options[@]}"} -C "$dir" -c advice.detachedHead=false checkout -q --detach "$commit" || return 8
-    [[ "$(_isb_git ${git_options[@]+"${git_options[@]}"} -C "$dir" rev-parse --verify 'HEAD^{commit}')" == "$commit" ]] || return 8
+    _isb_acquisition_git 8 ${git_options[@]+"${git_options[@]}"} -C "$dir" -c advice.detachedHead=false checkout -q --detach "$commit" || return $?
+    checked_out=$(_isb_acquisition_git 8 ${git_options[@]+"${git_options[@]}"} -C "$dir" rev-parse --verify 'HEAD^{commit}') || return $?
+    [[ "$checked_out" == "$commit" ]] || return 8
 )
 
 # Resolve only GitHub repository identities, never arbitrary submodule URLs.
@@ -281,10 +298,10 @@ _isb_acquire_submodules() {
     local commit entries_file="$_ISB_SOURCE_GRAPH_DIR/tree-$number" config_file="$_ISB_SOURCE_GRAPH_DIR/modules-$number"
     local -a paths=() pins=() context=(-C "$tree" -c "core.worktree=$tree")
     local -A declarations=() urls=() names_by_path=() folded_paths=()
-    commit=$(_isb_git "${context[@]}" rev-parse --verify 'HEAD^{commit}') || return 8
+    commit=$(_isb_acquisition_git 8 "${context[@]}" rev-parse --verify 'HEAD^{commit}') || return $?
     jq -nc --arg path "$prefix" --arg repo "$repo" --arg commit "$commit" \
         '{path:$path,repository:$repo,source_commit:$commit}' >> "$_ISB_SOURCE_GRAPH_DIR/repositories.jsonl" || return 1
-    _isb_git "${context[@]}" ls-tree -r -z --full-tree "$commit" > "$entries_file" || return 8
+    _isb_acquisition_git 8 "${context[@]}" ls-tree -r -z --full-tree "$commit" > "$entries_file" || return $?
     while IFS= read -r -d '' record; do
         _ISB_SOURCE_ENTRY_COUNT=$((_ISB_SOURCE_ENTRY_COUNT + 1))
         ((_ISB_SOURCE_ENTRY_COUNT <= 100000)) || { _isb_log 'Source graph exceeds 100000 tracked entries'; return 4; }
@@ -306,8 +323,8 @@ _isb_acquire_submodules() {
     # --no-includes prevents local/global files named by .gitmodules from
     # becoming dependency authority. Other fields (update, branch, ignore)
     # are never executed or used to relax commit/content verification.
-    _isb_git "${context[@]}" config --no-includes --null --file "$tree/.gitmodules" \
-        --get-regexp '^submodule\..*\.(path|url)$' > "$config_file" || return 4
+    _isb_acquisition_git 4 "${context[@]}" config --no-includes --null --file "$tree/.gitmodules" \
+        --get-regexp '^submodule\..*\.(path|url)$' > "$config_file" || return $?
     while IFS= read -r -d '' record; do
         [[ "$record" == *$'\n'* ]] || return 4
         key="${record%%$'\n'*}"; value="${record#*$'\n'}"
@@ -350,7 +367,8 @@ _isb_acquire_submodules() {
         full_path="${prefix:+$prefix/}$path"
         _isb_log "Fetching submodule $full_path at ${pins[$index]} ($child_repo)"
         _isb_checkout "$child_repo" "${pins[$index]}" "$tree/$path" || return $?
-        [[ "$(_isb_git -C "$tree/$path" -c "core.worktree=$tree/$path" rev-parse --verify 'HEAD^{commit}')" == "${pins[$index]}" ]] || return 8
+        commit=$(_isb_acquisition_git 8 -C "$tree/$path" -c "core.worktree=$tree/$path" rev-parse --verify 'HEAD^{commit}') || return $?
+        [[ "$commit" == "${pins[$index]}" ]] || return 8
         _isb_acquire_submodules "$child_repo" "$tree/$path" "$full_path" "$((depth + 1))" || return $?
     done
 }
