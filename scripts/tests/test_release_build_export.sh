@@ -69,6 +69,25 @@ run_code 'both public exports compose into one same-platform release' 0 "$ROOT/d
 assert 'aggregate retains both verified ABI contracts and both successes' jq -e --slurpfile plan "$WORK/abis.json" '
     .summary.success==2 and .required_variants==$plan[0].required_variants and
     .required_assets==$plan[0].required_assets' "$WORK/abi-consumer/bundle/release/build-manifest.json"
+run_code 'independently exported plans execute without editing their JSON' 0 "$ROOT/dsr" --json release build-plan \
+    --plan "$WORK/musl/plan.json" --add-plan "$WORK/gnu/plan.json" --output-dir "$WORK/joined"
+assert 'composed plan is identical to the reviewed hand-written matrix' cmp -s \
+    "$WORK/abi-consumer/plan.json" "$WORK/joined/plan.json"
+run_code 'reversed input order resumes the same completed release' 0 "$ROOT/dsr" --json release build-plan \
+    --plan "$WORK/gnu/plan.json" --add-plan "$WORK/musl/plan.json" --output-dir "$WORK/joined"
+assert 'verified jobs each retain a single attempt' jq -e 'all(.jobs[]; (.attempts|length)==1)' "$WORK/joined/state.json"
+
+jq '.source_sha=("b"*40)' "$WORK/gnu/plan.json" > "$WORK/other-source.json"
+run_code 'mixed source commits are refused before creating output' 4 "$ROOT/dsr" --json release build-plan \
+    --plan "$WORK/musl/plan.json" --add-plan "$WORK/other-source.json" --output-dir "$WORK/unbound"
+jq '.builds[0].id="different-job"' "$WORK/gnu/plan.json" > "$WORK/other-job.json"
+run_code 'duplicate compiler ownership is refused with distinct job IDs' 4 "$ROOT/dsr" --json release build-plan \
+    --plan "$WORK/gnu/plan.json" --add-plan "$WORK/other-job.json" --output-dir "$WORK/unbound"
+jq 'del(.required_assets)' "$WORK/gnu/plan.json" > "$WORK/no-asset-contract.json"
+run_code 'merging cannot silently discard an asset contract' 4 "$ROOT/dsr" --json release build-plan \
+    --plan "$WORK/musl/plan.json" --add-plan "$WORK/no-asset-contract.json" --output-dir "$WORK/unbound"
+assert 'incompatible inputs have no execution state' test ! -e "$WORK/unbound"
+
 jq '.required_variants[0].target_triple="aarch64-unknown-linux-gnu"' "$WORK/gnu/manifest.json" > "$WORK/wrong-abi.json"
 run_code 'explicit compiler requirements cannot be replaced by inferred ones' 4 "$ROOT/dsr" --json release export-build \
     --repo owner/tool --id gnu --manifest "$WORK/wrong-abi.json" --artifacts "$WORK/gnu/artifacts" --output "$WORK/wrong.zip"

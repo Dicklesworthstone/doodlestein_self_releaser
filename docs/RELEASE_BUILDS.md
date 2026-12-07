@@ -43,10 +43,22 @@ absolute ZIP path, and run `dsr release build-plan --plan linux-plan.json
 --output-dir /srv/builds/release`. Exports retain the producer's explicit asset
 and variant contracts. When native or pinned xwin receipts identify the exact
 compiler target of every platform payload, each exported job includes its
-`variants`, and the plan includes `required_variants`. To combine separate GNU
-and musl jobs for one Linux platform, combine their `builds` and
-`required_variants` entries. List the routing platform once in `required_targets`.
-If the combined plan uses `required_assets`, include every job's expected assets.
+`variants`, and the plan includes `required_variants`. To assemble independent
+GNU and musl exports, set each archive path on the receiver and pass both plans
+to the coordinator.
+
+```bash
+dsr release build-plan --plan "$PWD/gnu-plan.json" --add-plan "$PWD/musl-plan.json" \
+    --output-dir /srv/builds/release
+```
+
+Repeat `--add-plan` for other producers. Inputs must agree on the repository,
+tool, tag, source commit and whether they declare asset and compiler contracts.
+Job IDs must be unique. Jobs sharing a routing platform must select distinct
+compiler variants. Each public asset name, including a shared asset, must have
+one owner across the combined release. Use `--dry-run` to inspect
+the full plan before building. Reordering the input files preserves the plan
+digest, so retries can reuse verified jobs.
 
 ```json
 {

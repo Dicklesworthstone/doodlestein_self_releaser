@@ -342,6 +342,29 @@ def validate(value):
     value["builds"].sort(key=lambda j: j["id"])
     return value
 
+def read_plans(primary, additions):
+    require(len(additions) < 32, "expected at most 32 build plans", 4)
+    plan = validate(load(path(primary)))
+    if not additions:
+        return plan
+    for filename in additions:
+        part = validate(load(path(filename)))
+        for field in ("repo", "tool", "tag", "source_sha"):
+            require(part[field] == plan[field], "build plans disagree on " + field, 4)
+        for field in ("required_assets", "required_variants"):
+            require((field in part) == (field in plan),
+                    "all build plans must agree on whether to declare " + field, 4)
+        plan["builds"].extend(part["builds"])
+        plan["required_targets"] = sorted(set(plan["required_targets"]) | set(part["required_targets"]))
+        if "required_variants" in plan:
+            plan["required_variants"].extend(part["required_variants"])
+        if "required_assets" in plan:
+            plan["required_assets"].extend(part["required_assets"])
+        # Enforce the same cross-job matrix, naming and size limits as a
+        # hand-written plan. No work may start before every input is admitted.
+        validate(plan)
+    return plan
+
 module = Path(sys.argv[1])
 options = sys.argv[2:]
 public_cli = options[:1] == ["_cli"] and len(options) >= 3
@@ -1243,19 +1266,22 @@ try:
     parser = Parser(prog="dsr release build-plan" if public_cli else None, allow_abbrev=not public_cli,
                     description="Run pinned DSR/xwin/import jobs, resume verified builds, and assemble a local release bundle.")
     parser.add_argument("--plan", required=True)
+    parser.add_argument("--add-plan", action="append", default=[], metavar="FILE",
+                        help="merge another reviewed plan for the same release (repeatable)")
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--admission-timeout", type=int, default=900)
     parser.add_argument("--dry-run", "-n", action="store_true")
     # argparse otherwise accepts repeated flags and silently keeps the last one.
     flags = [a.split("=", 1)[0] for a in options if a.startswith("--")]
-    require(len(flags) == len(set(flags)), "repeated build-plan option", 4)
+    single_flags = [flag for flag in flags if flag != "--add-plan"]
+    require(len(single_flags) == len(set(single_flags)), "repeated build-plan option", 4)
     args = parser.parse_args(options)
     require(integer(args.jobs, 1, 32), "jobs must be 1..32", 4)
     require(integer(args.admission_timeout, 1, 86400), "admission-timeout must be 1..86400 seconds", 4)
     root = path(args.output_dir)
     plain(root)
-    plan = validate(load(path(args.plan)))
+    plan = read_plans(args.plan, args.add_plan)
     selector_state_dir = selector_directory() if any(job["driver"] == "dsr" for job in plan["builds"]) else None
     plan_hash = hashlib.sha256(canonical(plan)).hexdigest()
     require(os.environ.get("DRY_RUN", "false") in ("true", "false"), "invalid DRY_RUN", 4)
