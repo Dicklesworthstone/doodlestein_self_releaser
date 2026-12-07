@@ -18,7 +18,8 @@ including case-only collisions, are rejected.
 
 Create one JSON document with absolute local input paths. Each `targets` array
 describes the exact targets in that input manifest; a native build manifest
-may cover more than one target. The arrays must partition `required_targets`.
+may cover more than one target. In a platform-only plan, the arrays must
+partition `required_targets`.
 
 ```json
 {
@@ -88,12 +89,12 @@ The musl entry similarly selects `x86_64-unknown-linux-musl`. These are plan
 fragments, not complete plans: both entries still require their original
 `manifest`, `manifest_sha256` and `artifacts_dir`. ARM64 uses the same shape
 with `linux/arm64` and the corresponding `aarch64-unknown-linux-*` triples.
-A shard can include several variants or platforms. The complete input variant
-arrays must partition `required_variants` exactly, without overlaps or missing
-pairs; every platform array must agree with its variants. Empty, malformed,
+A shard can include several variants or platforms. Every required variant must
+be covered. Multiple producers for the same variant must each declare their
+asset names. Every platform array must agree with its variants. Empty, malformed,
 duplicate and mixed implicit/explicit selections fail before collection.
 
-This mode requires exactly one original compiled build environment per selected
+Each producer in this mode needs exactly one original compiled build environment per selected
 `(target, target_triple)` pair and exact artifact coverage of those pairs.
 Native jobs retain `method: native`. A pinned xwin producer retains
 `method: pinned-cargo-xwin`, with matching target fields in its environment,
@@ -392,10 +393,10 @@ selections. Unsigned local evidence is not signed provenance. Existing strict
 build admission and finalizer signature policies are not weakened or bypassed.
 
 Build shards must already pass DSR's complete successful-manifest profile.
-Explicit debug/nonpublishable results are not accepted. The collector does not
-merge same-platform shards without an explicit native variant partition,
-additional-target metadata assets, or incompatible sibling dependency graphs. Partial compiler execution
-and native-host scheduling/resume remain responsibilities of the build runner.
+A collector rejects debug builds and incompatible sibling dependency graphs.
+Producers sharing a platform must declare their compiler variants or their
+asset ownership. The build runner handles partial compilation and native-host
+scheduling and resume.
 
 Storage is trusted, private local filesystem state. Atomic renames and flock
 coordinate cooperating collectors; they are not an adversarial filesystem

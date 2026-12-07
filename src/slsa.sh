@@ -447,7 +447,7 @@ _slsa_manifest_statement() {
         # additional successful builds from filenames or summary counts.
         (.build_environments // []) as $environments |
         .source as $source |
-        (.bundle_evidence.asset_partitioned == true) as $named |
+        ((.bundle_evidence | type)=="object" and .bundle_evidence.asset_partitioned==true) as $named |
         if has("build_environments") and (.build_environments | type != "array" or
             (all(.[]; type == "object" and (.target | target) and
                 (.target_triple | optional_triple) and
@@ -498,6 +498,23 @@ _slsa_manifest_statement() {
                 error("build environment differs from artifact variant")
             else [{target:$platform}] end
         ) | add | sort_by(.target,.target_triple));
+        def packaged_components_match($all; $owners):
+            .packaging_evidence as $p | $p.component_inputs as $inputs |
+            ($all|INDEX(.name)) as $outputs |
+            def sources: if has("source") then [.source] else [.members[]?.source] end;
+            ($inputs|type=="object" and all(to_entries[];
+                (.key|name) and (.value|type=="array" and length==(unique|length) and
+                    all(.[]; type=="string" and $owners[.]!=null)))) and
+            ($p.recipe.artifacts|type=="array" and length>0) and
+            ([$p.recipe.artifacts[]|sources[]]|unique)==($inputs|keys) and
+            ([$p.recipe.artifacts[]|.name,.aliases[]]|sort)==($outputs|keys) and
+            all($p.recipe.artifacts[]; . as $item |
+                ([sources[]|$inputs[.][]]|unique) as $expected |
+                all((.name,.aliases[]); $outputs[.] as $out |
+                    $out.component_assets==$expected and
+                    $out.sha256==$outputs[$item.name].sha256 and $out.size_bytes==$outputs[$item.name].size_bytes and
+                    $out.target==$item.target and $out.target_triple==$item.target_triple and
+                    $out.archive_format==$item.archive_format));
         (if $named then
             .component_builds as $components |
             .artifacts as $all |
@@ -516,6 +533,15 @@ _slsa_manifest_statement() {
                     any(.[]; . as $id | all($components[]; .id!=$id))) or
                 any($environments[]; . as $e | all($components[]; .id!=$e.component_id or (.targets|index($e.target))==null))
             then error("invalid component build or asset ownership") else . end |
+            ([$components[] | .id as $id | .asset_names[] | {key:.,value:$id}] | from_entries) as $owners |
+            if $packaged then
+                if (packaged_components_match($all; $owners)|not) or any($all[]; . as $a | .component_assets | type!="array" or
+                        length!=(unique|length) or any(.[]; type!="string" or ($owners[.]==null)) or
+                        (map($owners[.])|unique)!=($a.component_ids|sort)) or
+                    ([$all[].component_assets[]]|unique)!=($owners|keys)
+                then error("packaged assets differ from their producing components") else . end
+            elif any($all[]; has("component_assets")) then error("unexpected packaged component attribution")
+            else . end |
             [$components[] | . as $c |
                 [$all[]|select(.component_ids|index($c.id)!=null)] as $owned |
                 ($owned|map(select(.target!="additional"))) as $payloads |

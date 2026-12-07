@@ -19,9 +19,11 @@ _rf_build_plan_selection_matches() {
         all(["required_assets","required_variants"][]; . as $key |
             (($actual|has($key))==($p|has($key))) and
             (if $p|has($key) then $actual[$key]==$p[$key] else true end)) and
-        ($actual.builds|map({id,targets} + (if has("executable_assets") then {executable_assets} else {} end) +
+        ($actual.builds|map({id,targets} + (if has("asset_names") then {asset_names} else {} end) +
+            (if has("executable_assets") then {executable_assets} else {} end) +
             (if has("variants") then {variants:.variants} else {} end)))==
-        ($p.builds|map({id,targets} + (if has("executable_assets") then {executable_assets} else {} end) +
+        ($p.builds|map({id,targets} + (if has("asset_names") then {asset_names} else {} end) +
+            (if has("executable_assets") then {executable_assets} else {} end) +
             (if has("variants") then {variants:.variants} else {} end))))
     ' <<< "$2" >/dev/null || {
         _rf_log 'Completed build set differs from the reviewed execution selection'; return 7;

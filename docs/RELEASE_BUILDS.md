@@ -14,11 +14,10 @@ Three drivers are supported:
   Cargo metadata, committed source, optional siblings, and PE admission gates.
 - `import`: accept an already-produced manifest selected by its explicit SHA-256.
 
-All jobs must partition the exact `required_targets` matrix. No target can be
-omitted, repeated across jobs, or added by a successful producer. Tool, version,
-source SHA, sibling dependencies, artifact names, sizes and hashes still pass
-the existing collector's admission rules. The coordinator does not substitute
-its own weaker successful-build profile.
+Together the jobs must cover the exact `required_targets` matrix. Jobs can
+share a platform by selecting distinct compiler variants or by assigning
+each job its own release assets. The collector verifies the tool, version,
+source commit, sibling dependencies, filenames, sizes and hashes.
 
 ## Import a build delivered by another host
 
@@ -60,11 +59,21 @@ dsr release build-plan --plan "$PWD/gnu-plan.json" --add-plan "$PWD/musl-plan.js
 
 Repeat `--add-plan` for other producers. Inputs must agree on the repository,
 tool, tag, source commit and whether they declare asset and compiler contracts.
-Job IDs must be unique. Jobs sharing a routing platform must select distinct
-compiler variants. Each public asset name, including a shared asset, must have
+Job IDs must be unique. Jobs sharing a compiler variant must declare their
+asset ownership. Each public asset name, including a shared asset, must have
 one owner across the combined release. Use `--dry-run` to inspect
 the full plan before building. Reordering the input files preserves the plan
 digest, so retries can reuse verified jobs.
+
+For separate jobs building binaries for the **same compiler target**, add
+`--component` to each producer's `release export-build` command. For example,
+give three producers `--id client`, `--id daemon` and `--id worker` and export
+the manifest and files produced by each. The exporter records that job's exact
+asset names and builds the release asset contract from the verified manifest.
+Combine the three plans with `--add-plan`. Each required filename must belong
+to one job. The coordinator checks the assignment during import and recovery,
+and the finalizer keeps the same ownership when selecting the completed set.
+Both local ZIP and GitHub Actions exports support `--component`.
 
 ```json
 {

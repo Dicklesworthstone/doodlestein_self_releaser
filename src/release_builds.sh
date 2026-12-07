@@ -239,6 +239,9 @@ def validate(value, plan_dir=None):
                         for a in value["required_assets"] if "target_triple" in a),
                     "required asset compiler is outside the selected variant matrix", 4)
     require(isinstance(value["builds"], list) and 1 <= len(value["builds"]) <= 32, "expected 1..32 build jobs", 4)
+    named = any(isinstance(job, dict) and "asset_names" in job for job in value["builds"])
+    assets_by_name = {a["name"]: a for a in value.get("required_assets", [])}
+    owners = []
     ids, matrix, compiler_matrix = [], [], []
     for job in value["builds"]:
         require(isinstance(job, dict) and {"id", "driver", "targets"} <= set(job) and name(job["id"]), "invalid job identity", 4)
@@ -251,6 +254,19 @@ def validate(value, plan_dir=None):
             base.add("variants")
         else:
             require("variants" not in job, "job variants require required_variants", 4)
+        if named:
+            names = job.get("asset_names")
+            require(isinstance(names, list) and 0 < len(names) <= 256 and
+                    all(isinstance(n, str) and n in assets_by_name for n in names),
+                    "every component must select names from required_assets", 4)
+            job_assets = [assets_by_name[n] for n in names]
+            require(sorted({a["target"] for a in job_assets if a["target"] != "additional"}) == job["targets"] and
+                    all({"target": a["target"], "target_triple": a["target_triple"]} in job["variants"]
+                        for a in job_assets if explicit_variants and "target_triple" in a),
+                    "component assets disagree with job targets or compiler selection", 4)
+            job["asset_names"] = sorted(names)
+            owners.extend(names)
+            base.add("asset_names")
         kind = job["driver"]
         if kind == "dsr":
             require({"config_dir", "config_files"} <= set(job) and set(job) <= base | {"config_dir", "config_files", "jobs", "resume"}, "invalid native job", 4)
@@ -307,7 +323,8 @@ def validate(value, plan_dir=None):
                 require(len(binaries) == 1 and name(job["asset_name"]) and job["asset_name"].endswith(suffix),
                         "asset_name must match the single selected output kind", 4)
             if "required_assets" in value:
-                expected_assets = [a for a in value["required_assets"] if a["target"] == job["targets"][0]]
+                expected_assets = ([assets_by_name[n] for n in job["asset_names"]] if named else
+                                   [a for a in value["required_assets"] if a["target"] == job["targets"][0]])
                 if explicit_variants and sum(v["target"] == job["targets"][0] for v in value["required_variants"]) > 1:
                     require(all("target_triple" in a for a in expected_assets),
                             "required assets on a shared xwin platform must identify their compiler", 4)
@@ -354,6 +371,11 @@ def validate(value, plan_dir=None):
         job["targets"] = targets(job["targets"])
         ids.append(job["id"].casefold()); matrix += job["targets"]
     require(len(set(ids)) == len(ids), "duplicate build job identity", 4)
+    if named:
+        require(sorted(owners) == sorted(assets_by_name), "assign each required asset to exactly one job", 4)
+        matrix = sorted(set(matrix))
+        compiler_matrix = [{"target": t, "target_triple": v} for t, v in
+                           sorted({(v["target"], v["target_triple"]) for v in compiler_matrix})]
     if explicit_variants:
         require(sorted(compiler_matrix, key=lambda v: (v["target"], v["target_triple"])) == value["required_variants"],
                 "jobs must partition the entire required compiler matrix", 4)
@@ -384,7 +406,9 @@ def read_plans(primary, additions):
         plan["builds"].extend(part["builds"])
         plan["required_targets"] = sorted(set(plan["required_targets"]) | set(part["required_targets"]))
         if "required_variants" in plan:
-            plan["required_variants"].extend(part["required_variants"])
+            for variant in part["required_variants"]:
+                if variant not in plan["required_variants"]:
+                    plan["required_variants"].append(variant)
         if "required_assets" in plan:
             plan["required_assets"].extend(part["required_assets"])
         # Enforce the same cross-job matrix, naming and size limits as a
@@ -556,6 +580,8 @@ def selected(job, manifest, artifacts, pin=None):
              "manifest_sha256": pin or digest(manifest), "artifacts_dir": str(artifacts)}
     if "variants" in job:
         entry["variants"] = job["variants"]
+    if "asset_names" in job:
+        entry["asset_names"] = job["asset_names"]
     if "executable_assets" in job:
         entry["executable_assets"] = job["executable_assets"]
     return entry
@@ -1446,6 +1472,8 @@ try:
                 require(entry["manifest_sha256"] == job["manifest_sha256"], "completed import differs from the plan pin", 2)
             require(("variants" in entry) == ("variants" in job) and entry.get("variants") == job.get("variants"),
                     "completed build compiler selection changed", 2)
+            require(("asset_names" in entry) == ("asset_names" in job) and entry.get("asset_names") == job.get("asset_names"),
+                    "completed build asset ownership changed", 2)
             require(("executable_assets" in entry) == ("executable_assets" in job) and
                     entry.get("executable_assets") == job.get("executable_assets"),
                     "completed build executable selection changed", 2)

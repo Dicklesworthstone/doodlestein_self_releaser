@@ -29,7 +29,7 @@ run_code 'ordinary provenance retains each independent component' 0 _slsa_manife
     "$release/build-manifest.json" owner/tool dsr:test
 assert 'provenance binds all three subjects and component tasks' jq -e '
     (.subject|length)==3 and (.dsr_evidence.build_tasks|map(.component_id))==["client","daemon","worker"]' "$WORK/result.json"
-for edit in 'del(.builds[1].asset_names)' '.builds[1].asset_names=["client"]' 'del(.required_assets)' '.builds[0].asset_names=[]'; do
+for edit in 'del(.builds[1].asset_names)' '.builds[1].asset_names=["client"]' 'del(.required_assets)' '.builds[0].asset_names=[]' '.builds[1].id="CLIENT"'; do
     jq "$edit" "$WORK/set.json" > "$WORK/invalid.json" || exit 1
     run_code "reject incomplete or ambiguous ownership before collection ($edit)" 4 collect "$WORK/invalid.json" "$WORK/rejected"
     assert 'invalid plan creates no collection' test ! -e "$WORK/rejected"
@@ -43,8 +43,48 @@ run_code 'package all independent binaries into a single release archive' 0 bash
     --recipe "$WORK/recipe.json" --manifest "$release/build-manifest.json" --manifest-sha256 "$(_slsa_sha256 "$release/build-manifest.json")" \
     --artifacts-dir "$release/artifacts" --output-dir "$WORK/packaged" --repo owner/tool --tag v1.2.3 --sha "$SOURCE_SHA"
 assert 'both archive names retain all three component owners' jq -e '
-    (.artifacts|length)==2 and all(.artifacts[];.component_ids==["client","daemon","worker"])' "$WORK/packaged/release/build-manifest.json"
+    (.artifacts|length)==2 and all(.artifacts[];.component_ids==["client","daemon","worker"] and
+        .component_assets==["client","daemon","worker"])' "$WORK/packaged/release/build-manifest.json"
+jq '.artifacts[0].component_ids=["client"]' "$WORK/packaged/release/build-manifest.json" > "$WORK/false-owner.json"
+run_code 'an archive alias cannot claim a different producer for its original members' 4 \
+    _slsa_manifest_statement "$WORK/false-owner.json" owner/tool dsr:test
+jq '.artifacts[0]+={component_assets:["client"],component_ids:["client"]}' "$WORK/packaged/release/build-manifest.json" > "$WORK/false-members.json"
+run_code 'the full source map binds every archive alias to the same original members' 4 \
+    _slsa_manifest_statement "$WORK/false-members.json" owner/tool dsr:test
 assert 'archive contains the original worker' bash -c 'tar -xOzf "$1" bin/worker | cmp - "$2"' \
     _ "$WORK/packaged/release/artifacts/tools.tar.gz" "$WORK/worker/artifacts/worker"
+
+for id in client daemon worker; do
+    dir="$WORK/$id"
+    run_code "export the $id component with its original manifest" 0 "$ROOT/dsr" --json release export-build \
+        --repo owner/tool --id "$id" --component --manifest "$dir/manifest.json" --artifacts "$dir/artifacts" --output "$dir/build.zip" --portable
+    jq -e '.details.plan' "$WORK/result.json" > "$dir/plan.json" || exit 1
+    assert "$id export pins its exact producer inventory and ABI" jq -e --arg id "$id" '
+        .builds[0].asset_names==[$id] and .required_assets==[{name:$id,target:"linux/amd64",
+        archive_format:"binary",target_triple:"x86_64-unknown-linux-musl"}]' "$dir/plan.json"
+done
+plans=(--plan "$WORK/client/plan.json" --add-plan "$WORK/daemon/plan.json" --add-plan "$WORK/worker/plan.json")
+run_code 'stage one owner without starting the other producers' 0 "$ROOT/dsr" --json release build-plan \
+    "${plans[@]}" --output-dir "$WORK/run" --only-job client
+mv "$WORK/client/build.zip" "$WORK/client/offline.zip" || exit 1
+run_code 'assemble the remaining owners while the first producer is offline' 0 "$ROOT/dsr" --json release build-plan \
+    "${plans[@]}" --output-dir "$WORK/run"
+assert 'joined plan and completed set retain ownership and one shared compiler variant' jq -e \
+    '.builds|map(.asset_names)==[["client"],["daemon"],["worker"]]' "$WORK/run/build-set.json"
+assert 'joined independent ZIPs produced every owned binary' cmp "$WORK/run/bundle/release/artifacts/daemon" "$WORK/daemon/artifacts/daemon"
+cp "$WORK/run/state.json" "$WORK/saved-state.json" || exit 1
+jq 'del(.jobs.client.complete.asset_names)' "$WORK/saved-state.json" > "$WORK/run/state.json" || exit 1
+run_code 'resume rejects a checkpoint stripped of the original assignment' 2 "$ROOT/dsr" --json release build-plan \
+    "${plans[@]}" --output-dir "$WORK/run"
+cp "$WORK/saved-state.json" "$WORK/run/state.json" || exit 1
+if command -v minisign >/dev/null; then
+    minisign -G -W -s "$WORK/secret" -p "$WORK/public" >/dev/null || exit 1
+    run_code 'sign the complete component matrix through the public finalizer' 0 "$ROOT/dsr" --json release finalize \
+        --build-plan "$WORK/client/plan.json" --add-plan "$WORK/daemon/plan.json" --add-plan "$WORK/worker/plan.json" \
+        --build-dir "$WORK/run" --prepare-signatures-only --integrity-dir "$WORK/proofs" --public-key "$WORK/public" \
+        --secret-key "$WORK/secret" --require-provenance --provenance-builder dsr:component-test
+    assert 'the signed receipt binds component provenance' jq -e '.details.status=="prepared" and
+        .details.provenance_documents.signature.size>0' "$WORK/result.json"
+fi
 printf 'Component build sets: %s passed, %s failed\n' "$PASS" "$FAIL"
 ((FAIL == 0))

@@ -534,19 +534,23 @@ def derived_manifest(source, base):
                                 signed=False, signature_file="", build_purpose="release", publishable=True)
                            for a in expected_assets]
     result["required_assets"] = expected_assets
-    if isinstance(source.get("bundle_evidence"), dict) and source["bundle_evidence"].get("asset_partitioned") is True:
-        owners = {a["name"]: a["component_ids"] for a in source["artifacts"]}
-        output_owners = {}
-        for item in selected["artifacts"]:
-            inputs = [item["source"]] if "source" in item else [m["source"] for m in item.get("members", [])]
-            components = sorted({owner for name in inputs for owner in owners[name]})
-            for name in [item["name"], *item["aliases"]]:
-                output_owners[name] = components
-        for asset in result["artifacts"]:
-            asset["component_ids"] = output_owners[asset["name"]]
     result["packaging_evidence"] = dict(kind="manifest-bound-packaging", schema_version=1,
         source_manifest_sha256=args.manifest_sha256, recipe_sha256=recipe_hash, recipe=selected,
         source_executable_bits={a["name"]: bits(base / "source/artifacts" / a["name"]) for a in source["artifacts"]})
+    if isinstance(source.get("bundle_evidence"), dict) and source["bundle_evidence"].get("asset_partitioned") is True:
+        source_assets = {a["name"]: a.get("component_assets", [a["name"]]) for a in source["artifacts"]}
+        result["packaging_evidence"]["component_inputs"] = source_assets
+        owners = {name: c["id"] for c in source["component_builds"] for name in c["asset_names"]}
+        contributions = {}
+        for item in selected["artifacts"]:
+            inputs = [item["source"]] if "source" in item else [m["source"] for m in item.get("members", [])]
+            originals = sorted({original for name in inputs for original in source_assets[name]})
+            for name in [item["name"], *item["aliases"]]:
+                contributions[name] = originals
+        for asset in result["artifacts"]:
+            originals = contributions[asset["name"]]
+            asset["component_assets"] = originals
+            asset["component_ids"] = sorted({owners[name] for name in originals})
     if source_files:
         result["packaging_evidence"]["source_companions"] = companion_proof(base)
     return result

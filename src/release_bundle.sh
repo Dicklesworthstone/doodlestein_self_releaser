@@ -72,7 +72,7 @@ _rb_plan() {
                     all(.[];name) and (map(ascii_downcase)|unique|length)==length) else true end) and
                 (.id|name) and (.manifest|path) and (.artifacts_dir|path) and
                 (.manifest_sha256|hash) and (.targets|targets))) and
-            ((.builds|map(.id)|unique|length)==(.builds|length)) and
+            ((.builds|map(.id|ascii_downcase)|unique|length)==(.builds|length)) and
             (if named then ownership else true end) and
             (if has("required_variants") then
                 (.required_variants|variants) and
@@ -465,7 +465,7 @@ release_export_build() (
     set -o pipefail
     umask 077
     local repo='' id='' manifest='' artifacts='' output='' dry=${DRY_RUN:-false} portable=false detached=false
-    local work parent hash size archive_hash entry rc=0 opt locator run_id='' artifact_id='' artifact_digest=''
+    local work parent hash size archive_hash entry rc=0 opt locator run_id='' artifact_id='' artifact_digest='' component=false
     local -A seen=()
     while (($#)); do
         case "$1" in
@@ -483,6 +483,7 @@ release_export_build() (
                 shift 2 ;;
             --portable) portable=true; shift ;;
             --detached-manifest) detached=true; shift ;;
+            --component) component=true; shift ;;
             -n|--dry-run) dry=true; shift ;;
             *) _rb_log "Unknown export option: $1"; return 4 ;;
         esac
@@ -514,7 +515,7 @@ release_export_build() (
     work=$(mktemp -d "$parent/.dsr-export.XXXXXXXX") || return 1
     trap 'rm -rf -- "$work"' EXIT
     trap 'exit 5' HUP INT TERM
-    jq -ces --arg repo "$repo" --arg id "$id" --arg manifest "$manifest" --arg dir "$artifacts" --arg pin "$hash" '
+    jq -ces --arg repo "$repo" --arg id "$id" --arg manifest "$manifest" --arg dir "$artifacts" --arg pin "$hash" --argjson component "$component" '
         # Only independently identified compiler jobs can partition a routing
         # platform. A generic act job can deliver several ABIs in one run.
         def compiler_variants:
@@ -531,6 +532,11 @@ release_export_build() (
         {schema_version:1,repo:$repo,tool,tag:("v"+(.version|ltrimstr("v"))),source_sha:.source.git_sha,
          required_targets:$targets,builds:[{id:$id,manifest:$manifest,manifest_sha256:$pin,artifacts_dir:$dir,targets:$targets}]} |
         if $producer|has("required_assets") then .required_assets=$producer.required_assets else . end |
+        if $component then
+            .builds[0].asset_names=($producer.artifacts|map(.name)|sort) |
+            .required_assets //= ($producer.artifacts|map({name,target,archive_format} +
+                (if .target_triple!=null then {target_triple} else {} end)))
+        else . end |
         if ($producer|has("required_variants")) or $variants!=null
         then .required_variants=$variants | .builds[0].variants=$variants else . end
     ' "$manifest" > "$work/request.json" || return 7
