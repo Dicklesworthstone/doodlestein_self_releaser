@@ -477,6 +477,48 @@ GIT
         fi
     done
 
+    # Move the real checkout directly after Git returns the admitted tag
+    # commit. A pre-existing output makes even a regressed build stop locally.
+    local next_sha preserved="$TEST_TMPDIR/preserved-output"
+    printf 'replacement build input\n' > "$selected/input"
+    git -C "$selected" -c user.name=Test -c user.email=test@example.invalid commit -qam replacement &&
+        next_sha=$(git -C "$selected" rev-parse HEAD) &&
+        git -C "$selected" reset -q --hard "$selected_sha" || {
+            fail "prepare alternate source checkout"
+            harness_teardown
+            return
+        }
+    mkdir -p "$TEST_TMPDIR/moving-git" "$preserved"
+    printf 'retained\n' > "$preserved/sentinel"
+    cat > "$TEST_TMPDIR/moving-git/git" <<'GIT'
+#!/usr/bin/env bash
+if [[ "${!#}" == "${TAG_OBJECT}^{commit}" && ! -e "$MOVE_MARKER" ]]; then
+    "$REAL_GIT" "$@" || exit $?
+    "$REAL_GIT" -C "$MOVE_REPO" reset -q --hard "$MOVE_SHA" || exit $?
+    : > "$MOVE_MARKER"
+    exit 0
+fi
+exec "$REAL_GIT" "$@"
+GIT
+    chmod +x "$TEST_TMPDIR/moving-git/git"
+    exec_run env "PATH=$TEST_TMPDIR/moving-git:$PATH" "REAL_GIT=$real_git" "TAG_OBJECT=$selected_sha" \
+        "MOVE_SHA=$next_sha" "MOVE_REPO=$selected" "MOVE_MARKER=$TEST_TMPDIR/moved" \
+        "$DSR_CMD" --json build checkout-tool --version 1.0.0 --no-sync --output-dir "$preserved"
+    if [[ "$(exec_status)" == 4 && -f "$TEST_TMPDIR/moved" && -f "$preserved/sentinel" &&
+          ! -e "$preserved/.dsr-build-purpose.json" ]] && exec_stdout |
+        jq -e --arg expected "$selected_sha" --arg actual "$next_sha" \
+            '.details.expected_sha == $expected and .details.head_sha == $actual' >/dev/null; then
+        pass "live build keeps the admitted tag commit when the checkout moves before reservation"
+    else
+        fail "live build accepted a replacement checkout or lost its source evidence"
+        exec_stderr
+    fi
+    git -C "$selected" reset -q --hard "$selected_sha" || {
+        fail "restore checkout after source drift"
+        harness_teardown
+        return
+    }
+
     git -C "$selected" -c user.name=Test -c user.email=test@example.invalid commit -qm advance --allow-empty
     advanced_sha=$(git -C "$selected" rev-parse HEAD)
     # Git resolves refs/<name> before refs/tags/<name> for an unqualified

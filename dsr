@@ -4836,6 +4836,11 @@ EOF
             fi
             return 4
         fi
+        if [[ -n "$build_source_sha" && "$ordinary_tag_sha" != "$build_source_sha" ]]; then
+            log_error "Release tag $tag differs from the previously verified build plan commit"
+            return 4
+        fi
+        build_source_sha="$ordinary_tag_sha"
     fi
 
     # Set output directory default (tool-version)
@@ -5018,7 +5023,7 @@ EOF
             return 4
         fi
         if [[ ! "$resume_sha" =~ ^[0-9a-f]{40}$ || "$current_sha" != "$resume_sha" || \
-              ( -n "$plan_source_sha" && "$resume_sha" != "$plan_source_sha" ) || \
+              ( -n "$build_source_sha" && "$resume_sha" != "$build_source_sha" ) || \
               -z "$resume_output" || "$resume_output" != "$output_dir" ]]; then
             log_error "Resume state source commit or output directory does not match this build"
             return 4
@@ -5240,6 +5245,24 @@ EOF
     # output directories, and retain it through the final publication commit.
     # The orchestrator inherits this ownership instead of releasing it when
     # compilation finishes while collection and packaging are still running.
+    if ! $sync_only; then
+        local reservation_sha
+        reservation_sha=$(git -C "$local_path" rev-parse --verify 'HEAD^{commit}' 2>/dev/null) || {
+            _dsr_build_tag_read_error "Could not verify the checkout before reserving build output" "$?"
+            return $?
+        }
+        if [[ -n "$build_source_sha" && "$reservation_sha" != "$build_source_sha" ]]; then
+            log_error "Checkout changed after release source admission (expected $build_source_sha, found $reservation_sha)"
+            if $JSON_MODE; then
+                json_envelope "build" "error" 4 "$(jq -nc --arg tool "$tool_name" --arg version "$tag" \
+                    --arg expected "$build_source_sha" --arg head "$reservation_sha" \
+                    '{tool:$tool,version:$version,error:"Checkout changed after release source admission",
+                      expected_sha:$expected,head_sha:$head}')"
+            fi
+            return 4
+        fi
+        build_source_sha="$reservation_sha"
+    fi
     if ! command -v build_state_init &>/dev/null || ! build_state_init; then
         log_error "Build state initialization failed"
         return 4
@@ -5251,9 +5274,6 @@ EOF
             build_run_id=$(_act_generate_uuid) || return 4
         fi
         _act_is_uuid "$build_run_id" || return 4
-        if [[ -z "$build_source_sha" ]]; then
-            build_source_sha=$(git -C "$local_path" rev-parse --verify HEAD 2>/dev/null) || return 4
-        fi
         [[ "$build_source_sha" =~ ^[0-9a-f]{40}$ ]] || return 4
         if [[ "${DSR_BUILD_LOCK_HELD_BY_CALLER:-0}" != 1 ]]; then
             local build_lock_exit=0
@@ -5536,7 +5556,7 @@ EOF
                 fi
                 if [[ "$staged_git_sha" != "$build_source_sha" ]] || \
                    { $resume && [[ "$staged_git_ref" != "$build_source_ref" ]]; }; then
-                    log_error "Source Git identity changed while preparing the resumed build"
+                    log_error "Source Git identity changed while preparing the build"
                     return 4
                 fi
                 build_source_sha="$staged_git_sha"
