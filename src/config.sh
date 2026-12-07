@@ -1935,11 +1935,14 @@ config_get_release_contract_json() {
 # public manifest projection below deliberately omits machine-local paths.
 _config_canonicalize_release_source_dependency_checkouts_json() {
     local raw_json="$1"
+    local projection="${2:-checkouts}"
+
+    [[ "$projection" == checkouts || "$projection" == acquisition ]] || return 4
 
     [[ "$raw_json" == "null" ]] && raw_json="[]"
 
     local canonical
-    if ! canonical=$(printf '%s\n' "$raw_json" | jq -ceS '
+    if ! canonical=$(printf '%s\n' "$raw_json" | jq -ceS --arg projection "$projection" '
         def safe_relative_path:
             type == "string" and
             length > 0 and
@@ -1951,6 +1954,11 @@ _config_canonicalize_release_source_dependency_checkouts_json() {
             type == "string" and
             test("^[0-9a-f]{40}$") and
             . != "0000000000000000000000000000000000000000";
+        def github_repository:
+            type == "string" and
+            (test("[\\x00-\\x20\\x7f]") | not) and
+            test("^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+$") and
+            (split("/") | last | . != "." and . != "..");
 
         if type != "array" then
             error("sibling_crates must be an array or null")
@@ -1963,8 +1971,12 @@ _config_canonicalize_release_source_dependency_checkouts_json() {
             error("each sibling_crates entry requires local_path, safe relative_path, and exact revision")
         elif ([.[].relative_path | ascii_downcase] | unique | length) != length then
             error("sibling_crates relative_path values must be portable and case-insensitively unique")
+        elif any(.[]; has("repo") and (.repo | github_repository | not)) then
+            error("sibling_crates repo must be an explicit GitHub OWNER/REPO")
         else
-            map({relative_path, local_path, git_sha: .revision}) | sort_by(.relative_path)
+            map(. as $entry | {relative_path, local_path, git_sha: .revision} +
+                (if $projection == "acquisition" and ($entry | has("repo"))
+                 then {repo:$entry.repo} else {} end)) | sort_by(.relative_path)
         end
     ' 2>/dev/null); then
         _cfg_log_error "Invalid pinned sibling_crates configuration"
@@ -1978,6 +1990,7 @@ _config_canonicalize_release_source_dependency_checkouts_json() {
 # configuration takes precedence over repos.yaml.
 _config_get_release_source_dependency_checkouts_json() {
     local toolname="${1:-}"
+    local projection="${2:-checkouts}"
 
     if [[ -z "$toolname" ]]; then
         _cfg_log_error "Tool name required for release source dependency lookup"
@@ -1997,7 +2010,7 @@ _config_get_release_source_dependency_checkouts_json() {
         has_siblings=$(printf '%s\n' "$tool_json" | jq -r 'has("sibling_crates")') || return 4
         if [[ "$has_siblings" == "true" ]]; then
             raw_json=$(printf '%s\n' "$tool_json" | jq -c '.sibling_crates') || return 4
-            _config_canonicalize_release_source_dependency_checkouts_json "$raw_json"
+            _config_canonicalize_release_source_dependency_checkouts_json "$raw_json" "$projection"
             return $?
         fi
     fi
@@ -2022,7 +2035,19 @@ _config_get_release_source_dependency_checkouts_json() {
         raw_json="null"
     fi
 
-    _config_canonicalize_release_source_dependency_checkouts_json "$raw_json"
+    if [[ "$projection" == acquisition ]] &&
+       jq -e 'type == "array" and any(.[]; type == "object" and has("repo"))' \
+           <<< "$raw_json" >/dev/null 2>&1; then
+        _cfg_log_error "Remote sibling acquisition requires repo authority in repos.d/$toolname.yaml, not repos.yaml"
+        return 4
+    fi
+    _config_canonicalize_release_source_dependency_checkouts_json "$raw_json" "$projection"
+}
+
+# Private fallback acquisition retains explicit repository authority separately
+# from the three-key checkout descriptions consumed by ordinary build planning.
+_config_get_release_source_dependency_acquisition_json() {
+    _config_get_release_source_dependency_checkouts_json "${1:-}" acquisition
 }
 
 # Get the exact source-dependency identities that a strict release manifest

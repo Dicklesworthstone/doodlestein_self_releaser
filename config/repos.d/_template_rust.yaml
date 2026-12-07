@@ -110,6 +110,9 @@ artifact_naming: "${name}-${version}-${os}-${arch}"
 #   - local_path: /absolute/path/to/example-core
 #     relative_path: example-core
 #     revision: "0123456789abcdef0123456789abcdef01234567"
+#     # Optional GitHub authority for isolated fallback when local objects are
+#     # missing. Only repos.d recipes support this; ordinary builds stay local.
+#     repo: owner/example-core
 
 # Optional: extra rsync exclude patterns for the MAIN project sync, applied on
 # top of the built-in defaults and the gitignore-derived excludes. Use for

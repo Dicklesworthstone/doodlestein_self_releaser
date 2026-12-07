@@ -544,13 +544,14 @@ git_ops_remove_build_worktree() {
 # Materialize committed bytes into a new, independent repository. No worktree
 # registration, index refresh, fetch, checkout, or ref update touches SOURCE.
 # A missing local tag/object may be fetched from the explicitly named GitHub
-# repository, but only into DESTINATION and only at the expected tagged commit.
+# repository, but only into DESTINATION and only at the expected commit. An
+# explicit TAG must resolve to that commit; a tagless sibling fetches its SHA.
 # Args: SOURCE EXPECTED_SHA NEW_DESTINATION [TAG] [GITHUB_OWNER/REPO]
 # Returns: JSON identity on stdout; 4 invalid source, 8 remote transfer failure.
 git_ops_materialize_source() (
   [[ $# -ge 3 && $# -le 5 ]] || return 4
   local source="$1" sha="$2" destination="$3" tag="${4:-}" repo="${5:-}"
-  local object="" local_source=false transport=local-objects observed="" token="" token_status=0 submodules repositories
+  local object="" local_source=false transport=local-objects observed="" submodules repositories
   [[ "$sha" =~ ^[0-9a-f]{40}$ && "$sha" != 0000000000000000000000000000000000000000 &&
      "$destination" == /* && ! -e "$destination" && ! -L "$destination" ]] || return 4
   [[ -z "$repo" || ( "$repo" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+$ &&
@@ -573,7 +574,7 @@ git_ops_materialize_source() (
       fi
     fi
   fi
-  if ! $local_source && [[ -z "$tag" || -z "$repo" ]]; then
+  if ! $local_source && [[ -z "$repo" ]]; then
     log_error "Pinned source commit is not locally available: $source ($sha)"
     return 4
   fi
@@ -596,29 +597,44 @@ git_ops_materialize_source() (
     fi
   else
     transport=github
-    if declare -F _gh_resolve_token >/dev/null; then
-      token=$(_gh_resolve_token 2>/dev/null) || token_status=$?
-      case "$token_status" in 0|3) ;; *) return "$token_status" ;; esac
-      [[ -z "$token" ]] || export GH_TOKEN="$token"
+    local seconds="${DSR_SYNC_TIMEOUT:-1800}" fetch_status=0
+    [[ "$seconds" =~ ^[1-9][0-9]{0,5}$ ]] && (( seconds <= 604800 )) || return 4
+    if ! declare -F run_with_timeout >/dev/null; then
+      # shellcheck source=SCRIPTDIR/guardrails.sh
+      source "$_GIT_OPS_MODULE_DIR/guardrails.sh" || return 3
     fi
     # Credentials live only in this process. Do not copy the user's Git config
     # or persist a token in a remote URL, config file, command line, or receipt.
-    local fetch_status=0
-    _git_ops_build_git -C "$destination" -c protocol.allow=never -c protocol.https.allow=always \
-        -c 'http.userAgent=doodlestein_self_releaser (+https://github.com/Dicklesworthstone/doodlestein_self_releaser)' \
-        -c credential.helper= -c 'credential.https://github.com.helper=!gh auth git-credential' \
-        -c http.followRedirects=false -c fetch.fsckObjects=true \
-        fetch -q --no-tags --no-write-fetch-head --recurse-submodules=no \
-        "https://github.com/$repo.git" "refs/tags/$tag:refs/tags/$tag" || fetch_status=$?
+    _git_ops_fetch_selected_source() {
+      local token="" token_status=0 fetch_ref="$sha"
+      if declare -F _gh_resolve_token >/dev/null; then
+        token=$(_gh_resolve_token 2>/dev/null) || token_status=$?
+        case "$token_status" in 0|3) ;; *) return "$token_status" ;; esac
+        [[ -z "$token" ]] || export GH_TOKEN="$token"
+      fi
+      [[ -z "$tag" ]] || fetch_ref="refs/tags/$tag:refs/tags/$tag"
+      _git_ops_build_git -C "$destination" -c protocol.allow=never -c protocol.https.allow=always \
+          -c 'http.userAgent=doodlestein_self_releaser (+https://github.com/Dicklesworthstone/doodlestein_self_releaser)' \
+          -c credential.helper= -c 'credential.https://github.com.helper=!gh auth git-credential' \
+          -c http.followRedirects=false -c http.sslVerify=true -c fetch.fsckObjects=true \
+          fetch -q --no-tags --no-write-fetch-head --recurse-submodules=no \
+          "https://github.com/$repo.git" "$fetch_ref"
+    }
+    run_with_timeout "$seconds" _git_ops_fetch_selected_source || fetch_status=$?
     if [[ "$fetch_status" != 0 ]]; then
-      log_error "Could not fetch the pinned release tag into its isolated source directory"
-      case "$fetch_status" in 124|129|130|131|137|141|143) return "$fetch_status" ;; esac
+      log_error "Could not fetch the selected source into its isolated directory"
+      case "$fetch_status" in 2|3|4|124|129|130|131|137|141|143) return "$fetch_status" ;; esac
       return 8
     fi
-    object=$(_git_ops_build_git -C "$destination" rev-parse --verify "refs/tags/$tag") || return 4
-    observed=$(_git_ops_build_git -C "$destination" rev-parse --verify "refs/tags/$tag^{commit}") || return 4
+    [[ "$(_git_ops_build_git -C "$destination" rev-parse --is-shallow-repository)" == false ]] || return 4
+    if [[ -n "$tag" ]]; then
+      object=$(_git_ops_build_git -C "$destination" rev-parse --verify "refs/tags/$tag") || return 4
+      observed=$(_git_ops_build_git -C "$destination" rev-parse --verify "refs/tags/$tag^{commit}") || return 4
+    else
+      observed=$(_git_ops_build_git -C "$destination" rev-parse --verify "$sha^{commit}") || return 4
+    fi
     if [[ "$observed" != "$sha" ]]; then
-      log_error "Fetched tag $tag differs from the expected workflow commit"
+      log_error "Fetched source ${tag:-$sha} differs from the expected commit"
       return 4
     fi
   fi

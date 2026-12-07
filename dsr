@@ -16594,7 +16594,7 @@ EOF
                 log_error "Source isolation requires --expected-sha and an explicit --version"
                 return 4
             fi
-            configured_dependencies=$(_config_get_release_source_dependency_checkouts_json "$tool_name") || return 4
+            configured_dependencies=$(_config_get_release_source_dependency_acquisition_json "$tool_name") || return 4
             if ! jq -e --arg main "$local_path" '
                 type == "array" and
                 ([.[].local_path] | unique | length) == length and
@@ -17053,7 +17053,7 @@ EOF
 
     if $isolate_source; then
         local source_parent source_directory original_source="$local_path" source_rc=0
-        local dependency dependency_path dependency_sha dependency_name dependency_receipt source_paths
+        local dependency dependency_path dependency_sha dependency_name dependency_repo dependency_receipt source_paths
         source_parent="$state_dir/fallback-sources"
         if ! mkdir -p -- "$source_parent" || [[ -L "$source_parent" ]] ||
            ! source_parent=$(cd "$source_parent" && pwd -P) ||
@@ -17075,9 +17075,10 @@ EOF
             dependency_path=$(jq -r .local_path <<< "$dependency") || return 4
             dependency_sha=$(jq -r .git_sha <<< "$dependency") || return 4
             dependency_name=$(jq -r .relative_path <<< "$dependency") || return 4
+            dependency_repo=$(jq -r '.repo // ""' <<< "$dependency") || return 4
             source_rc=0
             dependency_receipt=$(git_ops_materialize_source "$dependency_path" "$dependency_sha" \
-                "$source_directory/$dependency_name") || source_rc=$?
+                "$source_directory/$dependency_name" "" "$dependency_repo") || source_rc=$?
             if [[ "$source_rc" != 0 ]]; then
                 _fallback_result "$source_rc" source "Could not materialize pinned sibling $dependency_name"
                 return "$source_rc"
@@ -17089,6 +17090,7 @@ EOF
             isolated_dependencies=$(jq -c --argjson dependency "$dependency" --arg path "$materialized_path" \
                 --argjson materialized "$dependency_receipt" '
                 . + [$dependency + {local_path:$path} +
+                    (if $dependency | has("repo") then {transport:$materialized.transport} else {} end) +
                     (if $materialized.submodules == null then {} else {submodules:$materialized.submodules} end)]
             ' <<< "$isolated_dependencies") || return 4
         done < <(jq -c '.[]' <<< "$configured_dependencies")

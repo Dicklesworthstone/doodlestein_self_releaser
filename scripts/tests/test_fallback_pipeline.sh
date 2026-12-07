@@ -2719,6 +2719,170 @@ test_isolated_source_fetch() {
     esac
 }
 
+# Exercise the actual fallback function with a missing configured sibling.
+# GitHub transport and credentials use local adapters; pinned Git preparation,
+# workflow source planning and context export execute. The suite retains its
+# controlled build, state and publication boundaries above.
+test_isolated_source_sibling_acquisition() {
+    local mode="$1" leaf_pin child_pin sibling_pin sibling_head dependency_path snapshot
+    local source_index source_bytes expected=0 dependency receipt invalid
+    setup "isolated-acquire-$mode"; isolated_fixture || return 1
+    for dependency in leaf child sibling; do
+        mkdir "$CASE/remote-$dependency" || return 1
+        git -C "$CASE/remote-$dependency" init -q -b main || return 1
+        printf 'pinned %s source\n' "$dependency" > "$CASE/remote-$dependency/src.txt"
+        git -C "$CASE/remote-$dependency" add src.txt || return 1
+        git -C "$CASE/remote-$dependency" -c user.name=Fixture -c user.email=fixture@example.invalid \
+            commit -qm initial || return 1
+    done
+    leaf_pin=$(git -C "$CASE/remote-leaf" rev-parse HEAD) || return 1
+    printf '[submodule "leaf"]\n\tpath = vendor/leaf\n\turl = ../leaf.git\n' > "$CASE/remote-child/.gitmodules"
+    git -C "$CASE/remote-child" add .gitmodules || return 1
+    git -C "$CASE/remote-child" update-index --add --cacheinfo "160000,$leaf_pin,vendor/leaf" || return 1
+    git -C "$CASE/remote-child" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm nested || return 1
+    child_pin=$(git -C "$CASE/remote-child" rev-parse HEAD) || return 1
+    printf '[submodule "child"]\n\tpath = vendor/child\n\turl = ../child.git\n' > "$CASE/remote-sibling/.gitmodules"
+    git -C "$CASE/remote-sibling" add .gitmodules || return 1
+    git -C "$CASE/remote-sibling" update-index --add --cacheinfo "160000,$child_pin,vendor/child" || return 1
+    git -C "$CASE/remote-sibling" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm sibling || return 1
+    sibling_pin=$(git -C "$CASE/remote-sibling" rev-parse HEAD) || return 1
+    printf 'later sibling source\n' > "$CASE/remote-sibling/src.txt"
+    git -C "$CASE/remote-sibling" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qam later || return 1
+    sibling_head=$(git -C "$CASE/remote-sibling" rev-parse HEAD) || return 1
+    dependency_path="$CASE/missing-sibling"
+    if [[ "$mode" == local ]]; then
+        dependency_path="$CASE/remote-sibling"
+        git clone -q --no-hardlinks "$CASE/remote-child" "$dependency_path/vendor/child" || return 1
+        git clone -q --no-hardlinks "$CASE/remote-leaf" "$dependency_path/vendor/child/vendor/leaf" || return 1
+    fi
+    jq --arg path "$dependency_path" --arg revision "$sibling_pin" \
+        '.sibling_crates=[{relative_path:"dependency",local_path:$path,revision:$revision,repo:"owner/sibling"}]' \
+        "$ACT_REPOS_DIR/tool.yaml" > "$CASE/acquisition-config.json" || return 1
+    mv "$CASE/acquisition-config.json" "$ACT_REPOS_DIR/tool.yaml"
+    # A different legacy declaration must not override the frozen per-tool one.
+    printf '%s\n' '{"tools":{"tool":{"sibling_crates":[{"repo":"unselected/registry"}]}}}' > "$DSR_REPOS_FILE"
+    if [[ "$mode" == no-repo ]]; then
+        jq 'del(.sibling_crates[0].repo)' "$ACT_REPOS_DIR/tool.yaml" > "$CASE/local-only.json" || return 1
+        mv "$CASE/local-only.json" "$ACT_REPOS_DIR/tool.yaml"
+        expected=4
+    elif [[ "$mode" == registry ]]; then
+        jq '{tools:{tool:{sibling_crates:.sibling_crates}}}' "$ACT_REPOS_DIR/tool.yaml" > "$DSR_REPOS_FILE" || return 1
+        jq 'del(.sibling_crates)' "$ACT_REPOS_DIR/tool.yaml" > "$CASE/registry-only.json" || return 1
+        mv "$CASE/registry-only.json" "$ACT_REPOS_DIR/tool.yaml"
+        expected=4
+    elif [[ "$mode" == cancelled ]]; then
+        expected=143
+    fi
+    printf 'developer edits\n' >> "$CASE/source/src.txt"
+    source_index=$(_release_sha256 "$CASE/source/.git/index") || return 1
+    source_bytes=$(_release_sha256 "$CASE/source/src.txt") || return 1
+    export SIBLING_TEST_REAL_GIT SIBLING_TEST_CASE="$CASE" SIBLING_TEST_MODE="$mode"
+    SIBLING_TEST_REAL_GIT=$(command -v git) || return 1
+    mkdir "$CASE/transport" || return 1
+    cat > "$CASE/transport/git" <<'GIT'
+#!/usr/bin/env bash
+arguments=("$@")
+fetch=false
+for argument in "$@"; do [[ "$argument" != fetch ]] || fetch=true; done
+$fetch || exec "$SIBLING_TEST_REAL_GIT" "$@"
+for index in "${!arguments[@]}"; do
+    case "${arguments[$index]}" in
+        https://github.com/owner/sibling.git|https://github.com/owner/child.git|https://github.com/owner/leaf.git)
+            repository=${arguments[$index]##*/}
+            repository=${repository%.git}
+            printf 'FETCH %s %s\n' "${arguments[$index]}" "${arguments[${#arguments[@]}-1]}" >> "$SIBLING_TEST_CASE/calls"
+            if [[ "$repository" == sibling && "$SIBLING_TEST_MODE" == cancelled ]]; then
+                kill -TERM "$$"
+                exit 99
+            fi
+            arguments[$index]="$SIBLING_TEST_CASE/remote-$repository"
+            exec "$SIBLING_TEST_REAL_GIT" -c protocol.file.allow=always "${arguments[@]}"
+            ;;
+        https://*) exit 98 ;;
+    esac
+done
+exit 98
+GIT
+    chmod +x "$CASE/transport/git"
+    export PATH="$CASE/transport:$PATH"
+    _gh_resolve_token() { printf 'AUTH\n' >> "$CALLS"; return 3; }
+    BUILD_FROM_PINNED_CHILD='dependency/vendor/child/vendor/leaf'
+    if [[ "$mode" == invalid ]]; then
+        for invalid in '"sibling"' '"https://github.com/owner/sibling"' '"owner/.."' \
+                       '"owner/sibling?token=secret"' '"owner/sibling\n"' 'null' '[]'; do
+            jq --argjson repository "$invalid" '.sibling_crates[0].repo=$repository' \
+                "$ACT_REPOS_DIR/tool.yaml" > "$CASE/invalid-repo.json" || return 1
+            mv "$CASE/invalid-repo.json" "$ACT_REPOS_DIR/tool.yaml"
+            run_fallback --expected-sha "$SOURCE_SHA" --isolate-source
+            [[ "$RC" == 4 && ! -e "$DSR_STATE_DIR" ]] && ! grep -Eq '^(AUTH|FETCH|CHECK|BUILD|RELEASE)' "$CALLS" || return 1
+        done
+        return 0
+    fi
+    if [[ "$mode" == dry ]]; then
+        run_fallback --expected-sha "$SOURCE_SHA" --isolate-source --dry-run
+        [[ "$RC" == 0 && ! -s "$CALLS" && ! -e "$DSR_STATE_DIR" && ! -e "$dependency_path" ]] &&
+            one_result && jq -e '.status == "dry_run" and .details.source_materialization == null' "$CASE/stdout" >/dev/null
+        return $?
+    fi
+    if [[ "$mode" == registry ]]; then
+        # Configuration resolution precedes the fallback result envelope and
+        # state allocation, just as for the malformed-authority cases above.
+        run_fallback --expected-sha "$SOURCE_SHA" --isolate-source --build-only
+        [[ "$RC" == 4 && ! -e "$DSR_STATE_DIR" && ! -s "$CASE/stdout" ]] &&
+            ! grep -Eq '^(AUTH|FETCH|CHECK|BUILD|RELEASE|LOCK|INIT)' "$CALLS" &&
+            grep -Fq 'Remote sibling acquisition requires repo authority in repos.d/tool.yaml' "$CASE/stderr"
+        return $?
+    fi
+    run_fallback --expected-sha "$SOURCE_SHA" --isolate-source --build-only
+    [[ "$RC" == "$expected" ]] && one_result && [[ ! -e "$CASE/lock" ]] || return 1
+    [[ "$(_release_sha256 "$CASE/source/.git/index")" == "$source_index" &&
+       "$(_release_sha256 "$CASE/source/src.txt")" == "$source_bytes" &&
+       "$(git -C "$CASE/remote-sibling" rev-parse HEAD)" == "$sibling_head" ]] || return 1
+    [[ "$mode" == local || ! -e "$dependency_path" ]] || return 1
+    if (( expected != 0 )); then
+        blocked && ! grep -Eq '^(CHECK|BUILD)' "$CALLS" || return 1
+        if [[ "$mode" == cancelled ]]; then
+            grep -Fqx "FETCH https://github.com/owner/sibling.git $sibling_pin" "$CALLS" &&
+                ! grep -Eq '^FETCH https://github.com/owner/(child|leaf).git' "$CALLS"
+        else
+            ! grep -Eq '^(AUTH|FETCH)' "$CALLS"
+        fi
+        return $?
+    fi
+    snapshot=$(jq -r '.details.source_materialization.source_root' "$CASE/stdout") || return 1
+    dependency="${snapshot%/*}/dependency"
+    [[ "$(git -C "$dependency" rev-parse HEAD)" == "$sibling_pin" &&
+       "$(cat "$dependency/src.txt")" == 'pinned sibling source' &&
+       "$(cat "$OUT/daemon")" == "$leaf_pin"$'\n''pinned leaf source' ]] || return 1
+    jq -e --arg sibling "$sibling_pin" --arg child "$child_pin" --arg leaf "$leaf_pin" \
+        '.details.source_materialization.dependencies[0] |
+         .repo == "owner/sibling" and .git_sha == $sibling and
+         any(.submodules[]; .path == "vendor/child" and .git_sha == $child) and
+         any(.submodules[]; .path == "vendor/child/vendor/leaf" and .git_sha == $leaf)' "$CASE/stdout" >/dev/null || return 1
+    jq -e 'all(.[]; keys == ["git_sha","local_path","relative_path"])' "$CASE/build-dependencies.json" >/dev/null || return 1
+    if [[ "$mode" == local ]]; then
+        ! grep -Eq '^(AUTH|FETCH)' "$CALLS" &&
+            jq -e '.details.source_materialization.dependencies[0].transport == "local-objects"' "$CASE/stdout" >/dev/null
+        return $?
+    fi
+    grep -Fqx "FETCH https://github.com/owner/sibling.git $sibling_pin" "$CALLS" &&
+        grep -Fqx "FETCH https://github.com/owner/child.git $child_pin" "$CALLS" &&
+        grep -Fqx "FETCH https://github.com/owner/leaf.git $leaf_pin" "$CALLS" &&
+        [[ "$(grep -c '^FETCH ' "$CALLS")" == 3 ]] &&
+        jq -e '.details.source_materialization.dependencies[0].transport == "github"' "$CASE/stdout" >/dev/null || return 1
+    # The repo field is excluded from ordinary source identities, but changing
+    # its configured authority still invalidates the saved whole-recipe hash.
+    isolated_workflow_checkpoint || return 1
+    receipt=$(_release_sha256 "$CASE/checkpoint.json") || return 1
+    jq '.sibling_crates[0].repo="other/sibling"' "$ACT_REPOS_DIR/tool.yaml" > "$CASE/changed-authority.json" || return 1
+    mv "$CASE/changed-authority.json" "$ACT_REPOS_DIR/tool.yaml"
+    : > "$CALLS"
+    run_fallback --expected-sha "$SOURCE_SHA" --isolate-source --resume="$RUN" --build-only
+    [[ "$RC" == 4 && "$(_release_sha256 "$CASE/checkpoint.json")" == "$receipt" ]] && one_result &&
+        ! grep -Eq '^(AUTH|FETCH|CHECK|BUILD|RELEASE)' "$CALLS" &&
+        jq -e '.details.phase == "resume" and (.details.error | contains("recipe changed"))' "$CASE/stdout" >/dev/null
+}
+
 test_isolated_source_plan_and_arguments() {
     setup "isolated-plan-$1"; isolated_fixture || return 1
     printf 'developer edit\n' >> "$CASE/source/src.txt"
@@ -2907,6 +3071,7 @@ for mode in absolute quoted hidden relative; do run_test test_isolated_source_ca
 for mode in matching partial variants pending changed removed history embedded sidecar missing; do run_test test_isolated_source_sibling_resume "$mode"; done
 for mode in unix windows; do run_test test_isolated_source_sync_paths "$mode"; done
 for mode in valid mismatch unavailable; do run_test test_isolated_source_fetch "$mode"; done
+for mode in fetched local no-repo dry invalid registry cancelled; do run_test test_isolated_source_sibling_acquisition "$mode"; done
 for mode in dry arguments; do run_test test_isolated_source_plan_and_arguments "$mode"; done
 printf 'Results: %s passed, %s failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" == 0 ]]

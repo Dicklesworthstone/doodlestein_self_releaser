@@ -408,10 +408,11 @@ def call(label, source=developer, revision=sha, tag='v1.2.3', repository='owner/
     fetches = [json.loads(row) for row in log.read_text().splitlines()] if log.exists() else []
     return result, case, fetches
 
-for label, source, expected_transport, urls in (
-        ('local-root', developer, 'local-objects', ['owner/library', 'support/leaf']),
-        ('missing-root', work / 'missing-source', 'github', ['owner/tool', 'owner/library', 'support/leaf'])):
-    result, case, fetches = call(label, source=source, token=True)
+for label, source, tag, expected_transport, urls in (
+        ('local-root', developer, 'v1.2.3', 'local-objects', ['owner/library', 'support/leaf']),
+        ('missing-root', work / 'missing-source', 'v1.2.3', 'github', ['owner/tool', 'owner/library', 'support/leaf']),
+        ('pinned-sibling', work / 'missing-sibling', '', 'github', ['owner/tool', 'owner/library', 'support/leaf'])):
+    result, case, fetches = call(label, source=source, tag=tag, token=True)
     check(label + ': fresh private source includes pinned recursive GitHub submodules', result.returncode == 0)
     check(label + ': only canonical selected repositories cross the transport boundary',
           [row['url'] for row in fetches] == ['https://github.com/' + name + '.git' for name in urls])
@@ -425,13 +426,19 @@ for label, source, expected_transport, urls in (
     receipt = json.loads(result.stdout)
     private = case / 'private'
     check(label + ': receipt records the complete verified source graph',
-          receipt['transport'] == expected_transport and receipt['git_sha'] == sha and
+          receipt['transport'] == expected_transport and receipt['git_sha'] == sha and receipt['git_ref'] == tag and
           {(row['path'], row['git_sha']) for row in receipt['submodules']} ==
           {('vendor/library', child_sha), ('vendor/library/nested/leaf', leaf_sha)})
     check(label + ': acquired repositories have independent storage and clean pinned worktrees',
           all((private / name / '.git').is_dir() and git(private / name, 'rev-parse', 'HEAD') == pin_sha
               and not git(private / name, 'status', '--porcelain')
               for name, pin_sha in (('', sha), ('vendor/library', child_sha), ('vendor/library/nested/leaf', leaf_sha))))
+    check(label + ': selected root retains complete ancestry in independent Git storage',
+          git(private, 'rev-parse', '--is-shallow-repository') == 'false' and
+          git(private, 'rev-list', '--count', sha) == git(root, 'rev-list', '--count', sha))
+    if not tag:
+        check(label + ': explicit sibling identity fetches only its exact SHA without creating a tag',
+              fetches[0]['ref'] == sha and not git(private, 'tag', '--list') and receipt['tag_object'] == '')
     check(label + ': credentials are absent from structured output and all repository configuration',
           'fixture-only-secret' not in result.stdout + result.stderr +
           ''.join(path.read_text() for path in private.rglob('config') if path.is_file()))
@@ -446,7 +453,7 @@ for label, source, expected_transport, urls in (
         with tarfile.open(fileobj=io.BytesIO(exported.stdout), mode='r:') as archive:
             valid_archive = archive.extractfile('vendor/library/nested/leaf/value.h').read() == b'#define DSR_NUMBER 42\n'
     check(label + ': native source transport exports exact acquired recursive source bytes', valid_archive)
-    offline, offline_case, offline_fetches = call(label + '-offline', source=private, token='cancel')
+    offline, offline_case, offline_fetches = call(label + '-offline', source=private, tag=tag, token='cancel')
     check(label + ': complete local graph bypasses network and even a cancelled credential helper',
           offline.returncode == 0 and not offline_fetches and not (offline_case / 'credentials.requested').exists())
 
@@ -454,6 +461,16 @@ check('dirty developer checkout, index, objects and configuration remain byte-fo
 result, _, fetches = call('identity-required', repository='')
 check('missing local children cannot authorize a network request without a selected repository',
       result.returncode == 4 and not fetches and not result.stdout)
+result, case, fetches = call('sibling-identity-required', source=work / 'missing-sibling', tag='', repository='')
+check('missing tagless sibling without an explicit repository refuses before private storage or network',
+      result.returncode == 4 and not fetches and not result.stdout and not (case / 'private').exists())
+result, _, fetches = call('sibling-pin-missing', source=work / 'missing-sibling', tag='', revision='f' * 40)
+check('unavailable sibling pin fails one exact-SHA request without selecting a branch or tag',
+      result.returncode == 8 and not result.stdout and len(fetches) == 1 and fetches[0]['ref'] == 'f' * 40)
+result, _, fetches = call('sibling-wrong-repository', source=work / 'missing-sibling', tag='', repository='owner/library')
+check('configured sibling repository is the only authority for its expected pin',
+      result.returncode == 8 and not result.stdout and len(fetches) == 1 and
+      fetches[0]['url'] == 'https://github.com/owner/library.git' and fetches[0]['ref'] == sha)
 
 declarations = (root / '.gitmodules').read_text()
 for label, contents in (
@@ -468,6 +485,11 @@ for label, contents in (
     result, _, fetches = call(label, source=root, revision=git(root, 'rev-parse', 'HEAD'), tag='')
     check(label + ': committed declarations are rejected before child acquisition',
           result.returncode == 4 and not fetches and not result.stdout)
+
+result, _, fetches = call('tag-mismatch', source=work / 'missing-source', revision=git(root, 'rev-parse', 'HEAD'))
+check('a selected release tag must still resolve to the expected workflow commit',
+      result.returncode == 4 and not result.stdout and len(fetches) == 1 and
+      fetches[0]['ref'] == 'refs/tags/v1.2.3:refs/tags/v1.2.3')
 
 for label, expected in (('failure', 8), ('git-signal', 143), ('controller-signal', 143), ('timeout', 124)):
     result, case, fetches = call(label, mode=label, timeout='2' if label == 'timeout' else '30')
@@ -491,6 +513,34 @@ for label, expected in (('failure', 8), ('git-signal', 143), ('controller-signal
 for mode, expected in (('cancel', 143), ('slow', 124)):
     result, case, fetches = call('credential-' + mode, token=mode, timeout='2')
     check('credential-' + mode + ': credential interruption or deadline stops before any fetch',
+          result.returncode == expected and not result.stdout and not fetches and
+          (case / 'credentials.requested').exists())
+
+for mode, expected in (('failure', 8), ('git-signal', 143), ('controller-signal', 143), ('timeout', 124)):
+    result, case, fetches = call('sibling-' + mode, source=work / 'missing-sibling', tag='', mode=mode,
+                                timeout='2' if mode == 'timeout' else '30')
+    check('sibling-' + mode + ': root acquisition stops without receipt, retries or child requests',
+          result.returncode == expected and not result.stdout and len(fetches) == 1 and fetches[0]['ref'] == sha)
+    if mode in ('controller-signal', 'timeout'):
+        marker = case / 'descendant.pid'
+        stopped = False
+        if marker.exists():
+            pid = int(marker.read_text())
+            for _ in range(20):
+                process = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)], text=True, capture_output=True)
+                state = process.stdout.strip()
+                if not state or state.startswith('Z'):
+                    stopped = True
+                    break
+                time.sleep(0.05)
+            if not stopped:
+                os.kill(pid, signal.SIGKILL)
+        check('sibling-' + mode + ': supervised root fetch leaves no running descendant', stopped)
+
+for mode, expected in (('cancel', 143), ('slow', 124)):
+    result, case, fetches = call('sibling-credential-' + mode, source=work / 'missing-sibling', tag='',
+                                token=mode, timeout='2')
+    check('sibling-credential-' + mode + ': root credential resolution is terminal and bounded before transfer',
           result.returncode == expected and not result.stdout and not fetches and
           (case / 'credentials.requested').exists())
 

@@ -1889,8 +1889,15 @@ verifies the exact GitHub tag. Quality checks, compilation and publication all
 use the private source. The developer checkout is preserved. Pinned sibling
 dependencies use the same isolated-source rules as `dsr fallback --isolate-source`;
 initialized project and sibling submodules are copied at their parent-pinned
-commits, including nested modules. Their Git objects must be locally available:
-DSR does not fetch submodule URLs or change developer child checkouts. Private
+commits, including nested modules. An explicit sibling `repo: OWNER/REPO` in the
+tool's `repos.d` recipe permits fetching its exact `revision` when local objects
+are missing. Without it, siblings remain local-only. Missing submodule objects
+can be acquired using only GitHub declarations from their parent's committed
+`.gitmodules` and its explicit repository authority. All acquisition stays in
+private storage and leaves developer child checkouts unchanged. Complete local
+graphs need no authentication or network. See the
+[isolated fallback contract](docs/CLI_CONTRACT.md#dsr-fallback) for configuration.
+Private
 copies retain child Git metadata for native builds, and child source changes or
 absolute Cargo paths block publication. Unavailable or changed identities block
 the release. Each retry gets a fresh

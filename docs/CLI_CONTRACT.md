@@ -830,9 +830,11 @@ or absent developer checkout does not prevent automatic fallback. Available
 objects and the matching tag are copied without modifying the checkout; when
 they are unavailable, the materializer fetches the exact tag from the configured
 GitHub repository and refuses a mismatched commit. Configured sibling sources
-must be locally available at their pinned revisions. Initialized project and
-sibling submodules are copied recursively from their parent gitlink commits;
-their pinned objects must also be available locally. The ordinary isolated-source
+use their exact revision; an explicit per-tool `repo: OWNER/REPO` also permits
+private acquisition when local objects are unavailable. Project and sibling
+submodules are copied recursively from their parent gitlink commits. Missing
+children can be acquired from committed GitHub declarations when their parent
+has explicit repository authority. The ordinary isolated-source
 restrictions still apply, including the refusal of unpinned dependencies and
 unsupported absolute Cargo paths. Every retry
 materializes a fresh source tree; it does not reuse a modified prior copy.
@@ -3873,12 +3875,39 @@ using only HTTPS GitHub URLs or relative GitHub repository URLs from that
 parent's committed `.gitmodules`. Declarations must match the pinned gitlinks;
 working-tree declarations, branch heads, file URLs and other hosts cannot select
 source. Recursively acquired children retain complete ancestry for native Git
-context transport. Configured sibling repositories remain local-only. External
+context transport. External
 administrative pointers, alternates and linked object stores are never copied.
 This uses the existing authenticated source reader with
 Python 3.9+ and limits of 100000 tree entries, 256 repositories and 16 nested
 submodule levels per source graph. Existing strict source and artifact admission
 rules still apply.
+
+A sibling can also be acquired at its exact `revision` when its local checkout
+or complete objects are unavailable. Declare its GitHub repository explicitly
+inside the tool's `repos.d/<tool>.yaml`:
+
+```yaml
+sibling_crates:
+  - local_path: /data/projects/shared-core
+    relative_path: shared-core
+    revision: "0123456789abcdef0123456789abcdef01234567"
+    repo: owner/shared-core
+```
+
+The `repo` value must be a literal GitHub `OWNER/REPO`, with no URL, credentials,
+ref or query. Missing `repo` keeps the sibling local-only. This authority is
+accepted only from the per-tool recipe covered by the existing frozen recipe
+hash; a `repo` field in legacy `repos.yaml` siblings is refused for isolated
+fallback. The per-tool sibling list retains precedence over the registry.
+Ordinary builds keep their existing local-source behavior and three-field
+checkout identities. Isolated fallback first uses complete local objects
+without authentication or network, then fetches only the exact configured SHA
+into private storage when needed. It does not create or modify `local_path`.
+Pinned recursive children follow the same committed GitHub declaration rules.
+Credential discovery and remote acquisition have the existing source-sync
+deadline; cancellation blocks later preparation and compilation. Dependency
+receipts retain the selected `repo` and actual `transport`, while source and
+manifest identity remain bound to the exact commits and recursive graph.
 Cargo manifests and configuration must use relative dependency/workspace
 paths. Isolation parses committed TOML throughout the root and child repositories
 with yq before quality checks and
