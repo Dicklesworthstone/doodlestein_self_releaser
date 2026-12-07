@@ -738,6 +738,7 @@ _formulas_delivery_plan() {
 # are unchanged, while an unfinished manager gets its remaining update.
 _formulas_deliver_release() {
     local tool="$1" version="$2" repo="$3" release_id="$4" sha="$5" plan="$6"
+    local receipt="${7:-}" receipt_pin="${8:-}" command="${9:-cmd_release_formulas}"
     local package kind tap bucket result="" code=0 status=failed recovery="" arg
     local selection="" selection_status=0 homebrew_selected scoop_selected overall="" receipt_status=0
     if [[ ! "$repo" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$ ||
@@ -784,16 +785,21 @@ _formulas_deliver_release() {
         --expected-repo "$repo" --expected-release-id "$release_id" --expected-sha "$sha")
     [[ "$homebrew_selected" == true ]] || args+=(--skip-homebrew)
     [[ "$scoop_selected" == true ]] || args+=(--skip-scoop)
+    if [[ -n "$receipt$receipt_pin" ]]; then
+        [[ -n "$receipt" && "$receipt_pin" =~ ^[0-9a-f]{64}$ ]] || return 4
+        args+=(--finalized-result "$receipt" --receipt-sha256 "$receipt_pin")
+    fi
     recovery='dsr release formulas'
     for arg in "${args[@]}"; do printf -v arg '%q' "$arg"; recovery+=" $arg"; done
-    result=$(DRY_RUN=false JSON_MODE=true cmd_release_formulas "${args[@]}") || code=$?
-    overall=$(jq -ers --argjson code "$code" --arg tool "$tool" --arg repo "$repo" \
+    result=$(DRY_RUN=false JSON_MODE=true "$command" "${args[@]}") || code=$?
+    overall=$(jq -ers --arg receipt_pin "$receipt_pin" --argjson code "$code" --arg tool "$tool" --arg repo "$repo" \
         --arg tag "v${version#v}" --arg sha "$sha" --argjson id "$release_id" '
         select(length == 1 and (.[0] | .command == "release-formulas" and .exit_code == $code and
             (.details | type == "object") and
             (if $code == 0 then .status == "success" and .details.tool == $tool and
                 .details.repo == $repo and .details.tag == $tag and .details.release_id == $id and
-                .details.git_sha == $sha and .details.dry_run == false
+                .details.git_sha == $sha and .details.dry_run == false and
+                ($receipt_pin=="" or .details.finalization_receipt_sha256==$receipt_pin)
              else .status == "error" or .status == "partial" end))) | .[0].status
     ' <<< "$result" 2>/dev/null) || receipt_status=$?
     if ((receipt_status != 0)); then

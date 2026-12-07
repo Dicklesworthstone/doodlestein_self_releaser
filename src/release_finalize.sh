@@ -32,13 +32,64 @@ _rf_build_plan_selection_matches() {
     }
 }
 
+# Freeze the existing release/fallback delivery configuration before starting
+# any builders. Raw module entry points can run outside the installed CLI.
+_rf_formula_plan() {
+    local tool
+    if ! declare -F log_info >/dev/null; then
+        source "$_RELEASE_FINALIZE_ENTRY_DIR/logging.sh" || return 3
+    fi
+    if ! declare -F _formulas_delivery_plan >/dev/null; then
+        source "$_RELEASE_FINALIZE_ENTRY_DIR/release_formulas.sh" || return 3
+    fi
+    command -v python3 >/dev/null || return 3
+    tool=$(jq -er .tool "$1") || return 4
+    _formulas_delivery_plan "$tool" > "$2"
+}
+
+_rf_formula_cli() {
+    bash "$_RELEASE_FINALIZE_ENTRY_DIR/../dsr" --json release formulas "$@"
+}
+
+_rf_deliver_matrix_formulas() {
+    local publication="$1" bundle="$2" plan="$3" selection="$4" build_pin="$5"
+    local retained receipt pin repo tag sha tool id
+    # Bind the exact engine output to the matrix that was collected before
+    # retaining it for an independent delivery retry. A failed handoff must
+    # never become a request to rerun publication.
+    id=$(jq -ers --slurpfile plans "$plan" --arg build_pin "$build_pin" '
+        select(length==1)|.[0]|$plans[0] as $p|
+        select((.status=="published" or .status=="complete") and .exit_code==0 and
+            .verification.release.draft==false and .verification.repository.full_name==$p.repo and
+            .verification.release.tag_name==$p.tag and .verification.tag_commit==$p.source_sha and
+            .payloads.tool==$p.tool and .payloads.manifest_sha256==$build_pin)|
+        .verification.release.id|select(type=="number" and .==floor and .>0 and .<=9007199254740991)
+    ' "$publication") || return 7
+    repo=$(jq -er .repo "$plan") && tag=$(jq -er .tag "$plan") &&
+        sha=$(jq -er .source_sha "$plan") && tool=$(jq -er .tool "$plan") || return 4
+    pin=$(_slsa_sha256 "$publication") || return 1
+    _rb_path "$bundle" || return 4
+    retained=$(mktemp -d "$bundle/formulas.XXXXXXXX") || return 1
+    receipt="$retained/publication.json"
+    cp -- "$publication" "$receipt" && chmod 400 "$receipt" || return 1
+    [[ "$(_slsa_sha256 "$receipt")" == "$pin" ]] || return 7
+    if ! declare -F _gh_operation_interrupted >/dev/null; then
+        source "$_RELEASE_FINALIZE_ENTRY_DIR/github.sh" || return 3
+    fi
+    _formulas_deliver_release "$tool" "$tag" "$repo" "$id" "$sha" "$selection" "$receipt" "$pin" _rf_formula_cli \
+        > "$retained/delivery.json" || return $?
+    jq -ces --arg receipt "$receipt" --arg pin "$pin" '
+        select(length==1)|.[0]|select(.exit_code|type=="number" and .==floor and .>=0 and .<=255)|
+        .+{publication_receipt:$receipt,publication_receipt_sha256:$pin}' "$retained/delivery.json"
+}
+
 # Build-plan/set mode owns repo/tag/SHA/tool and the aggregate manifest. Publication
 # policy remains explicit and is still checked by the existing engine.
 _rf_build_set_execute() {
     set -uo pipefail
     local plan='' bundle='' dry="${DRY_RUN:-false}" option value work canonical
     local require_signatures=false prepare_only=false prepared=false create=false promote=false make_latest=false dispatch=''
-    local require_provenance=false provenance_builder=''
+    local require_provenance=false provenance_builder='' update_formulas=false
     local public='' secret='' integrity='' notes='' title='' prerelease=false retry_creation=false
     local dispatch_event='' dispatch_run='' dispatch_state='' retry_delivery=false format=spdx metadata='' state=''
     local build_plan='' build_dir='' build_jobs=1 build_worker=0 cleanup
@@ -74,6 +125,7 @@ _rf_build_set_execute() {
                 case "$option" in --build-set|--bundle-dir|--build-plan|--build-dir|--build-jobs|--packaging-recipe|--packaging-source-repo) ;; *) forwarded+=("$option" "$value") ;; esac
                 shift 2 ;;
             --dry-run) dry=true; shift ;;
+            --update-formulas) update_formulas=true; shift ;;
             --require-signatures|--prepare-signatures-only|--prepared-signatures|--create-draft|--promote|--make-latest|--prerelease|--retry-creation|--retry-uncertain|--require-provenance)
                 case "$option" in
                     --require-signatures) require_signatures=true ;; --prepared-signatures) prepared=true ;;
@@ -87,6 +139,9 @@ _rf_build_set_execute() {
         esac
     done
     [[ "$dry" =~ ^(true|false)$ ]] || return 4
+    if [[ "$update_formulas" == true && "$prepare_only" == true ]]; then
+        _rf_log 'Package delivery requires a published release'; return 4
+    fi
     if [[ "$make_latest" == true && ( "$promote" != true || "$prerelease" == true ) ]]; then
         _rf_log '--make-latest requires --promote and a stable release'; return 4
     fi
@@ -198,6 +253,7 @@ _rf_build_set_execute() {
     printf 'null\n' > "$work/build-result.json" || return 1
     printf 'null\n' > "$work/packaging-preview.json" || return 1
     printf 'null\n' > "$work/packaging-result.json" || return 1
+    printf 'null\n' > "$work/formulas-plan.json" || return 1
     if [[ -n "$packaging_recipe" ]]; then
         # shellcheck source=src/release_packaging_pipeline.sh
         source "$_RELEASE_FINALIZE_ENTRY_DIR/release_packaging_pipeline.sh" || return 3
@@ -212,6 +268,9 @@ _rf_build_set_execute() {
             .exit_code==0 and .dry_run==true and .publishable==false)
             then .[0].plan else error("invalid build plan preview") end' \
             "$work/build-preview.json" > "$work/execution-plan.json" || return 7
+        if [[ "$update_formulas" == true ]]; then
+            _rf_formula_plan "$work/execution-plan.json" "$work/formulas-plan.json" || return $?
+        fi
         if [[ -n "$packaging_recipe" ]]; then
             _rf_packaging_contract "$work/execution-plan.json" "$work/packaging-preview.json" || return $?
             _rf_packaging_source_preflight "$work/execution-plan.json" "$packaging_source_repo" "$package" "$work" || return $?
@@ -219,10 +278,11 @@ _rf_build_set_execute() {
         if [[ "$dry" == true ]]; then
             jq -cn --args '$ARGS.positional' -- "${forwarded[@]}" > "$work/options.json" || return 1
             jq -cn --slurpfile builds "$work/build-preview.json" --slurpfile options "$work/options.json" \
-                --slurpfile packaging "$work/packaging-preview.json" \
+                --slurpfile formulas "$work/formulas-plan.json" --slurpfile packaging "$work/packaging-preview.json" \
                 '{kind:"dsr-release-finalization-result",status:"planned",exit_code:0,dry_run:true,
                   stage:"build-plan",builds:$builds[0],finalization_options:$options[0],policy_verified:false} |
-                 if $packaging[0]==null then . else .+{packaging:$packaging[0]} end'
+                 if $packaging[0]==null then . else .+{packaging:$packaging[0]} end |
+                 if $formulas[0]==null then . else .+{formulas:{status:"planned",plan:$formulas[0]}} end'
             return $?
         fi
         local build_rc=0 build_set_pin
@@ -254,6 +314,9 @@ _rf_build_set_execute() {
         canonical=$(_rb_plan "$plan") || return $?
     fi
     printf '%s\n' "$canonical" > "$work/plan.json" || return 1
+    if [[ "$update_formulas" == true && -z "$build_plan" ]]; then
+        _rf_formula_plan "$work/plan.json" "$work/formulas-plan.json" || return $?
+    fi
     if [[ -n "$packaging_recipe" ]]; then
         _rf_packaging_contract "$work/plan.json" "$work/packaging-preview.json" || return $?
         if [[ -z "$build_plan" ]]; then
@@ -273,10 +336,11 @@ _rf_build_set_execute() {
         release_bundle "${collect_args[@]}" --dry-run > "$work/collection.json" || return $?
         jq -cn --args '$ARGS.positional' -- "${forwarded[@]}" > "$work/options.json" || return 1
         jq -cn --slurpfile collection "$work/collection.json" --slurpfile options "$work/options.json" \
-            --slurpfile packaging "$work/packaging-preview.json" \
+            --slurpfile formulas "$work/formulas-plan.json" --slurpfile packaging "$work/packaging-preview.json" \
             '{kind:"dsr-release-finalization-result",status:"planned",exit_code:0,dry_run:true,
               stage:"build-set-plan",bundle:$collection[0],finalization_options:$options[0],
-              policy_verified:false} | if $packaging[0]==null then . else .+{packaging:$packaging[0]} end'
+              policy_verified:false} | if $packaging[0]==null then . else .+{packaging:$packaging[0]} end |
+                 if $formulas[0]==null then . else .+{formulas:{status:"planned",plan:$formulas[0]}} end'
         return $?
     fi
     release_bundle "${collect_args[@]}" > "$work/collection.json" || rc=$?
@@ -346,6 +410,26 @@ _rf_build_set_execute() {
         --slurpfile packaging "$work/packaging-result.json" \
         '.+{bundle:$bundle[0]} | (if $builds[0]==null then . else .+{builds:$builds[0]} end) |
          if $packaging[0]==null then . else .+{packaging:$packaging[0]} end' "$work/finalization.json") || return 1
+    if [[ "$update_formulas" == true && "$rc" == 0 ]]; then
+        local formulas formula_rc=0 publication_status
+        publication_status=$(jq -er .status "$work/finalization.json") || return 4
+        if [[ "$publication_status" == ready ]]; then
+            formulas='{"status":"waiting_for_publication","exit_code":1}'
+        else
+            formulas=$(_rf_deliver_matrix_formulas "$work/finalization.json" "$bundle" "$work/plan.json" \
+                "$(<"$work/formulas-plan.json")" "$selected_pin") || formula_rc=$?
+            if ((formula_rc != 0)); then
+                formulas=$(jq -nc --argjson code "$formula_rc" '{status:"failed",exit_code:$code,
+                    error:"Publication evidence could not be admitted for package delivery"}') || return 1
+            fi
+        fi
+        rc=$(jq -er .exit_code <<< "$formulas") || return 4
+        result=$(_rf_set_json formulas "$formulas" <<< "$result") || return 1
+        if ((rc != 0)); then
+            result=$(jq -c --argjson rc "$rc" '.publication_status=.status|.status="incomplete"|.exit_code=$rc' \
+                <<< "$result") || return 1
+        fi
+    fi
     printf '%s\n' "$result"
     return "$rc"
 }
