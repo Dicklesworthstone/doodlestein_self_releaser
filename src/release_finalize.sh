@@ -33,7 +33,7 @@ _rf_build_plan_selection_matches() {
 _rf_build_set_execute() {
     set -uo pipefail
     local plan='' bundle='' dry="${DRY_RUN:-false}" option value work canonical
-    local require_signatures=false prepare_only=false prepared=false create=false promote=false dispatch=''
+    local require_signatures=false prepare_only=false prepared=false create=false promote=false make_latest=false dispatch=''
     local require_provenance=false provenance_builder=''
     local public='' secret='' integrity='' notes='' title='' prerelease=false retry_creation=false
     local dispatch_run='' dispatch_state='' retry_delivery=false format=spdx metadata='' state=''
@@ -69,12 +69,12 @@ _rf_build_set_execute() {
                 case "$option" in --build-set|--bundle-dir|--build-plan|--build-dir|--build-jobs|--packaging-recipe|--packaging-source-repo) ;; *) forwarded+=("$option" "$value") ;; esac
                 shift 2 ;;
             --dry-run) dry=true; shift ;;
-            --require-signatures|--prepare-signatures-only|--prepared-signatures|--create-draft|--promote|--prerelease|--retry-creation|--retry-uncertain|--require-provenance)
+            --require-signatures|--prepare-signatures-only|--prepared-signatures|--create-draft|--promote|--make-latest|--prerelease|--retry-creation|--retry-uncertain|--require-provenance)
                 case "$option" in
                     --require-signatures) require_signatures=true ;; --prepared-signatures) prepared=true ;;
                     --prepare-signatures-only) prepare_only=true; require_signatures=true ;;
                     --require-provenance) require_provenance=true ;;
-                    --create-draft) create=true ;; --promote) promote=true ;; --prerelease) prerelease=true ;;
+                    --create-draft) create=true ;; --promote) promote=true ;; --make-latest) make_latest=true ;; --prerelease) prerelease=true ;;
                     --retry-creation) retry_creation=true ;; --retry-uncertain) retry_delivery=true ;;
                 esac
                 forwarded+=("$option"); shift ;;
@@ -82,6 +82,9 @@ _rf_build_set_execute() {
         esac
     done
     [[ "$dry" =~ ^(true|false)$ ]] || return 4
+    if [[ "$make_latest" == true && ( "$promote" != true || "$prerelease" == true ) ]]; then
+        _rf_log '--make-latest requires --promote and a stable release'; return 4
+    fi
     [[ -z "$packaging_source_repo" || -n "$packaging_recipe" ]] || {
         _rf_log '--packaging-source-repo requires --packaging-recipe'; return 4;
     }
@@ -323,11 +326,13 @@ _rf_build_set_execute() {
     release_finalize "$selected_artifacts" --repo "$repo" --tag "$tag" --sha "$sha" \
         --upload-payloads --build-manifest "$selected_manifest" --build-manifest-sha256 "$selected_pin" \
         "${forwarded[@]}" > "$work/finalization.json" || rc=$?
-    jq -es --argjson rc "$rc" --argjson local_only "$prepare_only" --arg pin "$selected_pin" --arg dir "$integrity" '
+    jq -es --argjson rc "$rc" --argjson local_only "$prepare_only" --argjson latest "$make_latest" --arg pin "$selected_pin" --arg dir "$integrity" '
         length==1 and (.[0]|.kind=="dsr-release-finalization-result" and .exit_code==$rc and
             (if $rc!=0 then true elif $local_only then
                 .status=="prepared" and .stage=="signatures" and .dry_run==false and
                 .build_manifest_sha256==$pin and .integrity_dir==$dir and (.integrity_documents|type=="array" and length>0)
+             elif $latest then (.status=="published" or .status=="complete") and .make_latest==true and
+                .verification.release.draft==false and .verification.release.prerelease==false
              else (.status=="ready" or .status=="published" or .status=="complete") end))' \
         "$work/finalization.json" >/dev/null || return 7
     [[ "$(_slsa_sha256 "$bundle/release/build-manifest.json")" == "$pin" ]] || return 7

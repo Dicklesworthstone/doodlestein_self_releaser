@@ -7,7 +7,7 @@ DSR_BUNDLE_FIXTURES_ONLY=true source "$HERE/test_release_bundle.sh"
 source "$ROOT/src/release_finalize.sh"
 MODE=ready
 release_finalize() {
-    local _root=$1 _manifest='' _repo='' _tag='' _sha='' _promote=false _arg
+    local _root=$1 _manifest='' _repo='' _tag='' _sha='' _promote=false _latest=false _arg
     printf 'call\n' >> "$WORK/calls"
     jq -cn --args '$ARGS.positional' -- "$@" > "$WORK/engine-args.json"
     shift
@@ -17,6 +17,7 @@ release_finalize() {
             --build-manifest) _manifest=$2; shift 2 ;;
             --repo) _repo=$2; shift 2 ;; --tag) _tag=$2; shift 2 ;; --sha) _sha=$2; shift 2 ;;
             --promote) _promote=true; shift ;;
+            --make-latest) _latest=true; shift ;;
             *) shift ;;
         esac
     done
@@ -30,9 +31,11 @@ release_finalize() {
         false-plan) printf '{"kind":"dsr-release-finalization-result","status":"planned","exit_code":0}\n'; return 0 ;;
         drift) printf 'changed manifest\n' >> "$_manifest" ;;
     esac
-    jq -cn --argjson promote "$_promote" '{kind:"dsr-release-finalization-result",
+    [[ "$MODE" != missing-latest ]] || _latest=false
+    jq -cn --argjson promote "$_promote" --argjson latest "$_latest" '{kind:"dsr-release-finalization-result",
         status:(if $promote then "published" else "ready" end),exit_code:0,dry_run:false,
-        verification:{fixture:true},promotion_attempted:$promote}'
+        verification:{fixture:true},promotion_attempted:$promote} |
+        if $latest then .make_latest=true | .verification.release={draft:false,prerelease:false} else . end'
 }
 pipeline() { release_finalize_build_set --build-set "$WORK/plan.json" --bundle-dir "$WORK/bundle" "$@"; }
 make_fixture "$WORK/builds"
@@ -54,7 +57,15 @@ assert 'plan identity supplies repo, tag, commit, payload upload and manifest' j
 assert 'metadata and finalization state default outside immutable payloads' jq -e --arg root "$WORK/bundle" \
     '.[index("--output-dir")+1]==($root+"/metadata") and .[index("--state-dir")+1]==($root+"/finalization")' "$WORK/engine-args.json"
 assert 'promotion, signing and dispatch tool are not silently enabled' jq -e \
-    'index("--promote")==null and index("--require-signatures")==null and index("--tool")==null' "$WORK/engine-args.json"
+    'index("--promote")==null and index("--make-latest")==null and index("--require-signatures")==null and index("--tool")==null' "$WORK/engine-args.json"
+run_code 'installed CLI previews explicit promotion as latest' 0 "$ROOT/dsr" --json release finalize \
+    --build-set "$WORK/plan.json" --bundle-dir "$WORK/latest-preview" --promote --make-latest --dry-run
+assert 'public matrix preview retains the latest policy' jq -e \
+    '.details.finalization_options|index("--make-latest")!=null' "$WORK/result.json"
+run_code 'matrix passes latest intent to the publishing engine' 0 pipeline --promote --make-latest
+assert 'matrix reports the verified latest selection' jq -e '.make_latest and .status=="published"' "$WORK/result.json"
+MODE=missing-latest
+run_code 'ordinary promotion cannot satisfy a latest publication request' 7 pipeline --promote --make-latest
 PIN=$(_slsa_sha256 "$WORK/bundle/release/build-manifest.json")
 MODE=failure
 run_code 'publication failure preserves original engine exit code' 7 pipeline --create-draft

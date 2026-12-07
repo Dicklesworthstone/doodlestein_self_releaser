@@ -15,6 +15,11 @@ trace() { printf '%s\n' "$*" >> "$RF_CASE/calls"; }
 _sbr_require() { trace auth; [[ "${RF_MODE:-}" != noauth ]] || return 3; }
 _sbr_run() { "$@"; }
 _sbr_context() { trace context; cat "$RF_CASE/context.json"; }
+_sbr_api() {
+    [[ "$1" == repos/owner/tool/releases/latest ]] || return 8
+    trace latest
+    cat "$RF_CASE/latest.json" || return 8
+}
 _sbr_inventory() {
     trace inventory
     if [[ "${RF_MODE:-}" == late-inventory && -f "$RF_CASE/verified" ]]; then
@@ -128,7 +133,7 @@ sbom_verify_release() {
         *) printf '%s\n' "$receipt" ;;
     esac
 }
-export -f trace _sbr_require _sbr_run _sbr_context _sbr_inventory _sbr_inventory_sha256
+export -f trace _sbr_require _sbr_run _sbr_context _sbr_api _sbr_inventory _sbr_inventory_sha256
 export -f fixture_local_verify fixture_receipt sbom_generate_artifacts sbom_verify_artifacts sbom_publish_artifacts sbom_verify_release
 export -f fixture_inner_timeout fixture_nested_transport fixture_adapter_transport
 cat > "$WORK/bin/gh" <<'SH'
@@ -139,11 +144,14 @@ printf '%s\n' "$@" > "$RF_CASE/gh.args"
 body="${*: -1}"
 cp "$body" "$RF_CASE/patch.json"
 [[ "$*" == 'api --hostname github.com --method PATCH repos/owner/tool/releases/42 --input '* ]] || exit 9
-jq -e '.=={draft:false,make_latest:"false"}' "$body" >/dev/null || exit 9
+jq -e '.=={draft:false,make_latest:"false"} or .=={draft:false,make_latest:"true"}' "$body" >/dev/null || exit 9
 case "${RF_MODE:-}" in patch-fail) exit 1 ;; patch-noop) echo '{}'; exit 0 ;; esac
 if [[ "${RF_MODE:-}" == cancel-promote ]]; then finalize-cancel-probe || exit $?; fi
 jq '.release.draft=false' "$RF_CASE/context.json" > "$RF_CASE/next.json"
 mv "$RF_CASE/next.json" "$RF_CASE/context.json"
+if [[ "$(jq -r .make_latest "$body")" == true && "${RF_MODE:-}" != latest-noop ]]; then
+    jq '.release' "$RF_CASE/context.json" > "$RF_CASE/latest.json"
+fi
 if [[ "${RF_MODE:-}" == patch-drift ]]; then
     jq '.[0].id+=100' "$RF_CASE/inventory.json" > "$RF_CASE/next.json"
     mv "$RF_CASE/next.json" "$RF_CASE/inventory.json"
@@ -201,6 +209,7 @@ code=204 rc=0 extra=''
 case "${RF_MODE:-}" in
     dispatch-reject) [[ "$repo" != owner/b ]] || code=422 ;;
     dispatch-uncertain) if [[ "$repo" == owner/b ]]; then code=000; rc=28; fi ;;
+    latest-after-first) if [[ "$repo" == owner/a ]]; then printf '%s\n' '{"id":900}' > "$RF_CASE/latest.json"; fi ;;
     dispatch-after-first|dispatch-after-last)
         if [[ ( "$RF_MODE" == dispatch-after-first && "$repo" == owner/a ) ||
               ( "$RF_MODE" == dispatch-after-last && "$repo" == owner/b ) ]]; then
@@ -401,6 +410,57 @@ PY
 
 if [[ "${1:-}" == --large-selection-only ]]; then
     test_finalization_large_selection || failures=$((failures+1))
+    [[ "$failures" -eq 0 ]]; exit $?
+fi
+
+test_latest_promotion() {
+    new_case stable
+    capture run_finalize --make-latest --dry-run
+    check 'latest requires explicit promotion consent' test "$status" -eq 4
+    capture run_finalize --promote --make-latest --dry-run
+    check 'preview describes the latest selection' jq -e '.make_latest and .promote' "$CASE/out"
+    check 'preview requires no GitHub request' test ! -s "$CASE/calls"
+    capture run_finalize
+    check 'a draft can be held for review' test "$status" -eq 0
+    RF_MODE=patch-lost; export RF_MODE
+    capture run_finalize --promote --make-latest
+    check 'promotion reconciles the lost PATCH response against latest' jq -e '
+        .status=="published" and .make_latest and .promotion_transport_exit_code==1' "$CASE/out"
+    check 'one promotion requests the verified stable release as latest' jq -e '.=={draft:false,make_latest:"true"}' "$CASE/patch.json"
+    check 'recovery state retains the promotion decision' jq -e '.phase=="published" and .promotion_make_latest' "$(state_path)"
+    capture run_finalize --promote --make-latest
+    check 'retry re-verifies the latest release' jq -e '.make_latest and .promotion_attempted==false' "$CASE/out"
+    capture run_finalize --promote
+    check 'retry must preserve frozen latest intent' test "$status" -eq 2
+    printf '%s\n' '{"id":1000}' > "$CASE/latest.json"
+    capture run_finalize --promote --make-latest
+    check 'a superseding release prevents stale success' test "$status" -eq 7
+    check 'retry never reassigns latest on an already public release' test "$(count patch)" -eq 1
+
+    new_case latest-failed
+    RF_MODE=latest-noop; export RF_MODE
+    printf '%s\n' '{"id":900}' > "$CASE/latest.json"
+    capture handoff --make-latest
+    check 'publication alone is insufficient when latest did not change' test "$status" -eq 7
+    check 'unverified latest cannot start a downstream handoff' test ! -f "$CASE/posts.jsonl"
+
+    new_case latest-fanout
+    RF_MODE=latest-after-first; export RF_MODE
+    capture handoff --make-latest
+    check 'downstream fanout stops if a different release becomes latest' test "$status" -ne 0
+    check 'only the destination preceding the latest change received an event' test "$(wc -l < "$CASE/posts.jsonl")" -eq 1
+
+    new_case prerelease
+    jq '.release.prerelease=true' "$CASE/context.json" > "$CASE/prerelease.json"
+    mv "$CASE/prerelease.json" "$CASE/context.json"
+    capture run_finalize --promote --make-latest
+    check 'existing prerelease cannot be selected as latest' test "$status" -eq 4
+    check 'prerelease refusal occurs before asset publication' test "$(count publish)" -eq 0
+}
+
+if [[ "${1:-}" == --latest-only ]]; then
+    test_latest_promotion
+    printf 'Latest promotion checks: %s; failures: %s\n' "$checks" "$failures"
     [[ "$failures" -eq 0 ]]; exit $?
 fi
 

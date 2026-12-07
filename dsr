@@ -10142,10 +10142,11 @@ USAGE:
     dsr release finalize --build-set SET --bundle-dir DIR [--dry-run]
     dsr release finalize --build-set SET --bundle-dir DIR --prepare-signatures-only --integrity-dir DIR --public-key FILE [--secret-key FILE]
 
-    dsr release finalize --prepared-receipt FILE --receipt-sha256 HEX --artifacts DIR --build-manifest FILE --integrity-dir DIR --public-key FILE [--create-draft] [--promote]
+    dsr release finalize --prepared-receipt FILE --receipt-sha256 HEX --artifacts DIR --build-manifest FILE --integrity-dir DIR --public-key FILE [--create-draft] [--promote [--make-latest]]
 
 Matrix modes accept the packaging and signing options in docs/RELEASE_BUILDS.md.
 Use --create-draft to create a draft and --promote to publish after verification.
+Add --make-latest to designate the verified stable release as the repository's latest.
 
 OPTIONS:
     --create-response <path>  Absolute path of the preserved private

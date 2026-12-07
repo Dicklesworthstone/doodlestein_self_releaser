@@ -329,6 +329,7 @@ jobs:
           shellcheck -S warning scripts/tests/test_slsa_remote_cli.sh
           timeout 120 bash scripts/tests/test_slsa_remote_cli.sh
           timeout 120 bash scripts/tests/test_release_finalize.sh --large-selection-only
+          timeout 120 bash scripts/tests/test_release_finalize.sh --latest-only
           timeout 120 bash scripts/tests/test_release_bundle_variants.sh --large-plan-only
           timeout 120 bash scripts/tests/test_release_finalize.sh
           timeout 120 bash scripts/tests/test_release_payload_pipeline.sh

@@ -664,6 +664,7 @@ _rf_state_valid() {
             (.manifest_sha256==null or (.manifest_sha256|digest)) and
             (.verification==null or (.verification|type=="object" and .status=="verified")) and
             (.promotion_attempts|type=="number" and .>=0 and .==floor) and
+            (if has("promotion_make_latest") then (.promotion_make_latest|type=="boolean") and .promotion_attempts>0 else true end) and
             (.phase=="preparing" or .phase=="evidence_ready" or .phase=="promoting" or .phase=="published") and
             (if .phase=="preparing" then .verification==null
              else .manifest_sha256!=null and .verification!=null and
@@ -759,13 +760,26 @@ _rf_gate() {
     fi
     _rf_integrity_local_gate "$manifest" "$work" || return $?
     _rf_integrity_assets_gate "$inventory" || return $?
-    _rf_provenance_assets_gate "$inventory"
+    _rf_provenance_assets_gate "$inventory" || return $?
+    if [[ "${_RF_MAKE_LATEST:-false}" == true && "$draft" == false ]]; then
+        _rf_latest "$repo" "$key" || return $?
+    fi
+}
+
+_rf_latest() {
+    local repo="$1" context="$2" observed
+    observed=$(_sbr_api "repos/$repo/releases/latest") || return $?
+    jq -es --argjson expected "$context" '
+        length==1 and (.[0]|.id==$expected.release.id and .node_id==$expected.release.node_id and
+            .tag_name==$expected.release.tag_name and .draft==false and .prerelease==false)
+    ' <<< "$observed" >/dev/null || {
+        _rf_log 'The verified release is not the current public latest release'; return 7;
+    }
 }
 
 _rf_promote() {
-    local repo="$1" id="$2" work="$3"
-    # Do not change tags, title, notes, prerelease mode or latest-release policy.
-    printf '%s\n' '{"draft":false,"make_latest":"false"}' > "$work/promote.json" || return 1
+    local repo="$1" id="$2" work="$3" make_latest="$4"
+    jq -nc --arg latest "$make_latest" '{draft:false,make_latest:$latest}' > "$work/promote.json" || return 1
     _sbr_run gh api --hostname github.com --method PATCH "repos/$repo/releases/$id" \
         --input "$work/promote.json" > "$work/promote.response" 2> "$work/promote.error"
 }
@@ -895,7 +909,7 @@ _rf_execute() {
     set -uo pipefail
     umask 077
     local root='' repo='' tag='' sha='' format=spdx output_dir='' state_dir=''
-    local promote=false dry="${DRY_RUN:-false}"
+    local promote=false _RF_MAKE_LATEST=false dry="${DRY_RUN:-false}"
     local tool='' dispatch_repos='' dispatch_run='' dispatch_root='' retry_uncertain=false
     local selected='' handoff=null dispatch_plan='' dispatch_result=null dispatch_rc=0 payload
     local upload_payloads=false build_manifest='' expected_build_pin='' upload_plan=null payload_result=null
@@ -957,6 +971,7 @@ _rf_execute() {
                 esac
                 shift 2 ;;
             --promote) promote=true; shift ;;
+            --make-latest) _RF_MAKE_LATEST=true; shift ;;
             --create-draft) create_draft=true; shift ;;
             --prerelease) prerelease=true; shift ;;
             --retry-creation) retry_creation=true; shift ;;
@@ -970,6 +985,9 @@ _rf_execute() {
             *) [[ -z "$root" ]] || return 4; root="$1"; shift ;;
         esac
     done
+    if [[ "$_RF_MAKE_LATEST" == true && ( "$promote" != true || "$prerelease" == true ) ]]; then
+        _rf_log '--make-latest requires --promote and a stable release'; return 4
+    fi
     if [[ -n "$receipt_path" ]]; then
         [[ -n "$receipt_pin" && -n "$build_manifest" && -n "$integrity_dir" && -n "$public_key" &&
            -z "$repo$tag$sha$secret_key$expected_build_pin$provenance_builder" &&
@@ -1131,7 +1149,7 @@ _rf_execute() {
         _rf_log 'Draft metadata and --retry-creation require --create-draft'; return 4
     fi
     if [[ "$dry" == true ]]; then
-        jq -nc --arg repo "$repo" --arg tag "$tag" --arg sha "$sha" --arg format "$format" --argjson promote "$promote" --arg selected "$selected" \
+        jq -nc --arg repo "$repo" --arg tag "$tag" --arg sha "$sha" --arg format "$format" --argjson promote "$promote" --argjson latest "$_RF_MAKE_LATEST" --arg selected "$selected" \
             --arg receipt "$receipt_pin" --argjson signed "$require_signatures" --argjson prepared "$prepared_signatures" --arg key "$integrity_token" --slurpfile preparation_docs /dev/fd/3 \
             --slurpfile payload_docs /dev/fd/4 --slurpfile provenance_docs /dev/fd/5 '
             if ($preparation_docs|length)!=1 or ($payload_docs|length)!=1 or ($provenance_docs|length)!=1
@@ -1152,7 +1170,8 @@ _rf_execute() {
                      (if $signed then ["publish and authenticate payload/checksum signatures"] else [] end)+
                      (if $provenance==null then [] else ["publish and authenticate manifest-backed provenance"] end)+
                      ["generate or reuse SBOMs","publish and verify evidence",
-                     (if $promote then "promote without changing latest" else "retain release mode" end)])} |
+                     (if $latest then "promote and verify as latest" elif $promote then "promote without changing latest" else "retain release mode" end)])} |
+             if $latest then .+{make_latest:true} else . end |
              if $receipt=="" then . else .+{prepared_receipt_sha256:$receipt} end end' \
             3<<< "$preparation_plan" 4<<< "$upload_plan" 5<<< "$provenance_policy"
         return $?
@@ -1192,6 +1211,10 @@ _rf_execute_locked() {
     if [[ "$oldhash" != absent ]]; then
         saved=$(jq -cS .plan "$file") || return 2
         _rf_state_valid "$file" "$saved" || { _rf_log 'Invalid finalization state'; return 2; }
+        jq -e --argjson latest "$_RF_MAKE_LATEST" '
+            .promotion_attempts==0 or (.promotion_make_latest // false)==$latest' "$file" >/dev/null || {
+            _rf_log 'Cannot change latest selection after a promotion attempt'; return 2;
+        }
         [[ "$(jq -r '.plan.prepared_receipt_sha256 // ""' "$file")" == "$receipt_pin" ]] || {
             _rf_log 'Cannot change or omit the reviewed preparation receipt on retry'; return 2;
         }
@@ -1237,6 +1260,12 @@ _rf_execute_locked() {
         _rf_log 'Remote release does not match the selected source commit'; return 7;
     }
     initial_draft=$(jq -r '.release.draft' <<< "$context") || return 7
+    if [[ "$_RF_MAKE_LATEST" == true ]]; then
+        jq -e '.release.prerelease==false' <<< "$context" >/dev/null || {
+            _rf_log 'A prerelease cannot be promoted to latest'; return 4;
+        }
+        if [[ "$initial_draft" == false ]]; then _rf_latest "$repo" "$context_key" || return $?; fi
+    fi
     if [[ -n "$selected" ]]; then
         [[ "$initial_draft" == false || "$promote" == true ]] || {
             _rf_log 'Dispatch requires a public release; use --promote for a draft'; return 4;
@@ -1540,14 +1569,15 @@ _rf_execute_locked() {
     _rf_gate "$repo" "$tag" "$sha" "$evidence" "$initial_draft" "$manifest" "$work" || return $?
     local promotion_attempted=false promotion_rc=0 status=ready
     if [[ "$initial_draft" == true && "$promote" == true ]]; then
-        state=$(jq -cS '.promotion_attempts+=1 | .phase="promoting"' <<< "$state") || return 1
+        state=$(jq -cS --argjson latest "$_RF_MAKE_LATEST" '
+            .promotion_attempts+=1 | .promotion_make_latest=$latest | .phase="promoting"' <<< "$state") || return 1
         oldhash=$(_rf_save "$file" "$state" "$oldhash" "$work" "$plan") || return $?
         # Saving intent can fail; no public mutation precedes that durable record.
         sbom_verify_artifacts "$root" --format "$format" --output-dir "$output_dir" \
             ${sbom_selection_args[@]+"${sbom_selection_args[@]}"} >/dev/null || return $?
         _rf_gate "$repo" "$tag" "$sha" "$evidence" true "$manifest" "$work" || return $?
         promotion_attempted=true
-        _rf_promote "$repo" "$(jq -r '.release.id' <<< "$verification")" "$work" || promotion_rc=$?
+        _rf_promote "$repo" "$(jq -r '.release.id' <<< "$verification")" "$work" "$_RF_MAKE_LATEST" || promotion_rc=$?
         if _gh_operation_interrupted "$promotion_rc"; then
             _rf_log "Draft promotion interrupted (exit $promotion_rc); explicit recovery is required"
             return 5
@@ -1605,9 +1635,10 @@ _rf_execute_locked() {
     fi
     local final_result
     final_result=$(jq -nc --arg status "$status" --arg file "$file" \
-        --arg receipt "$receipt_pin" --argjson attempted "$promotion_attempted" --argjson rc "$promotion_rc" --argjson exit_code "$dispatch_rc" \
+        --arg receipt "$receipt_pin" --argjson attempted "$promotion_attempted" --argjson latest "$_RF_MAKE_LATEST" --argjson rc "$promotion_rc" --argjson exit_code "$dispatch_rc" \
         '{kind:"dsr-release-finalization-result",status:$status,exit_code:$exit_code,dry_run:false,
           state_file:$file,promotion_attempted:$attempted,promotion_transport_exit_code:$rc} |
+          if $latest then .+{make_latest:true} else . end |
           if $receipt=="" then . else .+{prepared_receipt_sha256:$receipt} end') || return 1
     final_result=$(_rf_set_json verification "$verification" <<< "$final_result") || return 1
     final_result=$(_rf_set_json dispatch "$dispatch_result" <<< "$final_result") || return 1
@@ -1688,7 +1719,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     case "${1:-}" in
         --help|-h|'')
             printf '%s\n' 'Usage: bash src/release_finalize.sh ARTIFACTS --repo OWNER/REPO --tag vVERSION --sha COMMIT' \
-                'Options: --promote --format spdx|cyclonedx --output-dir DIR --state-dir DIR --dry-run' \
+                'Options: --promote [--make-latest] --format spdx|cyclonedx --output-dir DIR --state-dir DIR --dry-run' \
                 'Draft creation: --create-draft --upload-payloads --build-manifest FILE [--release-name TITLE] [--release-notes-file FILE] [--prerelease] [--retry-creation]' \
                 'Payloads: --upload-payloads --build-manifest FILE (resumable uploads to an existing draft)' \
                 'Manifest identity: --build-manifest-sha256 HEX pins the exact selected build-manifest bytes.' \

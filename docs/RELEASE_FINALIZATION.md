@@ -34,6 +34,16 @@ and SBOMs, and retains the release's draft/public mode. A draft result is labele
 draft. Promotion changes only `draft` and sets `make_latest` to `false`; title,
 notes, tag, target, prerelease mode and latest-release selection are not changed.
 
+For a stable release intended for installers and updaters that follow GitHub's
+`releases/latest` endpoint, pass `--promote --make-latest`. Build plans, build
+sets and publishing from a prepared signing receipt accept this policy. The
+publisher designates latest when it promotes the verified draft, then checks
+the public latest release's ID and tag before reporting success or sending
+downstream events. Prereleases are ineligible. Use the same flags when retrying
+a promotion. If a newer release has since taken over, the retry reports the
+mismatch and preserves the newer selection. A draft can first be finalized
+for review and the latest choice supplied when approving its promotion.
+
 `--format spdx|cyclonedx` selects the inventory format. `--output-dir` defaults to
 the artifact directory. The generator's verified retry path reuses finished SBOMs
 without requiring another Syft scan. `--dry-run` (or `DRY_RUN=true`) validates
