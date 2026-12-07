@@ -1298,9 +1298,15 @@ try:
               "publishable": False, "plan": plan, "plan_sha256": plan_hash, "jobs": args.jobs,
               "admission_timeout": args.admission_timeout, **selection})
         sys.exit(0)
-    require(sys.platform.startswith("linux"), "build-plan execution requires Linux", 3)
-    for tool in ("bash", "jq", "flock", "sha256sum"):
+    imports_only = selected_drivers == {"import"}
+    require(sys.platform.startswith("linux") or (sys.platform == "darwin" and imports_only),
+            "build-plan compiler supervision requires Linux; macOS can import verified builds", 3)
+    # Imported shards use inherited fcntl locks and the bundle's portable
+    # hash reader. Linux compiler workers still require the native tools.
+    for tool in (("bash", "jq") if imports_only else ("bash", "jq", "flock", "sha256sum")):
         require(shutil.which(tool), "missing dependency: " + tool, 3)
+    if imports_only:
+        require(shutil.which("sha256sum") or shutil.which("shasum"), "missing SHA-256 tooling", 3)
     # Evaluate the canonical native policy only after validating every driver.
     # Importing completed artifacts starts no compiler. Any selected compiler
     # still requires admission before the coordinator creates state.
@@ -1313,7 +1319,7 @@ try:
         refusal = json.loads(policy.stdout, object_pairs_hook=pairs)
         if not (policy.returncode == 4 and
                 refusal.get("reason_code") == "RCH_REQUIRED_NATIVE_UNAVAILABLE" and
-                selected_drivers == {"import"}):
+                imports_only):
             sys.stderr.buffer.write(policy.stderr)
             emit(refusal)
             sys.exit(policy.returncode)

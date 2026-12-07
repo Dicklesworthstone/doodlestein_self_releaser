@@ -212,8 +212,12 @@ the frozen plan digest. Omit `--only-job` to run all remaining jobs.
 
 Planning validates the plan and returns `publishable: false` without spawning
 builders, checking host credentials, creating persistent state, or validating
-compiler installations. Live execution requires Linux, Python 3, Bash, jq,
-flock, SHA-256 tooling and the selected builders' dependencies.
+compiler installations. Linux can execute all drivers. A macOS coordinator can
+import verified shards from directories, ZIP files or GitHub Actions artifacts,
+resume existing imports and assemble the release bundle. For a mixed plan on
+macOS, use `--only-job` to select the import jobs. Imports require Python 3,
+Bash 4+, jq and either `sha256sum` or `shasum`. Native and xwin compiler jobs
+require Linux process supervision, flock, sha256sum and the builders' dependencies.
 The output parent must exist. Paths must be absolute and canonical; symlink
 components are refused. Use a new output directory outside source checkouts.
 Xwin run-directory restrictions still apply, including no whitespace in paths.

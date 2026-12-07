@@ -9,6 +9,10 @@ on:
       - src/cargo_sources.sh
       - src/config.sh
       - src/packaging.sh
+      - src/release_build_archive.sh
+      - src/release_builds.sh
+      - src/release_bundle.sh
+      - scripts/tests/test_release_build_export.sh
       - scripts/tests/test_act_runner_native.sh
       - scripts/tests/test_cargo_cache.sh
       - scripts/tests/test_native_single_archives.sh
@@ -55,6 +59,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/dsr-test-bin"
           GOBIN="$RUNNER_TEMP/dsr-test-bin" go install github.com/mikefarah/yq/v4@v4.47.1
           echo "$RUNNER_TEMP/dsr-test-bin" >> "$GITHUB_PATH"
+      - name: Export and import portable release shards
+        shell: bash
+        run: bash scripts/tests/test_release_build_export.sh
       # This gate runs the generated floor shim through genuine Rustup/Cargo
       # and Zig on macOS, producing both Linux GNU architectures at glibc 2.28.
       - name: Qualify macOS to Linux glibc-floor toolchain identity

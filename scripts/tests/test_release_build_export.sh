@@ -38,6 +38,26 @@ assert 'receiver retained the original manifest bytes' cmp -s "$producer/manifes
 assert 'imported binary is executable' test -x "$WORK/consumer/completed/linux/artifacts/tool-linux"
 assert 'receiver retained identical payload bytes' cmp -s "$producer/artifacts/tool-linux" "$WORK/consumer/completed/linux/artifacts/tool-linux"
 
+# Exercise the same Python descriptor locks and shasum path used by a Mac
+# without GNU coreutils or util-linux, including the final bundle collector.
+mkdir "$WORK/portable-bin" || exit 1
+for tool in env bash python3 jq find cp mv mktemp mkdir chmod shasum awk wc cat ln rm date basename dirname sort sed stat cmp; do
+    location=$(command -v "$tool") || exit 1
+    ln -s "$location" "$WORK/portable-bin/$tool" || exit 1
+done
+run_code 'pinned ZIP imports with Python locking and shasum' 0 env PATH="$WORK/portable-bin" \
+    bash "$ROOT/src/release_builds.sh" --plan "$WORK/plan.json" --output-dir "$WORK/portable-import"
+assert 'portable verification assembles the identical selected executable' cmp -s \
+    "$producer/artifacts/tool-linux" "$WORK/portable-import/bundle/release/artifacts/tool-linux"
+if [[ "$(uname -s)" == Darwin ]]; then
+    jq '.required_targets=["windows/amd64"] | .builds=[{id:"windows", driver:"xwin", targets:.required_targets,
+        project:"/absent/project",toolchain_manifest:"/absent/toolchain",toolchain_sha256:("a"*64),binary:"tool"}]' \
+        "$WORK/plan.json" > "$WORK/compile.json"
+    run_code 'Mac refuses compiler supervision before making state' 3 "$ROOT/dsr" --json release build-plan \
+        --plan "$WORK/compile.json" --output-dir "$WORK/unsupported"
+    assert 'compiler refusal leaves no state' test ! -e "$WORK/unsupported"
+fi
+
 # Two independent producers share a scheduling platform, but own different
 # compiler variants. Model their receipts and run the real archive coordinator.
 for abi in gnu musl; do
