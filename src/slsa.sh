@@ -447,11 +447,12 @@ _slsa_manifest_statement() {
         # additional successful builds from filenames or summary counts.
         (.build_environments // []) as $environments |
         .source as $source |
+        (.bundle_evidence.asset_partitioned == true) as $named |
         if has("build_environments") and (.build_environments | type != "array" or
             (all(.[]; type == "object" and (.target | target) and
                 (.target_triple | optional_triple) and
                 (.target as $t | $targets | index($t) != null)) | not) or
-            ((map([.target,.target_triple // ""]) | unique | length) != length))
+            ((map([(if $named then .component_id else null end),.target,.target_triple // ""]) | unique | length) != length))
         then error("invalid build environment coverage") else . end |
         # Retain the existing optional legacy environment contract. When a
         # receipt does declare compiler/source selectors, they cannot disagree
@@ -472,10 +473,11 @@ _slsa_manifest_statement() {
         if any($environments[] | select(.method == "pinned-cargo-xwin");
             (pinned_xwin_sdk_selection | not))
         then error("pinned xwin environment lacks matching compiler-selected SDK observations") else . end |
-        ($platform_artifacts | group_by(.target) | map(
+        def build_tasks($payloads; $receipts):
+            ($payloads | group_by(.target) | map(
             .[0].target as $platform |
             (map(.target_triple // "") | unique) as $triples |
-            [$environments[] | select(.target == $platform)] as $receipts |
+            [$receipts[] | select(.target == $platform)] as $receipts |
             if ($triples | length) > 1 then
                 if ($triples | index("")) != null then
                     error("variant artifact lacks an explicit compiler identity")
@@ -495,7 +497,36 @@ _slsa_manifest_statement() {
                      $triples[0] != "" and .target_triple != $triples[0]) then
                 error("build environment differs from artifact variant")
             else [{target:$platform}] end
-        ) | add | sort_by(.target,.target_triple)) as $tasks |
+        ) | add | sort_by(.target,.target_triple));
+        (if $named then
+            .component_builds as $components |
+            .artifacts as $all |
+            (.packaging_evidence.kind=="manifest-bound-packaging" and
+                (.packaging_evidence.source_manifest_sha256|sha) and (.packaging_evidence.recipe_sha256|sha)) as $packaged |
+            if .bundle_evidence.kind!="manifest-bound-build-set" or (.bundle_evidence.plan_sha256|sha|not) or
+                ($components|type!="array" or length==0 or
+                    (all(.[]; (.id|name) and (.manifest_sha256|sha) and (.run_id|text) and
+                        (.targets|type=="array" and length>0 and all(.[];target)) and
+                        (.asset_names|type=="array" and length>0 and all(.[];name)))|not) or
+                    (map(.id|ascii_downcase)|unique|length)!=length) or
+                ([$components[].asset_names[]|ascii_downcase] | length!=(unique|length)) or
+                any($all[]; . as $a | .component_ids|type!="array" or
+                    ((unique|length)!=length) or
+                    (if $packaged then length==0 and $a.target!="additional" else length!=1 end) or
+                    any(.[]; . as $id | all($components[]; .id!=$id))) or
+                any($environments[]; . as $e | all($components[]; .id!=$e.component_id or (.targets|index($e.target))==null))
+            then error("invalid component build or asset ownership") else . end |
+            [$components[] | . as $c |
+                [$all[]|select(.component_ids|index($c.id)!=null)] as $owned |
+                ($owned|map(select(.target!="additional"))) as $payloads |
+                if ($payloads|map(.target)|unique)!=($c.targets|sort) or
+                    (($packaged|not) and ($owned|map(.name)|sort)!=($c.asset_names|sort)) or
+                    ($c|has("variants")) and
+                        (($payloads|map({target,target_triple})|unique)!=($c.variants|sort))
+                then error("release differs from component asset or compiler selection") else
+                    build_tasks($payloads; [$environments[]|select(.component_id==$c.id)])[] + {component_id:$c.id}
+                end]
+        else build_tasks($platform_artifacts; $environments) end) as $tasks |
         if (.summary | type != "object" or (.total | count | not) or (.success | count | not) or
             .failed != 0 or .total != .success or .total != ($tasks | length)) or
            ((.artifacts | map(.name) | unique | length) != (.artifacts | length)) or
@@ -538,7 +569,7 @@ _slsa_manifest_statement() {
                  # Untyped producer records remain untyped.
                  (if .target_triple != null
                   then {target_triple:.target_triple} else {} end)))} +
-             (if any($tasks[]; .target_triple != null) then {build_tasks:$tasks} else {} end))}
+             (if $named or any($tasks[]; .target_triple != null) then {build_tasks:$tasks} else {} end))}
     ' "$manifest") || { _slsa_log 'Invalid or incomplete DSR build manifest'; return 4; }
     [[ "$(_slsa_sha256 "$manifest")" == "$digest" ]] || return 1
     printf '%s\n' "$statement"

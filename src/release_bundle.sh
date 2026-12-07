@@ -45,6 +45,17 @@ _rb_plan() {
             (if has("target_triple") then (.target_triple|triple) else true end) and
             (.archive_format|.=="tar.gz" or .=="tar.xz" or .=="zip" or .=="binary" or .=="none")) and
             (map(.name|ascii_downcase)|unique|length)==length;
+        def named: any(.builds[]; has("asset_names"));
+        def ownership:
+            .required_assets as $assets |
+            ($assets|assets) and
+            all(.builds[]; . as $job |
+                (.asset_names|type=="array" and length>0 and all(.[];name)) and
+                ([$assets[] | select(.name as $n | $job.asset_names | index($n)!=null) |
+                  select(.target!="additional") | .target] | unique)==($job.targets|sort) and
+                all($assets[] | select(has("target_triple") and (.name as $n | $job.asset_names | index($n)!=null));
+                    {target,target_triple} as $v | ($job.variants==null or any($job.variants[]; .==$v)))) and
+            ([.builds[].asset_names[]]|sort)==($assets|map(.name)|sort);
         if length==1 then .[0] else error("expected one build-set plan") end |
         if type=="object" and
             (del(.required_assets,.required_variants)|keys)==["builds","repo","required_targets","schema_version","source_sha","tag","tool"] and
@@ -56,27 +67,29 @@ _rb_plan() {
             (if has("required_assets") then (.required_assets|assets) and
                 ([.required_assets[]|select(.target!="additional")|.target]|unique|sort)==(.required_targets|sort) else true end) and
             (.builds|type=="array" and length>0 and length<=100 and all(.[];
-                type=="object" and (del(.variants,.executable_assets)|keys)==["artifacts_dir","id","manifest","manifest_sha256","targets"] and
+                type=="object" and (del(.asset_names,.variants,.executable_assets)|keys)==["artifacts_dir","id","manifest","manifest_sha256","targets"] and
                 (if has("executable_assets") then (.executable_assets|type=="array" and
                     all(.[];name) and (map(ascii_downcase)|unique|length)==length) else true end) and
                 (.id|name) and (.manifest|path) and (.artifacts_dir|path) and
                 (.manifest_sha256|hash) and (.targets|targets))) and
             ((.builds|map(.id)|unique|length)==(.builds|length)) and
+            (if named then ownership else true end) and
             (if has("required_variants") then
                 (.required_variants|variants) and
                 ([.required_variants[].target]|unique|sort)==(.required_targets|sort) and
                 all(.builds[]; (.variants|variants) and
                     ([.variants[].target]|unique|sort)==(.targets|sort)) and
-                ([.builds[].variants[]]|sort_by(.target,.target_triple))==
+                ((if named then [.builds[].variants[]]|unique else [.builds[].variants[]] end)|sort_by(.target,.target_triple))==
                     (.required_variants|sort_by(.target,.target_triple)) and
                 (.required_variants as $variants |
                     all(.required_assets[]? | select(has("target_triple"));
                         {target,target_triple} as $identity | any($variants[]; .==$identity)))
              else
                 all(.builds[]; has("variants")|not) and
-                (([.builds[].targets[]]|sort)==(.required_targets|sort))
+                ((if named then [.builds[].targets[]]|unique else [.builds[].targets[]]|sort end)==(.required_targets|sort))
              end)
         then .required_targets|=sort | .builds|= (map(.targets|=sort | if has("executable_assets") then .executable_assets|=sort else . end)|sort_by(.id)) |
+            (if named then .builds|=map(.asset_names|=sort) else . end) |
             (if has("required_variants") then
                 .required_variants|=sort_by(.target,.target_triple) |
                 .builds|=map(.variants|=sort_by(.target,.target_triple))
@@ -152,7 +165,10 @@ _rb_shard_manifest() {
             .summary.total==($input.variants|length)
          else true end) and
         (if $p|has("required_assets") then
-            if $p|has("required_variants") then
+            if $input|has("asset_names") then
+                (.artifacts|map(.name)|sort)==$input.asset_names and
+                all(.artifacts[]; . as $a | any($p.required_assets[]; matches_asset(.; $a)))
+            elif $p|has("required_variants") then
                 # Same-platform shards own disjoint variants. Their combined
                 # exact asset contract is enforced again before publication.
                 # A typed public name belongs to its selected compiler, never
@@ -266,7 +282,9 @@ _rb_aggregate_manifest() {
     jq -csS --slurpfile state "$output/state.json" '
         $state[0] as $s | $s.plan as $p | . as $builds |
         ($builds|map(.source.dependencies|sort_by(.relative_path))|unique) as $deps |
-        ($builds|map(.artifacts[])|sort_by(.name)) as $artifacts |
+        ($p.builds[0]|has("asset_names")) as $named |
+        ([$builds|to_entries[]|. as $e|.value.artifacts[]|
+            if $named then .+{component_ids:[$p.builds[$e.key].id]} else . end]|sort_by(.name)) as $artifacts |
         # Shards are already validated against their exact task receipts.
         # Two native ABIs on one routing platform are two successful builds,
         # not one; compatibility aliases are never additional builds.
@@ -278,13 +296,16 @@ _rb_aggregate_manifest() {
          source:{git_sha:$p.source_sha,git_ref:("refs/tags/"+$p.tag),dependencies:$deps[0]},
          requested_targets:$p.required_targets,status:"success",
          summary:{total:$task_count,success:$task_count,failed:0},
-         artifacts:$artifacts,build_environments:[$builds[]|.build_environments[]?],
+         artifacts:$artifacts,build_environments:[$builds|to_entries[]|. as $e|.value.build_environments[]?|
+             if $named then .+{component_id:$p.builds[$e.key].id} else . end],
          component_builds:[$p.builds|to_entries[]|. as $e |
              {id:$e.value.id,targets:$e.value.targets,manifest_sha256:$e.value.manifest_sha256,
               run_id:$builds[$e.key].run_id} +
+             (if $named then {asset_names:$e.value.asset_names} else {} end) +
              (if $p|has("required_variants") then {variants:$e.value.variants} else {} end)],
          bundle_evidence:{kind:"manifest-bound-build-set",repo:$p.repo,plan_sha256:$s.plan_sha256,
              authenticated:false,repository_binding:"operator-selected"}} |
+        (if $named then .bundle_evidence.asset_partitioned=true else . end) |
         (if $p|has("required_assets") then .required_assets=$p.required_assets else . end) |
         if $p|has("required_variants") then .required_variants=$p.required_variants else . end
         end' "$work/manifests.jsonl" > "$work/build-manifest.json" || return 7

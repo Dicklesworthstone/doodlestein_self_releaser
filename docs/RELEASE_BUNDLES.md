@@ -10,7 +10,7 @@ SHA-256. An individual successful build cannot silently redefine the complete
 release as its own subset of platforms. The selected manifests must agree on
 tool, version, source commit and sibling dependency revisions. Every required
 target must appear exactly once across the input manifests unless the plan
-explicitly partitions native compiler variants as described below. Aliases
+partitions native compiler variants or assigns named assets to its jobs. Aliases
 within one manifest remain separate assets. Conflicting release filenames,
 including case-only collisions, are rejected.
 
@@ -408,3 +408,17 @@ Run the offline regression suite with:
 ```bash
 bash scripts/tests/test_release_bundle.sh
 ```
+
+## Build separate executables for the same platform
+
+For a workspace that builds its client, daemon and worker in independent jobs,
+declare all three binaries in the set's `required_assets`. Give **each** job
+an `asset_names` array containing its share, such as `["rch"]`, `["rchd"]`
+and `["rch-wkr"]`. Jobs may then target the same platform and compiler ABI.
+Each selected name (including aliases and shared files) needs exactly one owner.
+Each producer's pinned manifest must match that job's complete selection.
+
+The release manifest records each component's original manifest digest,
+environment observations and assets. Packaging can place several jobs' binaries
+in one archive. The archive and its aliases retain all contributing component
+IDs, and the provenance records each successful build.
