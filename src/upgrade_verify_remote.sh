@@ -14,15 +14,6 @@ source "$_DSR_UPGRADE_REMOTE_DIR/host_health.sh" || { return 3 2>/dev/null || ex
 source "$_DSR_UPGRADE_REMOTE_DIR/upgrade_verify.sh" || { return 3 2>/dev/null || exit 3; }
 UPGRADE_VERIFY_TIMEOUT=$_DSR_UPGRADE_REQUESTED_TIMEOUT
 
-_upgrade_host_platform() {
-    local os arch
-    os=$(uname -s) && arch=$(uname -m) || return 3
-    case "$os" in Linux) os=linux ;; Darwin) os=darwin ;; FreeBSD) os=freebsd ;; *) return 3 ;; esac
-    case "$arch" in x86_64|amd64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; i386|i486|i586|i686) arch=386 ;; armv7l) arch=armv7 ;; *) return 3 ;; esac
-    dsr_platform_is_supported "$os/$arch" || return 3
-    printf '%s/%s\n' "$os" "$arch"
-}
-
 # An unused controller checkout may belong to a different operating system.
 # Require a native absolute path only when source execution is requested.
 _upgrade_host_source_path_valid() {
@@ -48,7 +39,7 @@ _upgrade_host_recipe() {
         return 4
     }
     recipe=$(_config_read_single_mapping_json "$config") || return $?
-    if ! selected=$(jq -ce --arg host "$host" --arg tool "$tool" --argjson build "$build_requested" '
+    if ! selected=$(jq -ce --arg host "$host" --arg platform "$platform" --arg tool "$tool" --argjson build "$build_requested" '
         select(type == "object") |
         select((has("upgrade_source_paths") | not) or
             (.upgrade_source_paths | type == "object" and
@@ -61,8 +52,9 @@ _upgrade_host_recipe() {
                      elif $source | has("local_path") then $source.local_path else "" end),
          upgrade_check_args:(if $source | has("upgrade_check_args") then $source.upgrade_check_args
                              else ["upgrade","--check"] end)} |
-        reduce ["language","source_subdir","source_entry","source_package",
-                "source_features","source_no_default_features","source_go_tags"][] as $field
+        reduce (["language","source_subdir","source_entry","source_package",
+                "source_features","source_no_default_features","source_go_tags"] +
+                (if $source.language == "bash" then ["workspace_binaries","workspace_binaries_by_target","target_triples"] else [] end))[] as $field
             (.; if $source | has($field) then .[$field] = $source[$field] else . end) |
         select((.binary_name | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9_.+-]*$") and
                     (test("[[:cntrl:]]") | not)) and
@@ -71,6 +63,7 @@ _upgrade_host_recipe() {
                    all(.[]; type == "string" and length > 0 and length <= 4096 and
                        (test("[[:cntrl:]]") | not)))) |
         select((has("language") | not) or (.language | IN("go","rust","bun","typescript")) or
+            (.language == "bash" and ($platform | startswith("windows/") | not)) or
             (.language == "python" and ($build | not))) |
         select(all(["source_subdir","source_entry","source_package"][];
             . as $field | $source | (has($field) | not) or
@@ -97,6 +90,10 @@ _upgrade_host_recipe() {
         return 4
     fi
     source_path=$(jq -r .local_path <<< "$selected") || return 4
+    if jq -e '.language == "bash"' <<< "$selected" >/dev/null; then
+        _upgrade_bash_entries "$platform" '' "$(jq -r .binary_name <<< "$selected")" \
+            <<< "$selected" >/dev/null || { log_error "Invalid Bash updater family for $tool"; return 4; }
+    fi
     [[ "$build_requested" != true ]] || path_platform="$platform"
     if [[ -n "$source_path" ]] && ! _upgrade_host_source_path_valid "$source_path" "$path_platform"; then
         log_error "Upgrade source path must be absolute for $tool on $host ($path_platform)"
@@ -216,7 +213,7 @@ _upgrade_host_unix_run() (
             fi
         fi
         local -a compilers=()
-        case "$language" in go) compilers=(go) ;; rust) compilers=(cargo rustc) ;; bun|typescript) compilers=(bun) ;; esac
+        case "$language" in bash) compilers=(git bash) ;; go) compilers=(go) ;; rust) compilers=(cargo rustc) ;; bun|typescript) compilers=(bun) ;; esac
         for compiler in ${compilers[@]+"${compilers[@]}"}; do
             if ! command -v "$compiler" >/dev/null; then
                 _upgrade_host_error "$request" 3 "Missing worker compiler: $compiler" dependency |
@@ -289,6 +286,7 @@ _upgrade_host_windows_program() {
 _upgrade_host_execute() (
     local host="$1" config="$2" request="$3" host_timeout="$4"
     local platform connection destination program result status=0 diagnostics work code remote_command
+    local bash_providers=null libc
     local -a runner=()
     platform=$(jq -r .platform <<< "$config") || return 4
     connection=$(jq -r .connection <<< "$config") || return 4
@@ -331,10 +329,16 @@ _upgrade_host_execute() (
     diagnostics=$(cat "$work/diagnostics") || diagnostics=''
     [[ -z "$diagnostics" ]] || printf '%s\n' "$diagnostics" >&2
     result=$(cat "$work/result.json") || result=''
+    if jq -e '.config.language == "bash"' <<< "$request" >/dev/null &&
+       jq -e '.built_from_source == true' <<< "$result" >/dev/null 2>&1; then
+        libc=$(jq -er '.bash_source.libc | select(type=="string" and IN("","gnu","musl"))' <<< "$result") &&
+            bash_providers=$(jq -c '.config' <<< "$request" |
+                _upgrade_bash_entries "$platform" "$libc" "$(jq -r '.config.binary_name' <<< "$request")") || bash_providers=null
+    fi
     # Accept only the selected tool, platform and version, and require the
     # worker process status to agree with its receipt. A stale or malformed
     # stdout record cannot turn a transport failure into successful checking.
-    if ! result=$(jq -ces --argjson request "$request" --argjson code "$status" '
+    if ! result=$(jq -ces --argjson request "$request" --argjson code "$status" --argjson providers "$bash_providers" '
         select(length == 1) | .[0] |
         select(type == "object" and .tool == $request.tool and
             .binary == $request.config.binary_name and .verification_exit_code == $code and
@@ -349,6 +353,13 @@ _upgrade_host_execute() (
             ($request.version=="" or .latest_version == ($request.version | ltrimstr("v"))))) |
         select((.built_from_source != true or $request.config.language != "go") or
             .go_tags == ($request.config.source_go_tags // [])) |
+        select(.status != "passed" or $request.config.language != "bash" or
+            ((.built_from_source | type == "boolean") and
+             (if .built_from_source then
+                ($providers != null and (.bash_source.source_commit | test("\\A([0-9a-f]{40}|[0-9a-f]{64})\\z")) and
+                 (.bash_source.entries | map({name,entry}) == $providers and
+                    all(.[]; .mode=="100755" and (.sha256 | test("\\A[0-9a-f]{64}\\z")))))
+              else ($request.build_from_source | not) end))) |
         select($code != 0 or .status == "passed" or .status == "skipped") |
         select(if $code == 5 then .status == "interrupted" else .status != "interrupted" end)
     ' <<< "$result" 2>/dev/null); then
@@ -497,6 +508,17 @@ upgrade_verify_hosts() (
     return "$status"
 )
 
+_upgrade_bash_plan_valid() {
+    local policies request platform primary
+    policies=$(jq -c '.checks[].request | select(.config.language == "bash")') || return 4
+    [[ -n "$policies" ]] || return 0
+    while IFS= read -r request; do
+        platform=$(jq -er .expected_platform <<< "$request") || return 4
+        primary=$(jq -er .config.binary_name <<< "$request") || return 4
+        jq -c .config <<< "$request" | _upgrade_bash_entries "$platform" '' "$primary" >/dev/null || return 4
+    done <<< "$policies"
+}
+
 # Execute the exact host/recipe selection admitted by --prepare-plan. Release
 # and fallback keep this object in caller memory before publication, so later
 # configuration edits cannot reroute a post-release check or change its argv.
@@ -530,7 +552,7 @@ upgrade_verify_hosts_plan() (
                 (.ssh_host | text and length > 0 and length <= 4096 and
                     test("^[^[:space:][:cntrl:]-][^[:space:][:cntrl:]]*$"))) and
             (.request.expected_platform == .host_config.platform) and
-            (.request | .build_from_source as $build | type == "object" and
+            (.request | .build_from_source as $build | .expected_platform as $platform | type == "object" and
                 (.tool | text and test("^[A-Za-z0-9][A-Za-z0-9_.+-]*$")) and
                 (.version | text and length <= 256 and (startswith("-") | not)) and
                 ([.build_from_source,.discover,.explicit_check_args] | all(.[]; type == "boolean")) and
@@ -541,6 +563,7 @@ upgrade_verify_hosts_plan() (
                     (.upgrade_check_args | type == "array" and length > 0 and length <= 64 and
                         all(.[]; text and length > 0 and length <= 4096)) and
                     ((has("language") | not) or (.language | IN("go","rust","bun","typescript")) or
+                        (.language == "bash" and ($platform | startswith("windows/") | not)) or
                         (.language == "python" and ($build | not))) and
                     all(["source_subdir","source_entry","source_package"][];
                         . as $field | $config | (has($field) | not) or (.[$field] | text)) and
@@ -554,7 +577,7 @@ upgrade_verify_hosts_plan() (
                         (.source_go_tags | type == "array" and length <= 64 and length == (unique | length) and
                             all(.[]; type == "string" and length > 0 and length <= 128 and
                                 test("\\A[A-Za-z0-9_][A-Za-z0-9_.]*\\z")))))))))
-    ' <<< "$plan" 2>/dev/null); then
+    ' <<< "$plan" 2>/dev/null) || ! _upgrade_bash_plan_valid <<< "$plan"; then
         log_error 'Invalid retained upgrade verification plan'
         if $structured; then
             jq -nc --argjson dry "$dry_run" '

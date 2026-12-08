@@ -67,7 +67,7 @@ upgrade_verify_tool() (
 
     local binary_name
     binary_name=$(_upgrade_tool_binary_name "$tool_name")
-    local built=false build_planned=false output="" exit_code=null latest_version="" platform source_go_tags=null
+    local built=false build_planned=false output="" exit_code=null latest_version="" platform source_go_tags=null bash_source=null
     platform="$(uname -s | tr '[:upper:]' '[:lower:]')/$(uname -m)"
 
     # Both public output modes report the same attempt. A check that never
@@ -79,13 +79,14 @@ upgrade_verify_tool() (
             --arg platform "$platform" --arg status "$verdict" --arg error "$error" \
             --arg expected "${version#v}" --arg latest "$latest_version" \
             --argjson dry_run "$dry_run" --argjson built "$built" \
-            --argjson plan "$build_planned" --argjson code "$exit_code" --argjson go_tags "$source_go_tags" '
+            --argjson plan "$build_planned" --argjson code "$exit_code" --argjson go_tags "$source_go_tags" --argjson bash_source "$bash_source" '
             {tool:$tool, binary:$binary, platform:$platform, status:$status,
              dry_run:$dry_run, built_from_source:$built, build_planned:$plan,
              found_asset:($status == "passed"), exit_code:$code,
              expected_version:(if $expected == "" then null else $expected end),
              latest_version:(if $latest == "" then null else $latest end), output:.}
              + (if $built and $go_tags != null then {go_tags:$go_tags} else {} end)
+             + (if $built and $bash_source != null then {bash_source:$bash_source} else {} end)
              + (if $error == "" then {} else {error:$error} end)'
     }
 
@@ -128,8 +129,12 @@ upgrade_verify_tool() (
             bin_path="<$binary_name built from $repo_dir>"
         else
             log_info "Building $binary_name from source for $tool_name..."
-            local build_status=0
-            bin_path=$(_upgrade_build_tool "$tool_name" "$repo_dir" "$binary_name") || build_status=$?
+            local build_status=0 build_result
+            build_result=$(_upgrade_build_tool "$tool_name" "$repo_dir" "$binary_name" --report) || build_status=$?
+            if ((build_status == 0)); then
+                bin_path=$(jq -er .path <<< "$build_result") &&
+                    bash_source=$(jq -c .bash_source <<< "$build_result") || build_status=6
+            fi
 
             if [[ "$build_status" != 0 || -z "$bin_path" || ! -f "$bin_path" ||
                   ! -x "$bin_path" || -L "$bin_path" ]]; then
@@ -193,7 +198,13 @@ upgrade_verify_tool() (
     fi
 
     exit_code=0
-    output=$(run_with_timeout "$UPGRADE_VERIFY_TIMEOUT" "$bin_path" "${check_args[@]}" 2>&1) || exit_code=$?
+    local -a command=("$bin_path" "${check_args[@]}")
+    if [[ "$bash_source" != null ]]; then
+        # Resolve sibling commands as they would be resolved after installing
+        # this family. Only the updater receives this private PATH.
+        command=(env -u BASH_ENV -u ENV "PATH=$built_tmpdir:$PATH" "$BASH" --noprofile --norc -p -- "$bin_path" "${check_args[@]}")
+    fi
+    output=$(run_with_timeout "$UPGRADE_VERIFY_TIMEOUT" "${command[@]}" 2>&1) || exit_code=$?
     latest_version=$(_upgrade_extract_latest_version "$output")
 
     if _upgrade_command_cancelled "$exit_code"; then
@@ -741,6 +752,85 @@ _upgrade_source_cargo_arguments() (
     return 0
 )
 
+_upgrade_host_platform() {
+    local os arch
+    os=$(uname -s) && arch=$(uname -m) || return 3
+    case "$os" in Linux) os=linux ;; Darwin) os=darwin ;; FreeBSD) os=freebsd ;; *) return 3 ;; esac
+    case "$arch" in x86_64|amd64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; i386|i486|i586|i686) arch=386 ;; armv7l) arch=armv7 ;; *) return 3 ;; esac
+    dsr_platform_is_supported "$os/$arch" || return 3
+    printf '%s/%s\n' "$os" "$arch"
+}
+
+# Select the native source family, never a fallback release ABI. Helpers in
+# this list share the primary's installed directory and checkout subdirectory.
+_upgrade_bash_entries() {
+    jq -ce --arg platform "$1" --arg libc "$2" --arg primary "$3" '
+        def name: type == "string" and length <= 255 and test("\\A[A-Za-z0-9][A-Za-z0-9._+-]*\\z") and
+            (contains("..") | not) and (ascii_downcase | endswith(".sha256") | not);
+        def family: type == "array" and length == (unique | length) and all(.[]; name)
+            and (length == 0 or index($primary) != null);
+        def path: type == "string" and test("\\A[A-Za-z0-9_][A-Za-z0-9._+/-]*\\z") and
+            (split("/") | all(.[]; . != "" and . != "." and . != ".." and . != ".git"));
+        def triples: if type == "array" then . else [.] end;
+        . as $c |
+        (if has("workspace_binaries") then .workspace_binaries else [] end) as $base |
+        (if has("workspace_binaries_by_target") then .workspace_binaries_by_target else {} end) as $overrides |
+        select(($primary | name) and ($base | family) and
+            ((has("source_subdir") | not) or (.source_subdir | . == "." or path)) and
+            ((has("source_entry") | not) or (.source_entry | . == "" or path)) and
+            ((has("source_package") | not) or .source_package == "") and
+            ((has("source_features") or has("source_no_default_features") or has("source_go_tags")) | not) and
+            ($overrides | type == "object" and all(to_entries[];
+                (.value | family) and (.key | split("@") as $parts |
+                    ($parts[0] | test("\\A[a-z0-9]+/[a-z0-9_]+\\z")) and
+                    (($parts|length)==1 or (($parts|length)==2 and
+                        ($c.target_triples[$parts[0]] | triples | index($parts[1]) != null))))))) |
+        (.target_triples[$platform] // [] | triples) as $triples |
+        select($triples | all(.[]; type == "string" and test("\\A[A-Za-z0-9][A-Za-z0-9._-]*\\z"))) |
+        (if $platform | startswith("linux/") then
+            ([$triples[] | select($libc != "" and (split("-")[-1] | startswith($libc)))][0] // "")
+         else ($triples[0] // "") end) as $triple |
+        ($overrides[$platform + "@" + $triple] // $overrides[$platform] // $base) |
+        if length == 0 then [$primary] else . end |
+        map(. as $name | ($c.source_subdir // ".") as $dir |
+            {name:$name,entry:((if $dir == "." then "" else $dir + "/" end) +
+                (if $name == $primary and ($c.source_entry // "") != "" then $c.source_entry else $name end))})'
+}
+
+_upgrade_build_bash_tool() (
+    local config="$1" primary="$2" root="$3" tree="$4" entry="$5" work="$6" limit="$7"
+    local platform libc='' commit providers names name path digest evidence
+    local _ISB_CHECKOUT_ROOT="$root" _ISB_SOURCE_GRAPH
+    local -a binaries=()
+    platform=$(_upgrade_host_platform) || return 4
+    if [[ "$platform" == linux/* ]]; then
+        # shellcheck source=SCRIPTDIR/toolchain_detect.sh
+        source "$_DSR_UPGRADE_VERIFY_DIR/toolchain_detect.sh" || return 3
+        libc=$(_tc_bootstrap_linux_libc 2>/dev/null) || libc=''
+    fi
+    providers=$(_upgrade_bash_entries "$platform" "$libc" "$primary" <<< "$config") || return 4
+    names=$(jq -er '.[].name' <<< "$providers") || return 4
+    mapfile -t binaries <<< "$names"
+    [[ "$(_isb_git -C "$root" rev-parse --show-toplevel)" == "$root" ]] || return 4
+    commit=$(_isb_acquisition_git 4 -C "$root" rev-parse --verify 'HEAD^{commit}') || return $?
+    [[ "$commit" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || return 4
+    _ISB_SOURCE_GRAPH=$(jq -nc --arg commit "$commit" '[{path:"",source_commit:$commit}]') || return 1
+    mkdir "$work/.build" || return 1
+    _isb_compile bash "$tree" "$work/.build" "$primary" "$entry" '' "$limit" "${binaries[@]}" >/dev/null || return $?
+    evidence=$(jq -ces --argjson providers "$providers" --arg commit "$commit" --arg libc "$libc" '
+        select(map({name,entry}) == $providers and
+            all(.[]; .mode == "100755" and (.sha256 | test("\\A[0-9a-f]{64}\\z")))) |
+        {source_commit:$commit,libc:$libc,entries:.}' "$work/.build/bash-entries.jsonl") || return 4
+    for name in "${binaries[@]}"; do
+        path="$work/.build/bin/$name"
+        digest=$(_isb_sha256 "$path") && [[ -x "$path" ]] || return 6
+        jq -e --arg name "$name" --arg hash "$digest" 'any(.entries[]; .name==$name and .sha256==$hash)' \
+            <<< "$evidence" >/dev/null || return 6
+        mv -- "$path" "$work/$name" || return 1
+    done
+    printf '%s\n' "$evidence"
+)
+
 # Build the configured primary updater from a local checkout. Share installer
 # recipe/path admission and command supervision, but retain local verification
 # semantics: Go/Rust inputs need not be committed or have a pre-existing lock.
@@ -761,6 +851,7 @@ _upgrade_build_tool() (
     local binary_name="${3:-$tool_name}"
     local source_dir configuration='{}' selection config_file root tree subdir entry package language
     local cargo_arguments limit="${DSR_BUILD_TIMEOUT:-3600}" status=0 log_file selected package_name go_tags_json go_tags_text go_tag_list
+    local bash_evidence=null
     local -a cargo_options=() go_tags=() go_options=()
     command -v jq >/dev/null && command -v ps >/dev/null || return 3
     [[ "$limit" =~ ^[1-9][0-9]{0,4}$ ]] || return 4
@@ -822,7 +913,7 @@ _upgrade_build_tool() (
         elif [[ -n "$go_work" || -n "$go_mod" ]]; then language=go
         fi
     fi
-    case "$language" in go|rust|bun|typescript) ;; *) return 4 ;; esac
+    case "$language" in bash|go|rust|bun|typescript) ;; *) return 4 ;; esac
     [[ "$language" != rust || -z "$entry" ]] || return 4
     [[ "$language" == rust || -z "$package" ]] || return 4
     cargo_arguments=$(_upgrade_source_cargo_arguments "$tool_name" "$language") || return $?
@@ -865,7 +956,9 @@ _upgrade_build_tool() (
         "$@" > "$destination"
     }
 
-    if [[ "$language" == bun || "$language" == typescript ]]; then
+    if [[ "$language" == bash ]]; then
+        bash_evidence=$(_upgrade_build_bash_tool "$configuration" "$binary_name" "$root" "$tree" "$entry" "$tmpdir" "$limit") || return $?
+    elif [[ "$language" == bun || "$language" == typescript ]]; then
         log_debug "Building Bun/TypeScript project..."
         _upgrade_build_bun_tool "$tool_name" "$repo_dir" "$binary_name" "$tmpdir" || return $?
     elif [[ "$language" == go ]]; then
@@ -949,7 +1042,11 @@ _upgrade_build_tool() (
     fi
 
     if ((status == 0)) && [[ -f "$bin_path" && -s "$bin_path" && -x "$bin_path" && ! -L "$bin_path" ]]; then
-        printf '%s\n' "$bin_path"
+        if [[ "${4:-}" == --report ]]; then
+            jq -nc --arg path "$bin_path" --argjson bash_source "$bash_evidence" '{path:$path,bash_source:$bash_source}' || return 1
+        else
+            printf '%s\n' "$bin_path"
+        fi
         return 0
     fi
 
@@ -964,4 +1061,5 @@ export -f upgrade_verify_tool upgrade_verify_all upgrade_verify_json
 export -f _upgrade_command_cancelled _upgrade_check_succeeded _upgrade_extract_latest_version _upgrade_check_args _upgrade_has_explicit_check_args
 export -f _upgrade_tool_binary_name _upgrade_find_repo_dir _upgrade_build_tool _upgrade_source_cargo_arguments
 export -f _upgrade_build_bun_tool
+export -f _upgrade_host_platform _upgrade_bash_entries _upgrade_build_bash_tool
 fi

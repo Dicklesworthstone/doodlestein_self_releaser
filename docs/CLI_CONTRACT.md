@@ -4648,12 +4648,27 @@ belong to the ordinary release command; strict draft finalization remains a
 separate operation.
 
 When the executable is absent, or `--build-from-source` is selected, verification
-builds the configured primary executable from `local_path`. Go, Rust, Bun and
-TypeScript are supported. `source_subdir` selects the project directory; when
+prepares the configured primary executable from `local_path`. Supported
+recipes include Go, Rust, Bun, TypeScript and standalone Bash commands on Unix.
+`source_subdir` selects the project directory. When
 `language` is absent, Go or Rust is inferred from that directory. Source paths
 must remain inside the local tree without symlink traversal. Local Go and Rust
 verification accepts uncommitted projects and does not require a preexisting
 lockfile.
+
+For `language: bash`, the verifier stages the primary script and its selected
+companions together from the verification host's Git checkout. It checks each
+script's bytes against its executable Git blob at the observed commit and
+checks its Bash syntax before running the updater. The updater can invoke
+companions from the staged directory by name. The `bash_source` result records
+the checkout commit and each command's source path, Git mode and SHA-256.
+`--version` selects the release version the updater must report. This example
+uses `upgrade_check_args: [self-update, --check, --verbose]` in the `ru` recipe
+so the updater prints the latest version even when it is already current.
+
+```bash
+dsr --json verify upgrade ru --build-from-source --version 1.7.1
+```
 
 For Go, `source_entry` selects the main package relative to the selected project.
 Otherwise the source installer's conventional primary entry selection applies.
@@ -4757,8 +4772,8 @@ The selected recipe carries only the primary binary name, literal updater
 argument array and supported source-build fields. Optional
 `upgrade_source_paths: {HOST: ABSOLUTE_PATH}` overrides `local_path` for a
 particular host. An unmapped `local_path` is interpreted on that host.
-Source trees are not copied or fetched. Unix builds use the existing Go, Rust
-or Bun/TypeScript primary-executable logic. Windows source verification supports
+Unix workers use that checkout to build Go, Rust or Bun/TypeScript executables
+or to stage the selected Bash scripts. Windows source verification supports
 Go, Rust, Bun and TypeScript, including the selected source subdirectory/entry,
 Cargo package, binary and features. Bun selects an explicit `source_entry`,
 the exact configured binary in a `package.json` bin map, or a scalar bin entry.

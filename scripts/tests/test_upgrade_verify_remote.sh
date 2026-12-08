@@ -329,6 +329,11 @@ if [[ "${1:-}" == --go-tags-only ]]; then
     [[ $failures -eq 0 ]]; exit $?
 fi
 
+if ! bash "$ROOT/scripts/tests/test_upgrade_verify_bash.sh"; then
+    printf 'FAIL: committed Bash updater family checks\n' >&2
+    exit 1
+fi
+
 # A mixed release matrix can verify an installed Python console script alongside
 # native executables without compiling or installing anything on the worker.
 new_case python-matrix
