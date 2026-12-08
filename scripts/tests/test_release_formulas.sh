@@ -192,6 +192,12 @@ gh_api() {
             if [[ "$SCENARIO" == changed-asset ]]; then
                 jq -c --argjson id "$id" '.[] | select(.id==$id) | .name="changed-name"' "$CASE/assets.json"
             else jq -c --argjson id "$id" '.[] | select(.id==$id)' "$CASE/assets.json"; fi ;;
+        'repos/owner/homebrew-tap/git/trees/HEAD?recursive=1')
+            formula_interrupt recipe-read || return $?
+            command git --git-dir="$CASE/homebrew.git" ls-tree -r -t HEAD |
+                jq -Rn --arg scenario "$SCENARIO" '
+                    {truncated:($scenario=="truncated-tap"),tree:[inputs |
+                      capture("^(?<mode>[^ ]+) (?<type>[^ ]+) (?<sha>[^\\t]+)\\t(?<path>.+)$")]}' ;;
         repos/owner/scoop-bucket/git/trees/*)
             formula_interrupt recipe-read || return $?
             id=$(command git --git-dir="$CASE/scoop.git" rev-parse "${endpoint##*/}^{tree}") || return 8
@@ -199,10 +205,12 @@ gh_api() {
                 jq -Rn --arg id "$id" --arg scenario "$SCENARIO" '
                     {sha:$id, truncated:($scenario=="truncated-bucket"),
                      tree:[inputs | capture("^(?<mode>[^ ]+) (?<type>[^ ]+) (?<sha>[^\\t]+)\\t(?<path>.+)$")]}' ;;
-        repos/owner/scoop-bucket/git/blobs/*)
-            formula_interrupt scoop-blob-read || return $?
+        repos/owner/homebrew-tap/git/blobs/*|repos/owner/scoop-bucket/git/blobs/*)
+            manager=homebrew
+            [[ "$endpoint" != *scoop-bucket* ]] || manager=scoop
+            formula_interrupt "$manager-blob-read" || return $?
             id="${endpoint##*/}"
-            command git --git-dir="$CASE/scoop.git" cat-file blob "$id" | base64 |
+            command git --git-dir="$CASE/$manager.git" cat-file blob "$id" | base64 |
                 jq -Rs --arg id "$id" '{sha:$id,type:"blob",encoding:"base64",content:.}' ;;
         repos/owner/homebrew-tap/contents/*|repos/owner/scoop-bucket/contents/*)
             formula_interrupt recipe-read || return $?
@@ -258,6 +266,85 @@ invoke() {
 }
 remote_sha() { command git --git-dir="$CASE/$1.git" rev-parse refs/heads/main; }
 no_pushes() { ! grep -q ' push ' "$GIT_CALLS"; }
+
+formula_sharded_tap_cases() {
+    local before after dry
+    seed sharded-tap || return 1
+    mkdir -p "$CASE/homebrew-source/Formula/t" "$CASE/homebrew-source/Formula/.archive" "$CASE/homebrew-source/Casks/t" || return 1
+    command git -C "$CASE/homebrew-source" mv Formula/tool.rb Formula/t/tool.rb || return 1
+    cp "$CASE/homebrew-source/Formula/t/tool.rb" "$CASE/homebrew-source/Formula/.archive/tool.rb" || return 1
+    cat > "$CASE/homebrew-source/Casks/t/tool.rb" <<'RUBY'
+cask "tool" do
+  version "1.0.0"
+  url "https://github.com/owner/tool/releases/download/v1.0.0/tool-1.0.0-aarch64-apple-darwin.tar.gz"
+  sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  app "Tool.app"
+end
+RUBY
+    command git -C "$CASE/homebrew-source" add Casks/t/tool.rb Formula/.archive/tool.rb || return 1
+    command git -C "$CASE/homebrew-source" commit -qm 'Seed sharded tap' || return 1
+    command git -C "$CASE/homebrew-source" push -q "$CASE/homebrew.git" HEAD:refs/heads/main || return 1
+    before=$(remote_sha homebrew)
+    invoke true --skip-scoop --homebrew-kind both
+    check 'preview selects both tracked shard paths' json_is "$CASE/output.json" \
+        '.details.homebrew.paths==["Formula/t/tool.rb","Casks/t/tool.rb"] and .details.homebrew.status=="planned"'
+    check 'tap preview performs no Git clone' test ! -s "$GIT_CALLS"
+    invoke false --push --skip-scoop --homebrew-kind both
+    check 'verified sharded formula and cask publish together' equal "$RESULT" 0
+    after=$(remote_sha homebrew)
+    check 'one tap commit updates exactly the selected files' equal \
+        "$(command git --git-dir="$CASE/homebrew.git" diff --name-only "$before" "$after")" $'Casks/t/tool.rb\nFormula/t/tool.rb'
+    check 'published cask contains the verified release digest' bash -c \
+        'git --git-dir="$1" show main:Casks/t/tool.rb | grep -Fq "$2"' _ "$CASE/homebrew.git" "$HASH"
+    invoke false --push --skip-scoop --homebrew-kind both
+    check 'retry retains the original published commit' equal "$(remote_sha homebrew)" "$after"
+    SCENARIO=truncated-tap
+    invoke true --skip-scoop
+    check 'incomplete remote tree cannot select a recipe' nonzero "$RESULT"
+    SCENARIO=sharded-tap
+    command git -C "$CASE/homebrew-source" fetch -q "$CASE/homebrew.git" main || return 1
+    command git -C "$CASE/homebrew-source" merge -q --ff-only FETCH_HEAD || return 1
+    cp "$CASE/homebrew-source/Formula/t/tool.rb" "$CASE/homebrew-source/Formula/tool.rb" || return 1
+    command git -C "$CASE/homebrew-source" add Formula/tool.rb || return 1
+    command git -C "$CASE/homebrew-source" commit -qm 'Add ambiguous flat formula' || return 1
+    command git -C "$CASE/homebrew-source" push -q "$CASE/homebrew.git" HEAD:refs/heads/main || return 1
+    before=$(remote_sha homebrew)
+    for dry in true false; do
+        invoke "$dry" --push --skip-scoop
+        check "duplicate formula identity blocks delivery (dry=$dry)" nonzero "$RESULT"
+        check "ambiguous selection preserves the tap (dry=$dry)" equal "$(remote_sha homebrew)" "$before"
+    done
+
+    seed legacy-tap || return 1
+    command git -C "$CASE/homebrew-source" mv Formula HomebrewFormula || return 1
+    cp "$CASE/homebrew-source/HomebrewFormula/tool.rb" "$CASE/homebrew-source/tool.rb" || return 1
+    command git -C "$CASE/homebrew-source" add tool.rb || return 1
+    command git -C "$CASE/homebrew-source" commit -qm 'Seed legacy and shadowed root paths' || return 1
+    command git -C "$CASE/homebrew-source" push -q "$CASE/homebrew.git" HEAD:refs/heads/main || return 1
+    invoke true --skip-scoop
+    check 'HomebrewFormula takes precedence over a root formula' json_is "$CASE/output.json" \
+        '.details.homebrew.path=="HomebrewFormula/tool.rb"'
+    command git -C "$CASE/homebrew-source" mv HomebrewFormula archived || return 1
+    command git -C "$CASE/homebrew-source" commit -qm 'Use root layout' || return 1
+    command git -C "$CASE/homebrew-source" push -q "$CASE/homebrew.git" HEAD:refs/heads/main || return 1
+    invoke false --push --skip-scoop
+    check 'root-only tap publishes its top-level formula' json_is "$CASE/output.json" \
+        '.details.homebrew.path=="tool.rb" and .details.homebrew.pushed'
+
+    seed linked-tap || return 1
+    mkdir -p "$CASE/homebrew-source/Formula/t" || return 1
+    command git -C "$CASE/homebrew-source" mv Formula/tool.rb original.rb || return 1
+    ln -s ../../original.rb "$CASE/homebrew-source/Formula/t/tool.rb" || return 1
+    command git -C "$CASE/homebrew-source" add Formula/t/tool.rb || return 1
+    command git -C "$CASE/homebrew-source" commit -qm 'Seed a linked recipe' || return 1
+    command git -C "$CASE/homebrew-source" push -q "$CASE/homebrew.git" HEAD:refs/heads/main || return 1
+    before=$(remote_sha homebrew)
+    for dry in true false; do
+        invoke "$dry" --push --skip-scoop
+        check "linked recipe is refused (dry=$dry)" nonzero "$RESULT"
+        check "linked recipe leaves the tap unchanged (dry=$dry)" equal "$(remote_sha homebrew)" "$before"
+    done
+}
 
 formula_scoop_layout_cases() {
     local original published scenario dry
@@ -969,6 +1056,7 @@ case "${FORMULAS_TEST_SCOPE:-all}" in
     release-companion) formula_companion_cases || exit 1; printf '\nResults: %s passed, %s failed\n' "$PASS" "$FAIL"; [[ "$FAIL" -eq 0 ]]; exit $? ;;
     partial-rows) formula_partial_inventory_cases || exit 1; printf '\nResults: %s passed, %s failed\n' "$PASS" "$FAIL"; [[ "$FAIL" -eq 0 ]]; exit $? ;;
     package-alias) formula_package_alias_cases || exit 1; printf '\nResults: %s passed, %s failed\n' "$PASS" "$FAIL"; [[ "$FAIL" -eq 0 ]]; exit $? ;;
+    sharded-tap) formula_sharded_tap_cases || exit 1; printf '\nResults: %s passed, %s failed\n' "$PASS" "$FAIL"; [[ "$FAIL" -eq 0 ]]; exit $? ;;
     scoop-layout) formula_scoop_layout_cases || exit 1; printf '\nResults: %s passed, %s failed\n' "$PASS" "$FAIL"; [[ "$FAIL" -eq 0 ]]; exit $? ;;
     cancellation) formula_cancellation_cases; printf '\nResults: %s passed, %s failed\n' "$PASS" "$FAIL"; [[ "$FAIL" -eq 0 ]]; exit $? ;;
     routing) formula_routing_cases; printf '\nResults: %s passed, %s failed\n' "$PASS" "$FAIL"; [[ "$FAIL" -eq 0 ]]; exit $? ;;
@@ -1211,6 +1299,7 @@ check 'help documents usage and manager options' grep -q -- '--homebrew-tap' "$C
 formula_routing_cases
 formula_cancellation_cases
 formula_finalization_cases || exit 1
+formula_sharded_tap_cases || exit 1
 formula_scoop_layout_cases || exit 1
 formula_package_alias_cases || exit 1
 formula_partial_inventory_cases || exit 1

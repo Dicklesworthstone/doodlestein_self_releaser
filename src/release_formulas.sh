@@ -75,17 +75,40 @@ _formulas_git() (
         "$@"
 )
 
-# Read a recipe without cloning or creating commits (dry-run). The contents
-# endpoint must identify the exact regular file requested, not a symlink/array.
-_formulas_fetch_recipe() {
-    local repo="$1" path="$2" destination="$3" response status=0
-    response=$(gh_api "repos/$repo/contents/$path" --no-cache) || status=$?
-    ((status == 0)) || { _formulas_failure_status "$status" 8; return $?; }
-    jq -es --arg path "$path" 'length == 1 and (.[0] |
-        type == "object" and .type == "file" and .path == $path and
-        .encoding == "base64" and (.content | type == "string"))' \
-        <<< "$response" >/dev/null || return 8
-    _formulas_decode_recipe "$destination" <<< "$response"
+# Resolve recipes from the same tracked tree used to read them. Preview uses
+# the remote tree and immutable blobs; publication uses the cloned commit.
+_formulas_homebrew_inventory() {
+    local repo="$1" checkout="$2" output="$3" filename="$4"
+    if [[ -z "$checkout" ]]; then
+        gh_api "repos/$repo/git/trees/HEAD?recursive=1" --no-cache > "$output" || return $?
+    else
+        local entries="$output.entries"
+        _formulas_git -C "$checkout" ls-tree -r -t -z HEAD -- Formula HomebrewFormula Casks "$filename" > "$entries" || return $?
+        jq -Rs '{truncated:false,tree:[split("\u0000")[] | select(length>0) |
+            capture("^(?<mode>[0-7]+) (?<type>[^ ]+) (?<sha>[0-9a-f]{40})\t(?<path>.*)$";"s")]}' \
+            "$entries" > "$output" || { _formulas_parse_failure "$?"; return $?; }
+    fi
+}
+
+_formulas_homebrew_entry() {
+    local inventory="$1" directory="$2" filename="$3" repo="$4"
+    jq -ers --arg dir "$directory" --arg file "$filename" --arg owner "${repo%%/*}" '
+        select(length==1) | .[0] | select(.truncated==false and (.tree|type)=="array") |
+        .tree as $tree |
+        (if $dir=="Casks" then "Casks"
+         elif ($owner|ascii_downcase)=="homebrew" or any($tree[]; .path=="Formula") then "Formula"
+         elif any($tree[]; .path=="HomebrewFormula") then "HomebrewFormula"
+         else "" end) as $root |
+        select($root=="" or any($tree[]; .path==$root and .type=="tree" and .mode=="040000")) |
+        [$tree[] | (.path|split("/")) as $parts |
+         select($parts[-1]==$file and (if $root=="" then ($parts|length)==1
+             else ($parts|length)>=2 and $parts[0]==$root and
+                  all($parts[1:-1][]; startswith(".")|not) end))] |
+        select(length==1) | .[0] |
+        select(.type=="blob" and (.mode=="100644" or .mode=="100755") and
+               (.sha|test("\\A[0-9a-f]{40}\\z")) and
+               (.path|explode|all(.[]; .>=32 and .!=92 and .!=127))) |
+        [.path,.sha] | @tsv' "$inventory"
 }
 
 _formulas_decode_recipe() {
@@ -128,6 +151,12 @@ _formulas_fetch_scoop() {
         [[ "${entry%%$'\t'*}" == tree ]] || break
         dir=bucket/ tree="$sha"
     done
+    _formulas_fetch_blob "$repo" "$sha" "$destination" || return $?
+    printf '%s%s\n' "$dir" "$filename"
+}
+
+_formulas_fetch_blob() {
+    local repo="$1" sha="$2" destination="$3" response status
     response=$(gh_api "repos/$repo/git/blobs/$sha" --no-cache) || {
         status=$?; _formulas_failure_status "$status" 8; return $?;
     }
@@ -135,7 +164,6 @@ _formulas_fetch_scoop() {
         .sha == $sha and .encoding == "base64" and (.content | type == "string"))' \
         <<< "$response" >/dev/null || return 8
     _formulas_decode_recipe "$destination" <<< "$response" || return 4
-    printf '%s%s\n' "$dir" "$filename"
 }
 
 # scan: emit {version,urls}; apply: emit the edited formula on stdout. Ripper
@@ -1059,6 +1087,7 @@ HELP
     [[ "$homebrew_kind" == formula ]] || brew_paths+=("Casks/$package_name.rb")
     local -A rendered=()
     local manager recipe path kind slot recipe_kind scoop_path="bucket/$package_name.json"
+    local checkout entry blob_sha
     # Complete preflight for EVERY requested manager before making any commit.
     for manager in "${managers[@]}"; do
         if [[ "$dry_run" != true ]]; then
@@ -1072,21 +1101,39 @@ HELP
             fi
         fi
         selected_paths=("${brew_paths[@]}")
-        [[ "$manager" != scoop ]] || selected_paths=("$scoop_path")
+        if [[ "$manager" == scoop ]]; then
+            selected_paths=("$scoop_path")
+        else
+            checkout=""
+            [[ "$dry_run" == true ]] || checkout="$work/homebrew"
+            _formulas_homebrew_inventory "$homebrew_tap" "$checkout" "$work/homebrew-tree.json" "$package_name.rb" || status=$?
+            if ((status != 0)); then
+                _formulas_operation_error "$status" 1 "Cannot read Homebrew tap tree" "$work"; return $?
+            fi
+            brew_paths=()
+        fi
         for path in "${selected_paths[@]}"; do
             recipe_kind=formula slot="$work/$manager"
             if [[ "$path" == Casks/* ]]; then recipe_kind=cask; slot="$work/$manager.cask"; fi
+            if [[ "$manager" == homebrew ]]; then
+                entry=$(_formulas_homebrew_entry "$work/homebrew-tree.json" "${path%%/*}" "$package_name.rb" "$homebrew_tap") || {
+                    _formulas_parse_failure "$?"; status=$?
+                    _formulas_operation_error "$status" 4 "Cannot select one tracked regular recipe for $path in $homebrew_tap" "$work"; return $?;
+                }
+                IFS=$'\t' read -r path blob_sha <<< "$entry" || return 4
+                brew_paths+=("$path")
+            fi
             if [[ "$dry_run" == true ]]; then
                 recipe="$slot.original"
                 if [[ "$manager" == scoop ]]; then
                     scoop_path=$(_formulas_fetch_scoop "${repositories[$manager]}" "$package_name.json" "$recipe") || status=$?
                     path="$scoop_path"
                 else
-                    _formulas_fetch_recipe "${repositories[$manager]}" "$path" "$recipe" || status=$?
+                    _formulas_fetch_blob "$homebrew_tap" "$blob_sha" "$recipe" || status=$?
                 fi
             else
                 recipe="$work/$manager/$path"
-                if [[ -L "$work/$manager/${path%%/*}" || -L "$recipe" || ! -f "$recipe" ]]; then status=4; fi
+                if [[ ! -f "$recipe" || -L "$recipe" || "$(cd -P "${recipe%/*}" && pwd -P)" != "${recipe%/*}" ]]; then status=4; fi
             fi
             if ((status != 0)); then
                 _formulas_operation_error "$status" 1 "Cannot load $manager recipe; no repositories were pushed" "$work"; return $?

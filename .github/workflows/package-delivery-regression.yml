@@ -26,3 +26,4 @@ jobs:
           bash -n scripts/tests/test_release_formulas.sh
           FORMULAS_TEST_SCOPE=standalone-selection timeout 120 bash scripts/tests/test_release_formulas.sh
           FORMULAS_TEST_SCOPE=delivery timeout 120 bash scripts/tests/test_release_formulas.sh
+          FORMULAS_TEST_SCOPE=sharded-tap timeout 120 bash scripts/tests/test_release_formulas.sh

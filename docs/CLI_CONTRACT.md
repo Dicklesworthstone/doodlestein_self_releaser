@@ -2823,7 +2823,13 @@ tool's `repos.d` YAML to persist its selection. With `both`, DSR verifies
 every selected formula and cask download before writing either recipe, and
 commits both paths together in the tap. The JSON result lists them in
 `details.homebrew.paths`. Cross-repository tap and Scoop pushes have separate
-results.
+results. DSR finds tracked formulas and casks in nested tap layouts, including
+`Formula/f/foo.rb` and `Casks/f/foo.rb`. For a third-party formula tap it
+checks `Formula/`, then `HomebrewFormula/`, then the top level of the
+repository. The first existing recipe directory determines the search.
+Each selected kind must have exactly one matching regular file. Preview reads
+its blob from the selected Git tree. An incomplete tree or ambiguous basename
+stops delivery.
 
 DSR reads cask metadata without executing Ruby. It supports literal version
 and SHA-256 values and a single download URL per platform scope, including
