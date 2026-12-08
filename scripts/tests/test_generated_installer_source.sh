@@ -12,8 +12,8 @@ TEST_MODE="${1:-}"
     "$TEST_MODE" == --libc-source-fallback-only || "$TEST_MODE" == --acquisition-fallback-only ||
     "$TEST_MODE" == --github-timeout-only || "$TEST_MODE" == --source-verification-timeout-only ||
     "$TEST_MODE" == --go-module-subdir-only || "$TEST_MODE" == --go-requirements-only ||
-    "$TEST_MODE" == --bun-requirements-only ) ) ]] || {
-    printf 'Usage: %s [--go-workspace-bootstrap-only|--go-module-subdir-only|--go-requirements-only|--bun-requirements-only|--libc-source-fallback-only|--acquisition-fallback-only|--github-timeout-only|--source-verification-timeout-only]\n' "$0" >&2
+    "$TEST_MODE" == --bun-requirements-only || "$TEST_MODE" == --bash-commands-only ) ) ]] || {
+    printf 'Usage: %s [--go-workspace-bootstrap-only|--go-module-subdir-only|--go-requirements-only|--bun-requirements-only|--bash-commands-only|--libc-source-fallback-only|--acquisition-fallback-only|--github-timeout-only|--source-verification-timeout-only]\n' "$0" >&2
     exit 4
 }
 for dependency in git jq go tar; do
@@ -457,6 +457,79 @@ workspace_binary_receipt() {
 # Requirement admission uses real Git, Go, module/workspace parsing, compiled
 # executable families and public installation. Only network delivery and the
 # explicit interrupted-probe control use the existing boundary fixtures.
+test_bash_commands() (
+    local source="$TEMP/bash-project" config="$TEMP/bash-config" pin installed mode expected
+    local passed=0 failed=0 status=0
+    mkdir -p "$source/commands" "$config/repos.d" || return 1
+    "$GIT_REAL" init -q -b main "$source" || return 1
+    "$GIT_REAL" -C "$source" config user.name 'DSR test'
+    "$GIT_REAL" -C "$source" config user.email 'test@example.invalid'
+    "$GIT_REAL" config --file "$GIT_CONFIG_GLOBAL" url."file://$source".insteadOf https://github.com/example/bash-family.git || return 1
+    cat > "$source/commands/entry.sh" <<'BASH_COMMAND'
+#!/usr/bin/env bash
+printf 'tagged primary\n'
+if [[ -n "${DSR_TEST_BODY_MARKER:-}" ]]; then touch "$DSR_TEST_BODY_MARKER"; fi
+BASH_COMMAND
+    printf '#!/bin/bash\nprintf "tagged companion\\n"\n' > "$source/commands/helper"
+    chmod +x "$source/commands/"* || return 1
+    "$GIT_REAL" -C "$source" add commands && "$GIT_REAL" -C "$source" commit -qm family || return 1
+    "$GIT_REAL" -C "$source" tag v1.0.0 || return 1
+    pin=$("$GIT_REAL" -C "$source" rev-parse HEAD) || return 1
+    printf '#!/usr/bin/env bash\nprintf "newer primary\\n"\n' > "$source/commands/entry.sh"
+    "$GIT_REAL" -C "$source" commit -qam newer || return 1
+    cat > "$config/repos.d/shell-app.yaml" <<'YAML'
+tool_name: shell-app
+repo: example/bash-family
+binary_name: app
+language: bash
+source_subdir: commands
+source_entry: entry.sh
+workspace_binaries: [helper, app]
+YAML
+    INSTALLER=$(install_gen_create shell-app --config-dir "$config") || return 1
+    export DSR_TEST_BODY_MARKER="$TEMP/bash-command-body-ran"
+    run_case bash-family discovery-fail --from-source --source-ref refs/tags/v1.0.0 --install-toolchain
+    installed="$CASE/install"
+    check 'Bash command family installs through the generated installer' equal "$status" 0
+    check 'source acquisition and syntax validation do not execute the scripts' test ! -e "$DSR_TEST_BODY_MARKER"
+    check 'no compiler distribution is downloaded for Bash' no_http
+    check 'each staged command identifies its checkout-relative provider and exact installed hash' jq -e --arg pin "$pin" '
+        .status == "success" and .method == "source" and .signed_release == false and
+        .source.source_commit == $pin and .source.language == "bash" and (.source | has("toolchain") | not) and
+        (.binaries | map(.name) | sort) == ["app","helper"] and
+        (.source.source_entries | map(.entry)) == ["commands/helper","commands/entry.sh"] and
+        (. as $r | all(.source.source_entries[]; . as $p | .mode == "100755" and
+            any($r.binaries[]; .name == $p.name and .sha256 == $p.sha256)))' "$CASE/out.json"
+    check 'primary executes the selected tag rather than checkout HEAD' workspace_binary_runs "$installed/app" 'tagged primary'
+    check 'companion executes its own committed body' workspace_binary_runs "$installed/helper" 'tagged companion'
+    local original_app original_helper
+    original_app=$(_isb_sha256 "$installed/app") || return 1
+    original_helper=$(_isb_sha256 "$installed/helper") || return 1
+    run_case bash-fallback discovery-fail --allow-source-build --version v1.0.0
+    check 'release fallback installs the Bash family from the requested version tag' jq -e --arg pin "$pin" '
+        .status == "success" and .method == "source" and .source.source_commit == $pin and
+        (.binaries | map(.name) | sort) == ["app","helper"]' "$CASE/out.json"
+    for mode in wrong-interpreter invalid-syntax expanded-blob plain-data linked; do
+        expected=4
+        case "$mode" in
+            wrong-interpreter) printf '#!/bin/sh\necho wrong\n' > "$source/commands/helper" ;;
+            invalid-syntax) printf '#!/bin/bash\nif\n' > "$source/commands/helper"; expected=6 ;;
+            expanded-blob)
+                printf '#!/bin/bash\n# $Id$\necho expanded\n' > "$source/commands/helper"
+                printf 'helper ident\n' > "$source/commands/.gitattributes" ;;
+            plain-data) printf '#!/bin/bash\necho regular\n' > "$source/commands/helper"; chmod 644 "$source/commands/helper" ;;
+            linked) mv "$source/commands/helper" "$source/commands/plain"; ln -s entry.sh "$source/commands/helper" ;;
+        esac
+        "$GIT_REAL" -C "$source" add commands && "$GIT_REAL" -C "$source" commit -qm "$mode" || return 1
+        run_case "bash-$mode" discovery-fail --from-source --yes --dir "$installed"
+        check "$mode refuses the entire Bash update" equal "$status" "$expected"
+        check "$mode preserves installed family" equal \
+            "$(_isb_sha256 "$installed/app")/$(_isb_sha256 "$installed/helper")" "$original_app/$original_helper"
+    done
+    printf 'Generated Bash command installation: %s passed, %s failed\n' "$passed" "$failed"
+    [[ "$failed" == 0 ]]
+)
+
 test_go_compiler_requirements() (
     local passed=0 failed=0 source="$TEMP/go-requirements" version mode layout requirements
     local minimum preference extra name pin tag index=0 original_app original_helper compiler_hash expected
@@ -1487,6 +1560,11 @@ if [[ "$TEST_MODE" == --bun-requirements-only ]]; then
     exit $?
 fi
 
+if [[ "$TEST_MODE" == --bash-commands-only ]]; then
+    test_bash_commands
+    exit $?
+fi
+
 if [[ "$TEST_MODE" == --libc-source-fallback-only ]]; then
     test_libc_source_fallback || exit 1
     printf 'Generated libc source fallback: %s passed, %s failed\n' "$passed" "$failed"
@@ -1499,6 +1577,7 @@ test_source_verification_deadlines || exit 1
 test_acquisition_source_fallback || exit 1
 test_libc_source_fallback || exit 1
 test_go_module_subdir || exit 1
+test_bash_commands || exit 1
 
 run_case force-head discovery-fail --from-source --source-timeout 60
 check 'forced source works without release discovery' equal "$status" 0

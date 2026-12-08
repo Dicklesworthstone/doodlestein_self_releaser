@@ -2584,6 +2584,7 @@ _isb_source_entries() (
         $primary && selected="$entry"
         if [[ -z "$selected" ]]; then
             case "$language" in
+                bash) selected="$source_name" ;;
                 go)
                     selected="cmd/$source_name"
                     if $primary && [[ ! -e "$tree/$selected" && ! -L "$tree/$selected" ]]; then
@@ -2613,7 +2614,7 @@ _isb_source_entries() (
                 _isb_log "Go source entry for $name must be a package directory: $selected"; return 4;
             } ;;
             *) [[ -f "$tree/$selected" ]] || {
-                _isb_log "Bun source entry for $name must be a regular file: $selected"; return 4;
+                _isb_log "Source entry for $name must be a regular file: $selected"; return 4;
             } ;;
         esac
         entries+=("$selected")
@@ -2655,7 +2656,7 @@ _isb_go_directory() (
 # source manifests and locks must be unchanged regular blobs from the fetched
 # commit, never ambient or generated inputs.
 _isb_source_committed_file() {
-    local root="$1" path="$2" relative row mode type oid rest actual hash attributes filter
+    local root="$1" path="$2" required_mode="${3:-}" relative row mode type oid rest actual hash attributes filter
     [[ "$path" == "$root/"* && -f "$path" && ! -L "$path" ]] || return 4
     relative="${path#"$root"/}"
     local reference=HEAD owner owner_path
@@ -2679,8 +2680,12 @@ _isb_source_committed_file() {
     IFS=$' \t' read -r mode type oid rest <<< "$row"
     [[ "$type" == blob && ( "$mode" == 100644 || "$mode" == 100755 ) &&
        ( "$oid" =~ ^[0-9a-f]{40}$ || "$oid" =~ ^[0-9a-f]{64}$ ) ]] || return 4
+    [[ -z "$required_mode" || "$mode" == "$required_mode" ]] || return 4
     actual=$(_isb_git "${context[@]}" hash-object --no-filters -- "$path") || return 4
     if [[ "$actual" != "$oid" ]]; then
+        # A script is the installed executable itself. Its bytes must match
+        # the pinned blob even when Git would normalize an expanded checkout.
+        [[ "$required_mode" != 100755 ]] || return 4
         # A normal checkout can apply core.autocrlf or tracked text/eol
         # attributes. Let Git perform that normalization, but disable the
         # selected external filter driver before hashing: metadata admission
@@ -3425,6 +3430,48 @@ _isb_compile() (
     cd "$tree" || return 4
     binary=$(_isb_binary_name "$binary") || return 4
     case "$language" in
+        bash)
+            # Standalone commands such as ru ship their tracked script itself.
+            # Parse the staged bytes without loading shell startup files or
+            # running a project installer, build hook or the command body.
+            local source_digest interpreter valid_header root="${_ISB_CHECKOUT_ROOT:-$tree}" relative
+            local -a digests=()
+            resolved_entries=$(_isb_source_entries bash "$tree" "$binary" "$entry" "${binaries[@]}") || return $?
+            while IFS= read -r selected_entry; do
+                source_digest=$(_isb_source_committed_file "$root" "$tree/$selected_entry" 100755) || {
+                    _isb_log "Bash command must be a committed executable file: $selected_entry"; return 4;
+                }
+                entries+=("$selected_entry")
+                digests+=("$source_digest")
+            done <<< "$resolved_entries"
+            printf 'Bash %s (syntax check)\n' "$BASH_VERSION" > "$output/compiler.log" || return 1
+            mkdir "$output/bin" || return 1
+            for index in "${!entries[@]}"; do
+                name="${binaries[$index]}"
+                selected_entry="${entries[$index]}"
+                target="$output/bin/$name"
+                cp -- "$tree/$selected_entry" "$target" || return 1
+                [[ "$(_isb_sha256 "$target")" == "${digests[$index]}" ]] || return 7
+                # Match the launcher's actual first line, including its LF.
+                # Reading bytes with cmp avoids shell variables dropping NULs.
+                valid_header=false
+                for interpreter in '/usr/bin/env bash' /bin/bash /usr/bin/bash; do
+                    if head -c "$((3 + ${#interpreter}))" "$target" |
+                        cmp -s - <(printf '#!%s\n' "$interpreter"); then valid_header=true; break; fi
+                done
+                if ! $valid_header; then
+                    _isb_log "Bash command has an unsupported interpreter line: $selected_entry"; return 4
+                fi
+                _isb_run "$limit" "$output/bash-$index.log" "$BASH" --noprofile --norc -p -n -- "$target" || {
+                    status=$?; [[ "$status" == 5 ]] && return 5; return 6;
+                }
+                relative="$tree/$selected_entry"
+                jq -nc --arg name "$name" --arg entry "${relative#"$root"/}" --arg sha "${digests[$index]}" \
+                    '{name:$name,entry:$entry,mode:"100755",sha256:$sha}' \
+                    >> "$output/bash-entries.jsonl" || return 1
+                targets+=("$target")
+            done
+            ;;
         rust)
             [[ -f Cargo.toml && ! -L Cargo.toml ]] || return 4
             local rustc_command rch_delivery=false dependency delivered_paths
@@ -3719,7 +3766,12 @@ install_source_build() (
     [[ -z "$entry" ]] || _isb_relative_path "$entry" || return 4
     [[ -z "$package" ]] || _isb_name "$package" || return 4
     [[ "$limit" =~ ^[1-9][0-9]{0,4}$ ]] || return 4
-    case "$language" in rust|go|bun|typescript) ;; *) _isb_log "Unsupported source language: $language"; return 4 ;; esac
+    case "$language" in
+        bash)
+            case "$(uname -s)" in Linux|Darwin|FreeBSD) ;; *) _isb_log 'Bash source commands require a Unix host'; return 4 ;; esac ;;
+        rust|go|bun|typescript) ;;
+        *) _isb_log "Unsupported source language: $language"; return 4 ;;
+    esac
     [[ "$language" != rust || -z "$entry" ]] || { _isb_log 'Rust selects the configured binary, not --entry'; return 4; }
     [[ "$language" == rust || -z "$package" ]] || { _isb_log '--package is only supported for Rust'; return 4; }
     [[ "$language" == rust || "$cargo_selection" == false ]] || {
@@ -3777,7 +3829,7 @@ install_source_build() (
     if ((${#go_tags[@]})); then
         go_tags_json=$(printf '%s\n' "${go_tags[@]}" | jq -Rsc 'split("\n")[:-1]') || return 1
     fi
-    case "$language" in rust) tool=cargo ;; go) tool=go ;; *) tool=bun ;; esac
+    case "$language" in bash) tool=bash ;; rust) tool=cargo ;; go) tool=go ;; *) tool=bun ;; esac
     if ! $_ISB_INSTALL_TOOLCHAIN; then
         command -v "$tool" >/dev/null 2>&1 || { _isb_log "Install $tool first, or opt in with --install-toolchain"; return 3; }
         [[ "$language" != rust ]] || command -v rustc >/dev/null 2>&1 || return 3
@@ -3846,6 +3898,8 @@ install_source_build() (
     payload="$primary_payload"; sha="$primary_sha"; size="$primary_size"
     binaries_json=$(printf '%s\n' "${binary_receipts[@]}" | jq -sc '.') || return 1
     local toolchain_receipt=null go_context_file=/dev/null bun_context_file=/dev/null rch_context_file=/dev/null
+    local bash_entries_file=/dev/null
+    [[ "$language" != bash ]] || bash_entries_file="$output/bash-entries.jsonl"
     if [[ -f "$output/toolchain/receipt.json" ]]; then
         toolchain_receipt=$(jq -ce 'del(.root,.bin_dir)' "$output/toolchain/receipt.json") || return 7
     fi
@@ -3868,6 +3922,7 @@ install_source_build() (
         --argjson go_tags "$go_tags_json" \
         --argjson toolchain "$toolchain_receipt" \
         --slurpfile go_context "$go_context_file" \
+        --slurpfile bash_entries "$bash_entries_file" \
         --slurpfile bun_context "$bun_context_file" \
         --slurpfile rch_context "$rch_context_file" \
         --arg compiler "$(cat "$output/compiler.log")" \
@@ -3879,6 +3934,7 @@ install_source_build() (
           (if $language == "rust" then {cargo_features:$cargo_features,
             cargo_no_default_features:$cargo_no_default_features} else {} end) +
           (if $language == "go" then {go_tags:$go_tags} else {} end) +
+          (if $language == "bash" then {source_entries:$bash_entries} else {} end) +
           (if $toolchain == null then {} else {toolchain:$toolchain} end) +
           (if $go_context[0].go_workspace == null then {} else {go_workspace:$go_context[0].go_workspace} end) +
           (if $go_context[0].go_module == null then {} else {go_module:$go_context[0].go_module} end) +
@@ -4023,7 +4079,7 @@ _workspace_binary_names() {
 
 _select_install_family() {
     local platform="$1" names name normalized seen='' primary_key key
-    names=$(_workspace_binary_names "$platform") || return 4
+    names=$(_workspace_binary_names "$platform${2:+@$2}") || return 4
     _INSTALL_PLATFORM="$platform"
     _INSTALL_NAMES=()
     _PRIMARY_INSTALL_NAME="$BINARY_NAME"
@@ -5845,8 +5901,17 @@ _install_binaries() {
 # kernel lease between recoverers; ordinary installation remains Bash-only.
 _recover_installation() {
     command -v python3 >/dev/null 2>&1 || { _log_error 'Python 3 is required for --recover'; return 3; }
-    local result status=0
-    result=$(python3 -I - "$_INSTALL_DIR" "$TOOL_NAME" "$REPO" "$_INSTALL_PLATFORM" "$BINARY_NAME" "$_JSON_MODE" "${_INSTALL_NAMES[@]}" <<'DSR_INSTALL_RECOVERY_PY'
+    local result status=0 platform="$_INSTALL_PLATFORM" candidates triple
+    local -a families=()
+    # A previous install may have acquired a different variant (including an
+    # authorized libc fallback). Admit complete configured families, never
+    # arbitrary combinations of members drawn from different variants.
+    candidates=$(_target_triple_candidates "${platform%/*}" "${platform#*/}") || return 4
+    for triple in '' $candidates; do
+        _select_install_family "$platform" "$triple" || return 4
+        families+=("$(printf '%s\n' "${_INSTALL_NAMES[@]}")")
+    done
+    result=$(python3 -I - "$_INSTALL_DIR" "$TOOL_NAME" "$REPO" "$_INSTALL_PLATFORM" "$BINARY_NAME" "$_JSON_MODE" "${families[@]}" <<'DSR_INSTALL_RECOVERY_PY'
 import hashlib
 import json
 import os
@@ -5860,7 +5925,7 @@ import uuid
 
 os.umask(0o077)
 directory, tool, repository, platform, primary, json_mode = sys.argv[1:7]
-names = sys.argv[7:]
+families = [family.splitlines() for family in sys.argv[7:]]
 descriptors = []
 chain = []
 leases = []
@@ -6087,9 +6152,11 @@ def run():
     old = open_directory(stage, 'old', private=True)
     restore = open_directory(stage, 'restore', private=True)
     members = journal['members']
-    need(isinstance(members, list) and len(members) == len(names) and
-         all(isinstance(member, dict) and set(member) == {'name', 'original', 'backup', 'rollback', 'candidate'} for member in members) and
-         [member['name'] for member in members] == names and len(set(names)) == len(names),
+    need(isinstance(members, list) and
+         all(isinstance(member, dict) and set(member) == {'name', 'original', 'backup', 'rollback', 'candidate'} for member in members),
+         'Invalid installation journal members')
+    names = [member['name'] for member in members]
+    need(names in families,
          'Journal executable family differs from this installer')
     pins = set()
     for member in members:
@@ -6712,6 +6779,12 @@ _install_from_source() {
             return 4
         fi
     fi
+    # A fallback release ABI does not describe a native source compiler. An
+    # unmatched native host uses the platform family, as before.
+    local native_triple
+    native_triple=$(LINUX_LIBC_FALLBACK=none _select_target_triple \
+        "${_INSTALL_PLATFORM%/*}" "${_INSTALL_PLATFORM#*/}" 2>/dev/null) || native_triple=''
+    _select_install_family "$_INSTALL_PLATFORM" "$native_triple" || return 4
     if [[ -z "$ref" ]]; then
         if [[ -n "$_VERSION" ]]; then ref="refs/tags/$_VERSION"; else ref=HEAD; fi
     fi
@@ -7051,7 +7124,7 @@ main() {
         _log_error "Invalid installer identity"
         return 4
     fi
-    _select_install_family "$platform" || return $?
+    _INSTALL_PLATFORM="$platform"
     if $_RECOVER; then
         _recover_installation
         return $?
@@ -7169,6 +7242,7 @@ main() {
         _json_result "error" "No release payload available" "$_VERSION" ""
         return 1
     fi
+    _select_install_family "$platform" "$_TARGET_TRIPLE" || return 4
     # Extract
     _log_info "Extracting..."
     _extract_archive "$archive_file" "$extract_dir" "$format" || return $?

@@ -1085,6 +1085,31 @@ compiler or wrapper. Inherited `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, and
 and dependency caches remain available; this is a locally built source result,
 not a hermetic or signed release.
 
+### Standalone Bash commands
+
+Set `language: bash` for tools distributed as standalone Bash commands on
+Linux, macOS or FreeBSD. For example, this recipe installs the committed `ru`
+script through the same `--from-source` and `--allow-source-build` paths:
+
+```yaml
+tool_name: ru
+repo: Dicklesworthstone/repo_updater
+binary_name: ru
+language: bash
+```
+
+Each selected command defaults to its basename inside `source_subdir`.
+`source_entry` can override the primary's path. Companions listed in
+`workspace_binaries` use their own basenames in that directory. Each entry
+must be a regular file committed with executable mode `100755`, with an LF
+terminated `#!/usr/bin/env bash`, `#!/bin/bash` or `#!/usr/bin/bash` line.
+DSR verifies each script against its pinned Git blob byte for byte, checks its
+syntax with Bash and installs the complete family through the normal transaction. The source
+receipt records each command's name, checkout-relative entry, Git mode and
+SHA-256. Script bodies run when the user launches the installed commands.
+Projects that require additional data files or private modules must package
+those dependencies separately.
+
 ### Rust source provider selection
 
 Local Bash Rust source builds check Cargo's selected workspace before compiling.
