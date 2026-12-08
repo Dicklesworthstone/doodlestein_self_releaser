@@ -479,6 +479,8 @@ cp "$WORK/reviewed-config.yaml" "$ACT_REPOS_DIR/nativevariants.yaml" || exit 1
 mkdir -p "$WORK/workspace-source/src/bin" "$WORK/workspace-source/helper/src" \
     "$WORK/workspace-source/worker/src" || exit 1
 cat > "$WORK/workspace-source/src/main.rs" <<'RUST'
+#[cfg(feature = "development")]
+compile_error!("default development feature was left enabled for a release");
 fn main() {
     println!("nativevariants {} {}", if cfg!(target_env = "musl") { "musl" } else { "gnu" },
              if cfg!(debug_assertions) { "wrapper" } else { "daemon" });
@@ -495,6 +497,9 @@ edition = "2021"
 members = ["helper", "worker"]
 default-members = ["."]
 resolver = "2"
+[features]
+default = ["development"]
+development = []
 [profile.wrapper-release]
 inherits = "release"
 debug-assertions = true
@@ -509,6 +514,12 @@ cat > "$WORK/workspace-source/helper/Cargo.toml" <<'TOML'
 name = "nativehelper"
 version = "1.2.3"
 edition = "2021"
+[features]
+cli = []
+[[bin]]
+name = "nativehelper"
+path = "src/main.rs"
+required-features = ["cli"]
 TOML
 cat > "$WORK/workspace-source/helper/src/main.rs" <<'RUST'
 fn main() {
@@ -521,9 +532,12 @@ cat > "$WORK/workspace-source/worker/Cargo.toml" <<'TOML'
 name = "worker-package"
 version = "1.2.3"
 edition = "2021"
+[features]
+service = []
 [[bin]]
 name = "nativeworker"
 path = "src/main.rs"
+required-features = ["service"]
 TOML
 cat > "$WORK/workspace-source/worker/src/main.rs" <<'RUST'
 fn main() {
@@ -606,6 +620,21 @@ yq -i '.workspace_archive_files."linux/amd64@misspelled" = []' "$ACT_REPOS_DIR/o
 STATUS=0
 _act_workspace_archive_files_json "$ACT_REPOS_DIR/overridefiles.yaml" "$PLATFORM" "$GNU_TRIPLE" > /dev/null 2>&1 || STATUS=$?
 check 'an undeclared companion-file variant is rejected' test "$STATUS" -eq 4
+# Both Cargo profiles must build with the same requested feature set. The
+# real workspace above gates two executables and rejects its default feature.
+yq -i '.build_features = ["nativehelper/cli","worker-package/service"] |
+    .build_no_default_features = true' "$ACT_REPOS_DIR/nativeworkspace.yaml" || exit 1
+feature_command=$(act_get_build_cmd nativeworkspace "$PLATFORM" "" "$GNU_TRIPLE") || exit 1
+check 'each profile selects both qualified features and disables defaults' test "$feature_command" = \
+    'cargo build --locked --message-format=json-render-diagnostics --profile daemon-release --workspace --no-default-features --features nativehelper/cli --features worker-package/service --bin nativehelper --bin nativeworker && cargo build --locked --message-format=json-render-diagnostics --profile wrapper-release --workspace --no-default-features --features nativehelper/cli --features worker-package/service --bin nativevariants'
+for invalid in '{"build_features":"cli"}' '{"build_features":["--all-features"]}' \
+    '{"build_features":["bad\nfeature"]}' '{"build_features":["worker/x/y"]}' \
+    '{"build_features":null}' '{"build_no_default_features":"true"}'; do
+    document=$(yq -o=json '.' "$ACT_REPOS_DIR/nativeworkspace.yaml" | jq --argjson bad "$invalid" '. + $bad') || exit 1
+    STATUS=0
+    act_get_build_cmd nativeworkspace "$PLATFORM" "$document" "$GNU_TRIPLE" > /dev/null 2>&1 || STATUS=$?
+    check "generated Cargo recipe rejects invalid feature configuration $invalid" test "$STATUS" -eq 4
+done
 WORKSPACE_OUTPUT="$WORK/workspace-output"
 STATUS=0
 cmd_build nativeworkspace --version 1.2.8 --no-sync --jobs 2 --output-dir "$WORKSPACE_OUTPUT" \

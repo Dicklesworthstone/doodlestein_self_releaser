@@ -1792,6 +1792,7 @@ config_registry_divergence_json() {
     jq -nc --argjson registry "$registry_json" --argjson repo "$repo_json" '
         def build_keys: ["repo", "local_path", "language", "binary_name",
             "main_package", "workspace_binaries", "workspace_binaries_by_target", "workspace_binary_profiles", "build_cmd", "build_profile",
+            "build_features", "build_no_default_features",
             "targets", "target_triples", "linux_libc_fallback", "cross_compile", "host_paths", "env",
             "artifact_naming", "install_script_compat", "install_script_path",
             "archive_format", "include_files", "include_extra_files",

@@ -10906,9 +10906,23 @@ act_get_build_cmd() {
     [[ $(jq -r '.language' <<< "$document") == rust ]] || return 0
 
     family=$(_act_generated_cargo_family "$config_file" "$platform" "$document" "${4:-}") || return 4
-    jq -r '. as $family | [(.|map(.profile)|unique[]) as $profile |
-        "cargo build --locked --message-format=json-render-diagnostics --profile " + $profile + " --workspace" +
-        ([$family[]|select(.profile==$profile)|" --bin " + .bin]|join(""))] | join(" && ")' <<< "$family"
+    jq -er --slurpfile families /dev/fd/3 '
+        def feature: type == "string" and
+            test("\\A[A-Za-z0-9_][A-Za-z0-9_.+-]*(/[A-Za-z0-9_][A-Za-z0-9_.+-]*)?\\z");
+        $families[0] as $family |
+        (if has("build_features") then .build_features else [] end) as $features |
+        (if has("build_no_default_features") then .build_no_default_features else false end) as $no_defaults |
+        if ($features | type != "array" or (all(.[]; feature) | not)) then
+            error("build_features must be a list of literal Cargo feature names")
+        elif ($no_defaults | type) != "boolean" then
+            error("build_no_default_features must be a boolean")
+        else
+            ((if $no_defaults then " --no-default-features" else "" end) +
+             ($features | map(" --features " + .) | join(""))) as $flags |
+            [($family | map(.profile) | unique[]) as $profile |
+             "cargo build --locked --message-format=json-render-diagnostics --profile " + $profile + " --workspace" +
+             $flags + ([$family[] | select(.profile == $profile) | " --bin " + .bin] | join(""))] | join(" && ")
+        end' 3<<< "$family" <<< "$document" || return 4
 }
 
 _act_generated_cargo_family() {

@@ -1061,6 +1061,19 @@ compiler target selected for each job. A singleton uses `binary_name`. DSR
 requires Cargo to report one executable provider for each selected name.
 An explicit global or platform-specific `build_cmd` still takes precedence.
 
+Use `build_features` for Cargo binaries gated by `required-features` and
+`build_no_default_features` to disable workspace default features during a
+native release build. This recipe enables the CLI and worker service features.
+
+```yaml
+build_features: [cli, worker/service]
+build_no_default_features: true
+```
+
+Each generated Cargo invocation uses these settings, including builds split
+by profile. Omit both to keep Cargo’s defaults. Source installers have their
+own `source_features` and `source_no_default_features` settings.
+
 Set `workspace_binary_profiles` when members need different Cargo profiles.
 For example, this native build compiles a lightweight client separately from
 its daemon and worker on each configured GNU or musl target:

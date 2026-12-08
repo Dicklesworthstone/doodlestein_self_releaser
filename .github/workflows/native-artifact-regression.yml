@@ -7,6 +7,7 @@ on:
     paths:
       - .github/workflows/native-artifact-regression.yml
       - scripts/tests/test_native_artifact_build.sh
+      - scripts/tests/test_native_variants.sh
       - scripts/tests/test_act_runner.sh
       - scripts/tests/test_act_orchestration.sh
       - scripts/tests/test_build_state.sh
@@ -190,6 +191,15 @@ jobs:
           mkdir -p "$RUNNER_TEMP/dsr-test-bin"
           GOBIN="$RUNNER_TEMP/dsr-test-bin" go install github.com/mikefarah/yq/v4@v4.47.1
           echo "$RUNNER_TEMP/dsr-test-bin" >> "$GITHUB_PATH"
+      - name: Build feature-gated Rust workspace releases for GNU and musl
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add x86_64-unknown-linux-musl
+          bash scripts/tests/test_native_variants.sh 2>&1 | tee "$RUNNER_TEMP/collector-evidence/native-variants.log"
+          grep -Fq 'Native variant integration:' "$RUNNER_TEMP/collector-evidence/native-variants.log"
+          test -z "$(git status --porcelain)"
       - name: Stop interrupted quality checks and preserve deadline behavior
         if: runner.os == 'Linux'
         shell: bash
