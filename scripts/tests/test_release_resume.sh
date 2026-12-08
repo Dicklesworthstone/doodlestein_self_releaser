@@ -2818,6 +2818,30 @@ test_release_dispatch_saved_state_is_validated_before_network() {
         cmp -s "$CALLS" "$CASE/calls.before"
 }
 
+test_dispatch_guard_distinguishes_curl_setup_from_auth_cancellation() {
+    setup dispatch_read_transport || return 1
+    # Use the actual authenticated read adapters. Only the credential and
+    # curl boundaries change between the two cases.
+    source "${DSR_TEST_GITHUB_MODULE:-$PROJECT_ROOT/src/github.sh}" || return 1
+    _gh_check_cli_auth() { return 1; }
+    _gh_resolve_token() { [[ $credential_status == 0 ]] || return "$credential_status"; printf fixture; }
+    curl() { printf 'curl\n' >> "$CALLS"; return 2; }
+    local credential_status expected observed
+    export CALLS credential_status
+    export -f curl _gh_check_cli_auth _gh_resolve_token
+    for credential_status in 0 2; do
+        expected=7
+        [[ $credential_status == 0 ]] || expected=5
+        observed=0
+        _dp_read_public_release gh_api repos/owner/repo/releases/9 --no-cache || observed=$?
+        [[ $observed == "$expected" ]] || return 1
+        observed=0
+        _dp_read_public_release gh_download_release_asset owner/repo 11 "$CASE/payload" 1 || observed=$?
+        [[ $observed == "$expected" && ! -e "$CASE/payload" ]] || return 1
+    done
+    [[ $(grep -cx curl "$CALLS") == 2 ]]
+}
+
 test_release_dispatch_interrupt_preserves_publication() {
     local stopped outbox
     for stopped in 130 124; do
@@ -5015,6 +5039,7 @@ for test in test_release_formulas_publish_and_resume test_release_formulas_failu
     test_release_dispatch_saved_uncertain_requires_explicit_retry \
     test_release_dispatch_saved_recovery_refuses_remote_drift \
     test_release_dispatch_saved_state_is_validated_before_network \
+    test_dispatch_guard_distinguishes_curl_setup_from_auth_cancellation \
     test_release_dispatch_interrupt_preserves_publication \
     test_release_dispatch_saved_interrupt_propagates_and_recovers \
     test_invalid_journal_is_not_upload_authority test_empty_artifacts_are_not_a_release \

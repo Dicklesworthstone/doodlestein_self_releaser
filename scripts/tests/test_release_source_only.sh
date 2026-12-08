@@ -986,6 +986,22 @@ def test_source_only_dispatch():
                       [row['repo'] for row in source_dispatch_posts(case)] == ['dest/one'] and
                       initial['deliveries'][1]['history'] == [] and
                       initial['deliveries'][0]['history'][0]['receipt']['interruption']['exit_code'] == 143)
+            # Recovery still has a pending receiver. An interrupted public
+            # read cannot admit its POST, even with a complete JSON response.
+            for endpoint, code in [('releases/9', 2), ('releases/9/assets?*', 124),
+                                   ('git/ref/tags/v1.2.3', 143)]:
+                control = {'stop_request': {'endpoint': 'repos/owner/app/' + endpoint,
+                                            'status': code, 'output': 'complete'}}
+                (case / 'control.json').write_text(json.dumps(control))
+                state_bytes = outbox.read_bytes()
+                stopped, report = source_dispatch_run(case, 'guard-stop-' + str(code),
+                    ['release', 'dispatch', '--outbox', str(outbox)])
+                marker = json.loads((case / 'stopped-request.json').read_text())
+                assert_ok(endpoint + ' interrupted before POST retains all delivery and publication evidence',
+                          stopped.returncode == 5 and report['details']['exit_code'] == 5 and
+                          outbox.read_bytes() == state_bytes and receipt.read_bytes() == receipt_bytes and
+                          len(source_dispatch_posts(case)) == 1 and
+                          len(source_dispatch_requests(case)) == marker['count'])
         (case / 'control.json').write_text('{}')
         before = source_dispatch_posts(case)
         recovered, recovered_envelope = source_dispatch_run(case, 'normal-recovery',

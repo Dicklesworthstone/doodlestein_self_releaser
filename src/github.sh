@@ -596,6 +596,7 @@ _gh_download_asset_attempt() {
     elif ((status == 1)); then
         printf 'curl\n' > "$staged_file.transport" || return 4
         token=$(_gh_resolve_token) || return $?
+        local curl_status=0
         if [[ -z "$maximum" ]]; then
             curl -fLsS --connect-timeout "$connect_timeout" --max-time "$timeout" \
                 -H "Accept: application/octet-stream" \
@@ -604,7 +605,7 @@ _gh_download_asset_attempt() {
                 -H "Cache-Control: no-cache, no-store, max-age=0" \
                 -H "Pragma: no-cache" \
                 -D "$staged_file.headers" -w '%{http_code}' -o "$staged_file" \
-                "https://api.github.com/repos/$repo/releases/assets/$asset_id" > "$staged_file.http"
+                "https://api.github.com/repos/$repo/releases/assets/$asset_id" > "$staged_file.http" || curl_status=$?
         else
             # FD3 carries only body bytes. Curl's HTTP status and headers keep
             # their original channels, including after a failed/redirected read.
@@ -620,8 +621,12 @@ _gh_download_asset_attempt() {
                 _gh_copy_download_body "$staged_file" "$maximum"
             transfer_status=("${PIPESTATUS[@]}")
             ((transfer_status[1] == 0)) || return "${transfer_status[1]}"
-            return "${transfer_status[0]}"
+            curl_status="${transfer_status[0]}"
         fi
+        # Only classify curl's status here. A credential lookup above can
+        # genuinely be cancelled with the same numeric exit.
+        ((curl_status != 2)) || return 3
+        return "$curl_status"
     else
         return "$status"
     fi
@@ -1141,10 +1146,12 @@ _gh_api_with_curl() {
     # work on this path too, not just bare $GITHUB_TOKEN. The callers
     # own the entire authentication/transfer deadline. Resolve once within
     # that attempt and refuse an empty token before sending a request.
-    local gh_token
-    if ! gh_token=$(_gh_resolve_token); then
+    local gh_token auth_status
+    if gh_token=$(_gh_resolve_token); then :; else
+        auth_status=$?
         _GH_LAST_HTTP_CODE=""
         _GH_LAST_ETAG=""
+        if _gh_operation_interrupted "$auth_status"; then return "$auth_status"; fi
         return 3
     fi
     local curl_args=(
@@ -1189,7 +1196,9 @@ _gh_api_with_curl() {
     if [[ $curl_status -ne 0 ]]; then
         _GH_LAST_HTTP_CODE=""
         _GH_LAST_ETAG=""
-        return $curl_status
+        # curl 2 is a local initialization error; gh 2 means cancelled.
+        ((curl_status != 2)) || return 3
+        return "$curl_status"
     fi
 
     _gh_api_parse_response "$raw"

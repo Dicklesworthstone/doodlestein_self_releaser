@@ -14595,7 +14595,7 @@ EOF
 _dispatch_inventory() {
     local dispatch_repo="$1" dispatch_id="$2" page page_json count inventory='[]'
     for ((page=1; page<=100; page++)); do
-        page_json=$(gh_api "repos/$dispatch_repo/releases/$dispatch_id/assets?per_page=100&page=$page" --no-cache) || return 7
+        page_json=$(_dp_read_public_release gh_api "repos/$dispatch_repo/releases/$dispatch_id/assets?per_page=100&page=$page" --no-cache) || return $?
         jq -es '
             def identifier: type == "number" and floor == . and . > 0 and . <= 9007199254740991;
             length == 1 and (.[0] | type == "array" and length <= 100 and
@@ -14617,7 +14617,7 @@ _dispatch_inventory() {
            ([.[].name] | unique | length) == length
         then map({id,name,size,state,digest}) | sort_by(.name)
         else error("Duplicate release assets") end
-    ' <<< "$inventory"
+    ' <<< "$inventory" || return 7
 }
 
 # Freeze the already verified public release, including every asset ID and
@@ -14650,7 +14650,7 @@ _dispatch_release_binding() {
                 "$dispatch_tag" "$dispatch_sha" "$dispatch_url") || return 4
             source_metadata=$(jq -c .record.metadata <<< "$source_receipt") || return 4
         fi
-        metadata=$(gh_api "repos/$dispatch_repo/releases/$dispatch_id" --no-cache) || return 7
+        metadata=$(_dp_read_public_release gh_api "repos/$dispatch_repo/releases/$dispatch_id" --no-cache) || return $?
         jq -es --argjson id "$dispatch_id" --arg repo "$dispatch_repo" --arg tag "$dispatch_tag" --arg url "$dispatch_url" '
             length == 1 and (.[0] | type == "object" and .id == $id and .tag_name == $tag and
                 .draft == false and (.prerelease | type == "boolean") and .html_url == $url and
@@ -14664,9 +14664,9 @@ _dispatch_release_binding() {
                     log_error "Source-only dispatch requires its owned public release and zero assets"; return 7;
                 }
         fi
-        remote_sha=$(gh_resolve_tag_sha "$dispatch_repo" "$dispatch_tag") || return 7
+        remote_sha=$(_dp_read_public_release gh_resolve_tag_sha "$dispatch_repo" "$dispatch_tag") || return $?
         [[ "$remote_sha" == "$dispatch_sha" ]] || { log_error "Release tag changed before dispatch"; return 7; }
-        inventory=$(_dispatch_inventory "$dispatch_repo" "$dispatch_id") || return 7
+        inventory=$(_dispatch_inventory "$dispatch_repo" "$dispatch_id") || return $?
         if ! printf '%s\n%s\n' "$binding_expected_assets" "$inventory" | jq -es '
             if length == 2 then . else error("Expected planned and observed asset arrays") end |
             (.[0] | sort_by(.name)) as $e | (.[1] | sort_by(.name)) as $a |
@@ -14695,7 +14695,7 @@ _dispatch_release_binding() {
             [[ -n "$work" ]] || work=$(mktemp -d "${TMPDIR:-/tmp}/dsr-dispatch-assets.XXXXXXXX") || return 1
             asset_dir="$work/$(jq -r '.id' <<< "$asset")"
             mkdir "$asset_dir" || return 1
-            _gh_verify_uploaded_asset "$dispatch_repo" "$name" "$size" "$sha" "$asset" "$asset_dir" >/dev/null || return 7
+            _dp_read_public_release _gh_verify_uploaded_asset "$dispatch_repo" "$name" "$size" "$sha" "$asset" "$asset_dir" >/dev/null || return $?
         done <<< "$legacy_assets"
         binding=$(jq -nc --arg tag "$dispatch_tag" --arg sha "$dispatch_sha" --arg url "$dispatch_url" \
             --slurpfile metadata /dev/fd/3 --slurpfile assets /dev/fd/4 --slurpfile expected /dev/fd/5 \
@@ -14710,8 +14710,8 @@ _dispatch_release_binding() {
         ' 3<<< "$metadata" 4<<< "$inventory" 5<<< "$binding_expected_assets" 6<<< "$binding_publication") || return 7
         # Re-observe after any content downloads; otherwise a replacement on
         # a later page could hide behind an earlier matching asset receipt.
-        after_inventory=$(_dispatch_inventory "$dispatch_repo" "$dispatch_id") || return 7
-        after_metadata=$(gh_api "repos/$dispatch_repo/releases/$dispatch_id" --no-cache) || return 7
+        after_inventory=$(_dispatch_inventory "$dispatch_repo" "$dispatch_id") || return $?
+        after_metadata=$(_dp_read_public_release gh_api "repos/$dispatch_repo/releases/$dispatch_id" --no-cache) || return $?
         jq -en --slurpfile before /dev/fd/3 --slurpfile after /dev/fd/4 \
             --slurpfile assets /dev/fd/5 --slurpfile current /dev/fd/6 '
             def identity: {id,tag_name,draft,prerelease,html_url};
@@ -14724,7 +14724,7 @@ _dispatch_release_binding() {
             _dispatch_source_receipt "$binding_publication" "$dispatch_repo" "$dispatch_id" \
                 "$dispatch_tag" "$dispatch_sha" "$dispatch_url" >/dev/null || return 4
         fi
-        remote_sha=$(gh_resolve_tag_sha "$dispatch_repo" "$dispatch_tag") || return 7
+        remote_sha=$(_dp_read_public_release gh_resolve_tag_sha "$dispatch_repo" "$dispatch_tag") || return $?
         [[ "$remote_sha" == "$dispatch_sha" ]] || return 7
         printf '%s\n' "$binding"
     )

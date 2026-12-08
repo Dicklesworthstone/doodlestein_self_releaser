@@ -120,6 +120,16 @@ _dp_config() {
     }
 }
 
+# GitHub reads distinguish user cancellation from other failures. Translate at
+# this boundary so a dispatch conflict (also exit 2) remains distinguishable.
+_dp_read_public_release() {
+    local status
+    "$@" && return 0
+    status=$?
+    if _gh_operation_interrupted "$status"; then return 5; fi
+    return 7
+}
+
 # One POST, no redirects, no curlrc, no implicit retries and no auth in argv.
 # Result files are private to the caller. Never log the response/error body: a
 # proxy may echo request credentials or a sensitive client_payload back to us.
