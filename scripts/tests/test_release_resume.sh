@@ -3119,6 +3119,18 @@ test_release_formulas_interruption_stops_optional_checks() {
             .details.upgrade_verification.reason=="formula_delivery_interrupted"' "$CASE/stdout" >/dev/null
 }
 
+test_dispatch_interruption_stops_package_and_updater() {
+    release_formulas_fixture formulas_dispatch_stopped || return 1
+    export DSR_DISPATCH_REPOS=owner/a,owner/b,owner/c
+    DISPATCH_MODE=interrupted DISPATCH_STOP_STATUS=143
+    run_release --dispatch --update-formulas --verify-upgrade
+    [[ "$STATUS" == 0 ]] && ! grep -Eq '^FORMULAS-GIT (clone|commit|push)|^UPGRADE' "$CALLS" &&
+        jq -e '.status=="success" and .details.draft==false and .details.dispatch.exit_code==5 and
+            [.details.dispatch.results[].outcome]==["accepted","uncertain","pending"] and
+            .details.formulas.reason=="dispatch_interrupted" and
+            .details.upgrade_verification.reason=="dispatch_interrupted"' "$CASE/stdout" >/dev/null
+}
+
 test_manifest_source_without_checkout_pins_creation_and_dispatch() {
     manifest_source_setup source_no_checkout || return 1
     run_release
@@ -4967,6 +4979,7 @@ test_sbom_missing_aggregate_blocks_publication() {
 for test in test_release_formulas_publish_and_resume test_release_formulas_failure_and_bound_retry \
     test_release_formulas_frozen_selection test_release_formulas_skips_unpublished_and_unrequested \
     test_release_formulas_interruption_stops_optional_checks \
+    test_dispatch_interruption_stops_package_and_updater \
     test_release_auth_cancellation_never_falls_back_or_publishes \
     test_release_auth_token_fallback_preserves_cancellation test_release_auth_deadlines_never_publish \
     test_release_auth_invalid_deadline_never_launches_credentials \

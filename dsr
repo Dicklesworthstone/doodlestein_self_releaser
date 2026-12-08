@@ -10425,7 +10425,9 @@ _release_finalize_post_actions() {
     sha=$(jq -er '.git_sha' <<< "$completion") || return 7
     release_id=$(jq -er '.release_id' <<< "$completion") || return 7
     code=$(jq -er '.dispatch.exit_code // 0' <<< "$completion") || return 7
-    if _gh_operation_interrupted "$code"; then stopped=dispatch_interrupted; fi
+    # Dispatch uses 2 for an outbox conflict. GitHub read cancellations
+    # have already been normalized at the dispatch boundary.
+    if [[ $code != 2 ]] && _gh_operation_interrupted "$code"; then stopped=dispatch_interrupted; fi
     if jq -e '.update_formulas' <<< "$requested" >/dev/null; then
         if [[ -n "$stopped" ]]; then
             formulas_report=$(jq -nc --arg reason "$stopped" --argjson plan "$formulas_plan" \
@@ -14389,10 +14391,15 @@ EOF
         $release_interrupted || exit_code=4
     fi
 
+    local dispatch_interrupted=false
+    if [[ $dispatch_exit != 2 ]] && _gh_operation_interrupted "$dispatch_exit"; then dispatch_interrupted=true; fi
     if $update_formulas; then
         if [[ $exit_code -ne 0 ]] || $draft; then
             formulas_report=$(jq -nc --argjson plan "$formulas_plan" --argjson draft "$draft" \
                 '{status:"skipped",reason:(if $draft then "draft" else "release_failed" end),plan:$plan}') || return 4
+        elif $dispatch_interrupted; then
+            formulas_report=$(jq -nc --argjson plan "$formulas_plan" \
+                '{status:"skipped",reason:"dispatch_interrupted",plan:$plan}') || return 4
         else
             # Use the source frozen by publication, never a newly observed tag
             # that could silently rebind an already published release.
@@ -14418,6 +14425,10 @@ EOF
         elif $draft; then
             upgrade_report='{"status":"skipped","reason":"draft"}'
             log_info "Upgrade verification skipped while release remains a draft"
+            return 0
+        elif $dispatch_interrupted; then
+            upgrade_report='{"status":"skipped","reason":"dispatch_interrupted"}'
+            log_info "Upgrade verification skipped after interrupted dispatch"
             return 0
         elif $update_formulas && ! jq -e '.status != "interrupted"' <<< "$formulas_report" >/dev/null; then
             upgrade_report='{"status":"skipped","reason":"formula_delivery_interrupted"}'
@@ -18082,7 +18093,15 @@ EOF
         return 4
     fi
     trap - EXIT
-    if $update_formulas && ! $keep_draft; then
+    local dispatch_exit dispatch_interrupted=false
+    if { $update_formulas || $verify_upgrade; } && [[ "$fallback_dispatch" != null ]]; then
+        dispatch_exit=$(jq -er '.exit_code // 0' <<< "$fallback_dispatch") || return 4
+        if [[ $dispatch_exit != 2 ]] && _gh_operation_interrupted "$dispatch_exit"; then dispatch_interrupted=true; fi
+    fi
+    if $update_formulas && $dispatch_interrupted; then
+        formulas_report=$(jq -nc --argjson plan "$formulas_plan" \
+            '{status:"skipped",reason:"dispatch_interrupted",plan:$plan}') || return 4
+    elif $update_formulas && ! $keep_draft; then
         # The coordinator owns this hook for both fresh releases and strict
         # recovery. The release child receives no formula flag, so it cannot
         # reread configuration after the build or deliver the same update twice.
@@ -18095,7 +18114,10 @@ EOF
             "$(jq -r '.id' <<< "$confirmed_release")" "$formulas_sha" "$formulas_plan") || return $?
     fi
     if $verify_upgrade; then
-        if $update_formulas && ! jq -e '.status != "interrupted"' <<< "$formulas_report" >/dev/null; then
+        if $dispatch_interrupted; then
+            upgrade_report='{"status":"skipped","reason":"dispatch_interrupted"}'
+            log_info "Upgrade verification skipped after interrupted dispatch"
+        elif $update_formulas && ! jq -e '.status != "interrupted"' <<< "$formulas_report" >/dev/null; then
             upgrade_report='{"status":"skipped","reason":"formula_delivery_interrupted"}'
             log_info "Upgrade verification skipped after interrupted package manager delivery"
         elif $keep_draft; then

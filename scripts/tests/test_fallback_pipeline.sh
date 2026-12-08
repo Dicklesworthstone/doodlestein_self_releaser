@@ -224,6 +224,8 @@ cmd_release() {
             elif $mode=="prerelease" then .details.prerelease=true
             elif $mode=="missing-prerelease" then del(.details.prerelease)
             elif $mode=="malformed-prerelease" then .details.prerelease="true"
+            elif $mode=="dispatch-interrupted" then
+                .details.dispatch={status:"failed",exit_code:5,results:[]}
             elif $mode=="interrupted" then
                 .details.interruption={stage:"upload",exit_code:130,outcome:"unconfirmed"}
             elif $mode=="invalid-interruption" then
@@ -595,6 +597,7 @@ test_formulas_delivery_skipped() {
     local -a options=(--update-formulas)
     case "$mode" in
         disabled) options=() ;;
+        dispatch-interrupted) RELEASE_RESULT_MODE=dispatch-interrupted; options+=(--verify-upgrade) ;;
         draft) options+=(--draft) ;;
         plan) options+=(--dry-run) ;;
         build-failed) BUILD_RC=1; expected=1 ;;
@@ -606,6 +609,10 @@ test_formulas_delivery_skipped() {
     [[ "$RC" == "$expected" ]] && ! grep -q '^FORMULAS-' "$CALLS" || return 1
     case "$mode" in
         disabled) one_result && jq -e '.details | has("formulas") | not' "$CASE/stdout" >/dev/null ;;
+        dispatch-interrupted) one_result && ! grep -q '^UPGRADE' "$CALLS" &&
+            jq -e '.status=="success" and .details.dispatch.exit_code==5 and
+                .details.formulas.reason=="dispatch_interrupted" and
+                .details.upgrade_verification.reason=="dispatch_interrupted"' "$CASE/stdout" >/dev/null ;;
         plan) one_result && jq -e '.status=="dry_run" and .details.formulas.status=="planned" and
             .details.formulas.plan.managers==["scoop"]' "$CASE/stdout" >/dev/null ;;
         draft) one_result && jq -e '.details.formulas.status=="skipped" and .details.formulas.reason=="draft"' "$CASE/stdout" >/dev/null ;;
@@ -2898,7 +2905,7 @@ test_isolated_source_plan_and_arguments() {
 }
 
 for mode in fresh resume frozen rejected interrupted; do run_test test_formulas_delivery "$mode"; done
-for mode in disabled draft plan build-failed release-failed build-only invalid; do run_test test_formulas_delivery_skipped "$mode"; done
+for mode in disabled draft plan build-failed release-failed build-only invalid dispatch-interrupted; do run_test test_formulas_delivery_skipped "$mode"; done
 for mode in passed failed interrupted wrong-version large; do run_test test_upgrade_verification_local "$mode"; done
 for mode in passed platform all frozen resume interrupted; do run_test test_upgrade_verification_hosts "$mode"; done
 for mode in draft plan build-failed release-failed; do run_test test_upgrade_verification_skipped "$mode"; done

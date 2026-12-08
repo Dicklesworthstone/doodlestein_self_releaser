@@ -1452,6 +1452,16 @@ esac
                   report['formulas']['reason']=='dispatch_interrupted' and
                   report['upgrade_verification']=={'status':'skipped','reason':'dispatch_interrupted'} and
                   not (c/'formula-git-calls').exists() and not updater_calls(c))
+            # Changing the frozen event conflicts with the outbox (exit 2).
+            # This is an ordinary delivery failure, so the explicitly requested
+            # package and updater still run for the verified public release.
+            control=finalize(c,env,response,['--dispatch','--dispatch-event','different_event',
+                             '--update-formulas','--verify-upgrade'],label='dispatch-conflict')
+            details=json.loads(control.stdout)['details']
+            check('outbox conflict is independent of requested package and updater work',
+                  control.returncode==0 and details['dispatch']['exit_code']==2 and
+                  details['formulas']['status']=='completed' and
+                  details['upgrade_verification']['status']=='passed' and updater_calls(c)==['updater'])
         elif name=='cancelled':
             env['STRICT_TEST_UPDATER_MODE']='pause'
             args=['bash','-c',script,'fixture','public-finalize','app','1.2.3',
