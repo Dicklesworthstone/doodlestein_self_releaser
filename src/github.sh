@@ -1410,7 +1410,8 @@ _gh_workflow_jq() {
 
 # Enumerate active runs for throttle detection. Filter before paginating so
 # completed runs cannot hide an older queue. GitHub limits filtered searches
-# to 1,000 results; refuse incomplete inventories instead of guessing healthy.
+# to 1,000 results per search. Split a larger status inventory by creation
+# time, requiring complete, disjoint results before returning any records.
 # Usage: gh_workflow_active_runs <owner/repo> [--workflow <name>]
 gh_workflow_active_runs() {
     local repo="${1:-}" workflow=""
@@ -1433,75 +1434,126 @@ gh_workflow_active_runs() {
 
     local endpoint="repos/$repo/actions/runs"
     [[ -n "$workflow" ]] && endpoint="repos/$repo/actions/workflows/$workflow/runs"
-    local runs='[]' status status_runs response page_runs page page_count
-    local total_count expected_count unique_count complete request_status
+    local runs='[]' status window_runs window_requests
     for status in queued in_progress; do
-        status_runs='[]'
-        expected_count=0
-        complete=false
-        for ((page = 1; page <= 10; page++)); do
-            request_status=0
-            response=$(gh_api "$endpoint?per_page=100&status=$status&page=$page" --no-cache) || request_status=$?
-            if ((request_status != 0)); then
-                if _gh_monitoring_interrupted "$request_status"; then
-                    _gh_log_error "Workflow-run inspection interrupted for $repo"
-                    return 5
-                fi
-                _gh_log_error "Cannot read $status workflow runs for $repo (page $page)"
-                return 8
-            fi
-            _gh_workflow_jq -es --arg status "$status" 'length == 1 and (.[0] |
-                type == "object" and
-                (.total_count | type == "number" and . >= 0 and floor == . and . <= 9007199254740991) and
-                (.workflow_runs | type == "array" and length <= 100) and
-                .total_count >= (.workflow_runs | length) and
-                all(.workflow_runs[]; type == "object" and .status == $status and
-                    (.id | type == "number" and . > 0 and floor == . and . <= 9007199254740991) and
-                    (.created_at | type == "string") and
-                    (.run_started_at | type == "null" or type == "string") and
-                    all([.name, .path, .head_branch, .event, .html_url][];
-                        type == "null" or type == "string") and
-                    (.run_attempt | type == "null" or
-                        (type == "number" and . >= 1 and floor == . and . <= 9007199254740991)) and
-                    (.workflow_id | type == "null" or
-                        (type == "number" and . > 0 and floor == . and . <= 9007199254740991))))' \
-                    <<< "$response" >/dev/null 2>&1 || {
-                request_status=$?
-                _gh_log_error "Invalid $status workflow-run listing for $repo (page $page)"
-                return "$request_status"
-            }
-            total_count=$(_gh_workflow_jq -r '.total_count' <<< "$response") || return $?
-            if ((total_count > 1000)); then
-                _gh_log_error "$status workflow-run listing for $repo exceeds GitHub's 1,000-result limit"
-                return 8
-            fi
-            ((total_count > expected_count)) && expected_count=$total_count
-            page_runs=$(_gh_workflow_jq -c '.workflow_runs' <<< "$response") || return $?
-            page_count=$(_gh_workflow_jq -r 'length' <<< "$page_runs") || return $?
-            # Stream full API records: a single page can exceed the operating
-            # system's argument-size limit. A repeated ID cannot fill a gap.
-            status_runs=$(printf '%s\n' "$status_runs" "$page_runs" | _gh_workflow_jq -sc '
-                add | reduce .[] as $run ({}; .[$run.id | tostring] = $run) | [.[]]') || return $?
-            unique_count=$(_gh_workflow_jq -r 'length' <<< "$status_runs") || return $?
-            if ((unique_count >= expected_count)); then
-                complete=true
-                break
-            fi
-            if ((page_count < 100)); then
-                _gh_log_error "Incomplete $status workflow-run listing for $repo: found $unique_count of $expected_count"
-                return 8
-            fi
-        done
-        if ! $complete; then
-            _gh_log_error "$status workflow-run listing for $repo exceeded the 10-page safety limit"
-            return 8
-        fi
+        window_requests=0
+        _gh_workflow_active_window "$endpoint" "$status" "" "" || return $?
         # A queued run may start between queries. Prefer its later
         # in_progress record and start time, retaining one record per run ID.
-        runs=$(printf '%s\n' "$runs" "$status_runs" | _gh_workflow_jq -sc '
+        runs=$(printf '%s\n' "$runs" "$window_runs" | _gh_workflow_jq -sc '
             add | reduce .[] as $run ({}; .[$run.id | tostring] = $run) | [.[]]') || return $?
     done
     _gh_workflow_jq -c '{total_count: length, workflow_runs: .}' <<< "$runs"
+}
+
+# Write one admitted array to the caller's window_runs. Direct calls share a
+# request budget even across splits. An ordinary small search uses the same
+# endpoint and pages as before, without additional GitHub requests.
+_gh_workflow_active_window() {
+    local endpoint="$1" status="$2" lower="$3" upper="$4"
+    local range="" page request_status response total_count expected_count=0
+    local status_runs='[]' page_runs page_count unique_count
+    if [[ -n "$lower$upper" ]]; then range="&created=${lower:-*}..${upper:-*}"; fi
+    for ((page = 1; page <= 10; page++)); do
+        if ((++window_requests > 256)); then
+            _gh_log_error "Cannot complete the $status run inventory for $endpoint within 256 page requests"
+            return 8
+        fi
+        request_status=0
+        response=$(gh_api "$endpoint?per_page=100&status=$status&page=$page$range" --no-cache) || request_status=$?
+        if ((request_status != 0)); then
+            if _gh_monitoring_interrupted "$request_status"; then
+                _gh_log_error "Workflow-run inspection interrupted for $endpoint"
+                return 5
+            fi
+            _gh_log_error "Cannot read $status workflow runs for $endpoint (page $page)"
+            return 8
+        fi
+        _gh_workflow_jq -es --arg status "$status" --arg lower "$lower" --arg upper "$upper" 'length == 1 and (.[0] |
+            type == "object" and
+            (.total_count | type == "number" and . >= 0 and floor == . and . <= 9007199254740991) and
+            (.workflow_runs | type == "array" and length <= 100) and
+            .total_count >= (.workflow_runs | length) and
+            all(.workflow_runs[]; type == "object" and .status == $status and
+                (.id | type == "number" and . > 0 and floor == . and . <= 9007199254740991) and
+                (.created_at | type == "string" and
+                    (if $lower == "" and $upper == "" then true else
+                        (fromdateiso8601 | todateiso8601) == . and
+                        ($lower == "" or . >= $lower) and ($upper == "" or . <= $upper) end)) and
+                (.run_started_at | type == "null" or type == "string") and
+                all([.name, .path, .head_branch, .event, .html_url][];
+                    type == "null" or type == "string") and
+                (.run_attempt | type == "null" or
+                    (type == "number" and . >= 1 and floor == . and . <= 9007199254740991)) and
+                (.workflow_id | type == "null" or
+                    (type == "number" and . > 0 and floor == . and . <= 9007199254740991))))' \
+                <<< "$response" >/dev/null 2>&1 || {
+            request_status=$?
+            _gh_log_error "Invalid $status workflow-run listing for $endpoint (page $page)"
+            return "$request_status"
+        }
+        total_count=$(_gh_workflow_jq -r '.total_count' <<< "$response") || return $?
+        if ((total_count > 1000)); then
+            if ((page != 1 || total_count > (256 - window_requests) * 100)) ||
+               [[ -n "$lower" && "$lower" == "$upper" ]]; then
+                _gh_log_error "Cannot partition the $status run inventory for $endpoint within the available timestamps and request budget"
+                return 8
+            fi
+            _gh_workflow_split_window "$endpoint" "$status" "$lower" "$upper" "$response"
+            return $?
+        fi
+        ((total_count > expected_count)) && expected_count=$total_count
+        page_runs=$(_gh_workflow_jq -c '.workflow_runs' <<< "$response") || return $?
+        page_count=$(_gh_workflow_jq -r 'length' <<< "$page_runs") || return $?
+        # Stream full API records: a single page can exceed the operating
+        # system's argument-size limit. A repeated ID cannot fill a gap.
+        status_runs=$(printf '%s\n' "$status_runs" "$page_runs" | _gh_workflow_jq -sc '
+            add | reduce .[] as $run ({}; .[$run.id | tostring] = $run) | [.[]]') || return $?
+        unique_count=$(_gh_workflow_jq -r 'length' <<< "$status_runs") || return $?
+        if ((unique_count >= expected_count)); then
+            window_runs=$status_runs
+            return 0
+        fi
+        if ((page_count < 100)); then
+            _gh_log_error "Incomplete $status workflow-run listing for $endpoint: found $unique_count of $expected_count"
+            return 8
+        fi
+    done
+    _gh_log_error "$status workflow-run listing for $endpoint exceeded ten pages within one creation range"
+    return 8
+}
+
+_gh_workflow_split_window() {
+    local endpoint="$1" status="$2" lower="$3" upper="$4" sample="$5" bounds pivot next left
+    # Split immediately before the oldest sampled second, separating recent
+    # bursts from older work without assuming API ordering. If that second
+    # is the lower bound, isolate it in its own inclusive window.
+    bounds=$(_gh_workflow_jq -er --arg lower "$lower" --arg upper "$upper" '
+        .workflow_runs | select(length == 100) |
+        map(.created_at | fromdateiso8601) | min as $first |
+        (if $lower != "" and ($lower | fromdateiso8601) == $first
+         then $first else $first - 1 end) as $split |
+        [$split, $split + 1] | map(todateiso8601) |
+        select(($lower == "" or .[0] >= $lower) and ($upper == "" or .[1] <= $upper)) | @tsv
+    ' <<< "$sample") || return $?
+    IFS=$'\t' read -r pivot next <<< "$bounds"
+    _gh_workflow_active_window "$endpoint" "$status" "$lower" "$pivot" || return $?
+    left=$window_runs
+    _gh_workflow_active_window "$endpoint" "$status" "$next" "$upper" || return $?
+
+    # A status or its listing may change between requests. Require the
+    # parent's count and sampled identities as well as both complete children.
+    local merge_status=0
+    window_runs=$(printf '%s\n' "$left" "$window_runs" "$sample" | _gh_workflow_jq -ecs '
+        .[2] as $parent | (.[0] + .[1]) as $runs |
+        INDEX($runs[]; .id | tostring) as $index |
+        select(($runs | length) == $parent.total_count and ($index | length) == $parent.total_count and
+            all($parent.workflow_runs[]; . as $sample |
+                $index[$sample.id | tostring].created_at == $sample.created_at)) | $runs') || merge_status=$?
+    if ((merge_status != 0)); then
+        _gh_log_error "Creation ranges did not reproduce the $status workflow-run inventory for $endpoint"
+    fi
+    return "$merge_status"
 }
 
 # Read every job in one observed workflow attempt. A running workflow may be
@@ -2472,6 +2524,7 @@ export -f gh_get_immutable_tag_ruleset_receipt
 export -f gh_workflow_runs gh_workflow_active_runs gh_workflow_run gh_releases gh_latest_release
 export -f gh_create_release gh_upload_asset gh_upload_asset_named gh_upload_asset_dual
 export -f _gh_operation_interrupted _gh_monitoring_interrupted _gh_workflow_jq
+export -f _gh_workflow_active_window _gh_workflow_split_window
 export -f gh_release_asset_inventory
 export -f gh_compare gh_tags gh_repo
 export -f gh_resolve_tag_sha gh_repository_dispatch

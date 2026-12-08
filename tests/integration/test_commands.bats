@@ -262,7 +262,13 @@ _mock_active_inventory() {
              head_branch:"v1.2.3",head_sha:"1111111111111111111111111111111111111111",event:"push",
              html_url:("https://github.com/Dicklesworthstone/ntm/actions/runs/"+($id|tostring))};
         [range(1;21) | run(.;"completed";$fresh)] as $completed |
-        if $mode == "big" then
+        if ($mode | startswith("partition")) then
+            # A fresh burst fills all ten searchable pages. Only the older
+            # run needs a job observation, so the normal CLI can exercise
+            # the real run reader without 1,000 unrelated job requests.
+            $completed + [range(1000;2000) | run(.;"queued";$fresh)] +
+                [run(555;"queued";(if $mode == "partition-single-second" then $fresh else $old end))]
+        elif $mode == "big" then
             $completed + [range(1000;1900) | run(.;"queued";$old)]
         elif $mode == "second" or $mode == "later-error" or $mode == "short-page" then
             $completed + [range(1000;1100) | run(.;"queued";$fresh)] + [run(555;"queued";$old)]
@@ -305,10 +311,25 @@ if [[ "$ACTIVE_FIXTURE_CASE" == later-error && "$desired" == queued && "$page" -
     echo 'gh: Bad gateway (HTTP 502)' >&2
     exit 1
 fi
+created=""
+if [[ "$endpoint" == *'&created='* ]]; then
+    created="${endpoint##*&created=}"
+    if [[ "$ACTIVE_FIXTURE_CASE" == partition-interrupted && "$page" -eq 2 ]]; then
+        kill -TERM "$$"
+    fi
+fi
 [[ " $* " != *' --include '* ]] || printf 'HTTP/2 200 OK\r\n\r\n'
-jq --arg desired "$desired" --arg mode "$ACTIVE_FIXTURE_CASE" \
+jq --arg desired "$desired" --arg mode "$ACTIVE_FIXTURE_CASE" --arg created "$created" \
     --argjson page "$page" --argjson limit "$limit" '
-    map(select($desired == "" or .status == $desired)) as $all |
+    map(select($desired == "" or .status == $desired)) |
+    (if $created == "" or $mode == "partition-ignored" then . else
+        ($created | split("..")) as $range |
+        map(select(($range[0] == "*" or .created_at >= $range[0]) and
+                   ($range[1] == "*" or .created_at <= $range[1]))) end) |
+    (if $created != "" and $mode == "partition-missing" then map(select(.id != 555))
+     elif $created != "" and $mode == "partition-replaced" then
+        map(if .id == 1000 then .id = 2000 else . end)
+     else . end) as $all |
     {total_count:($all|length),workflow_runs:$all[(($page-1)*$limit):($page*$limit)]} |
     if $desired == "queued" and $mode == "cap" then .total_count = 1001
     elif $desired == "queued" and $mode == "malformed" then .workflow_runs = {}
@@ -349,6 +370,49 @@ SCRIPT
         .details.skipped[0].repo == "Dicklesworthstone/ntm"'
     grep -q 'status=queued&page=2' "$TEST_TMPDIR/gh.calls"
     jq -e '.skipped == ["Dicklesworthstone/ntm"]' "$DSR_STATE_DIR/check/last.json"
+}
+
+@test "active scan: partitioned creation ranges find a release beyond GitHub's 1,000-run search cap" {
+    harness_create_config
+    _setup_repos_d
+    _mock_active_inventory partition
+    local selector
+    for selector in --tool --all; do
+        run _routing_dsr --json check "$selector" ntm
+        assert_equal "1" "$status"
+        jq -e '.details.throttled | length == 1 and .[0].run_id == 555 and
+            .[0].tool == "ntm" and .[0].queue_reason == "workflow_queue"' <<< "$output"
+    done
+    grep -q '/workflows/release.yml/runs?.*&created=' "$TEST_TMPDIR/gh.calls"
+    grep -q '/actions/runs?.*&created=' "$TEST_TMPDIR/gh.calls"
+    ! grep -q '&page=11' "$TEST_TMPDIR/gh.calls"
+}
+
+@test "active scan: incomplete ignored or interrupted creation ranges cannot authorize a partial queue" {
+    harness_create_config
+    _setup_repos_d
+    local mode expected
+    for mode in partition-missing partition-replaced partition-ignored partition-single-second partition-interrupted; do
+        _mock_active_inventory "$mode"
+        expected=8
+        [[ "$mode" != partition-interrupted ]] || expected=5
+        _dsr_json check ntm
+        assert_equal "$expected" "$status"
+        jq -e '.details.healthy == [] and .details.throttled == []' <<< "$json"
+    done
+}
+
+@test "watch admits the older release recovered through partitioned creation ranges" {
+    harness_create_config
+    _watch_configure_ntm
+    _mock_active_inventory partition
+    DSR_WATCH_FIXTURE_REAL_CHECK=1 run _routing_watch '{}' --tool ntm --auto-fallback
+    assert_equal 0 "$status"
+    _watch_completed 555
+    jq -e '(.attempts | keys) == ["555"] and (.attempts["555"] |
+        .tool == "ntm" and .watch_admission.workflow_path == ".github/workflows/release.yml" and
+        .watch_admission.workflow_id == 17 and .watch_admission.run_attempt == 1)' "$DSR_STATE_DIR/triggered.json"
+    assert_equal 1 "$(wc -l < "$TEST_TMPDIR/fallback.starts" | tr -d ' ')"
 }
 
 @test "active scan: malformed capped or prematurely ended listings are errors" {
