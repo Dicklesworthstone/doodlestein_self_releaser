@@ -1791,7 +1791,7 @@ config_registry_divergence_json() {
 
     jq -nc --argjson registry "$registry_json" --argjson repo "$repo_json" '
         def build_keys: ["repo", "local_path", "language", "binary_name",
-            "main_package", "workspace_binaries", "workspace_binaries_by_target", "workspace_binary_profiles", "build_cmd", "build_profile",
+            "main_package", "workspace_binaries", "workspace_binaries_by_target", "workspace_binary_profiles", "workspace_binary_packages", "build_cmd", "build_profile",
             "build_features", "build_no_default_features",
             "targets", "target_triples", "linux_libc_fallback", "cross_compile", "host_paths", "env",
             "artifact_naming", "install_script_compat", "install_script_path",
@@ -2314,14 +2314,19 @@ config_get_release_contract_target_key() {
 # Returns: 0 for a valid contract or no contract, 4 for an invalid contract.
 config_validate_release_contract() {
     local toolname="${1:-}"
-    local contract_json targets_json identities_json
+    local contract_json targets_json identities_json recipe_json
 
     config_validate_targets "$toolname" || return 4
     config_get_additional_artifacts_json "$toolname" >/dev/null || return 4
     contract_json=$(config_get_release_contract_json "$toolname") || return $?
     # Target triples decide release asset names with or without a contract;
     # every build, release and `config validate` passes through here.
-    config_validate_target_triples "$toolname" || return 4
+    recipe_json=$(_config_native_recipe_json "$toolname") || return 4
+    if ! _config_generated_go_packages_json "$toolname" active <<< "$recipe_json" >/dev/null; then
+        _config_load_error "Invalid generated Go package configuration for $toolname; check binary_name, main_package and workspace_binary_packages"
+        return 4
+    fi
+    config_validate_target_triples "$toolname" "$recipe_json" || return 4
     [[ "$contract_json" == "null" ]] && return 0
 
     if ! targets_json=$(_config_get_tool_targets_json "$toolname"); then
@@ -2572,7 +2577,7 @@ config_get_target_triple() {
 config_validate_target_triples() {
     local toolname="$1"
     local mapping_json platform triples triple
-    config_validate_gnu_target_suffixes "$toolname" || return $?
+    config_validate_gnu_target_suffixes "$toolname" "${2:-}" || return $?
     config_get_linux_libc_fallback "$toolname" >/dev/null || return 4
     mapping_json=$(_config_target_triples_json "$toolname") || {
         _cfg_log_error "Could not read target_triples for $toolname"
@@ -2733,21 +2738,61 @@ _config_validate_explicit_zigbuild_command() {
 
 # repos.d is the native build authority. Only registry-only tools are read from
 # repos.yaml here; unrelated tools and non-build strings are not selectors.
-config_validate_gnu_target_suffixes() {
-    local toolname="${1:-}" config_file document rows row path value kind tokens word target_next explicit_zig
+_config_native_recipe_json() {
+    local toolname="${1:-}" config_file document
     [[ -n "$toolname" ]] || return 4
     config_file="${DSR_CONFIG_DIR:-$HOME/.config/dsr}/repos.d/$toolname.yaml"
     if [[ -f "$config_file" ]]; then
-        document=$(_config_read_single_mapping_json "$config_file") || return $?
+        _config_read_single_mapping_json "$config_file"
     elif [[ -f "${DSR_REPOS_FILE:-}" ]]; then
         document=$(_config_read_single_mapping_json "$DSR_REPOS_FILE") || return $?
-        document=$(jq -ce --arg tool "$toolname" '
+        jq -ce --arg tool "$toolname" '
             if (.tools|type) != "object" then error("invalid registry")
             else .tools | if has($tool) then .[$tool] else {} end |
                 if type=="object" then . else error("invalid tool") end end
-        ' <<< "$document") || return 4
+        ' <<< "$document" || return 4
     else
-        return 0
+        printf '{}\n'
+    fi
+}
+
+# Package selectors become literal Go operands. Keep explicit commands and
+# workflow-only targets independent of the generated native recipe settings.
+_config_generated_go_packages_json() {
+    jq -ce --arg tool "$1" --arg scope "${2:-selected}" --arg platform "${3:-}" '
+        def binary: type == "string" and test("\\A[A-Za-z0-9][A-Za-z0-9._+-]*\\z") and
+            (contains("..") | not) and (ascii_downcase | endswith(".sha256") | not);
+        def package_path: type == "string" and (contains("...") | not) and
+            (. == "." or test("\\A\\./[A-Za-z0-9_][A-Za-z0-9._+-]*(/[A-Za-z0-9_][A-Za-z0-9._+-]*)*\\z"));
+        def uses_generated:
+            . as $doc | .language == "go" and .build_cmd == null and
+            (((.targets // []) | length) == 0 or any(.targets[]?;
+                . as $target | ($doc.act_job_map[$target] // "") == "" and
+                $doc.cross_compile[$target].build_cmd == null));
+        if $scope == "active" and (uses_generated | not) then {}
+        else . as $doc | (if has("binary_name") then .binary_name else $tool end) as $primary |
+            ([.targets[]?, ((.workspace_binaries_by_target // {}) | keys[] | split("@")[0]),
+                ($platform | select(length > 0))] | unique | if length == 0 then [""] else . end) as $targets |
+            ([$targets[] as $target | ($primary, $doc.workspace_binaries[]?,
+                (($doc.workspace_binaries_by_target // {}) | to_entries[] |
+                 select((.key | split("@")[0]) == $target) | .value[]?)) | strings |
+                if $target | startswith("windows/") then sub("\\.exe$"; ""; "i") else . end] | unique) as $names |
+            (if has("workspace_binary_packages") then .workspace_binary_packages else {} end) as $packages |
+            if ($primary | binary | not) then error("invalid generated Go binary_name")
+            elif has("main_package") and (.main_package | package_path | not) then
+                error("Go main_package must be . or a literal ./package/directory")
+            elif ($packages | type != "object" or (all(to_entries[];
+                (.key as $name | $names | index($name) != null) and (.value | package_path)) | not)) then
+                error("workspace_binary_packages must map configured binary names to literal Go package directories")
+            else {primary:$primary, main:.main_package, packages:$packages} end
+        end'
+}
+
+config_validate_gnu_target_suffixes() {
+    local toolname="${1:-}" document="${2:-}" rows row path value kind tokens word target_next explicit_zig
+    [[ -n "$toolname" ]] || return 4
+    if [[ -z "$document" ]]; then
+        document=$(_config_native_recipe_json "$toolname") || return 4
     fi
     rows=$(_config_gnu_target_selector_rows_json <<< "$document") || return 4
     rows=$(jq -c '.[]' <<< "$rows") || return 4
@@ -2939,6 +2984,7 @@ export -f config_get_tool_field config_get_install_script_compat config_get_inst
 export -f config_get_artifact_naming config_get_target_triple config_get_arch_alias
 export -f _config_target_triples_json config_get_target_triples config_get_target_triples_json config_validate_target_triples
 export -f _config_gnu_target_selector_rows_json config_validate_gnu_target_suffixes
+export -f _config_native_recipe_json _config_generated_go_packages_json
 export -f _config_validate_explicit_zigbuild_command
 export -f _config_literal_target_words _config_reject_gnu_target_suffix
 export -f config_get_linux_libc_fallback

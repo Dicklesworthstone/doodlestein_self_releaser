@@ -1047,6 +1047,30 @@ release build still requires the complete configured strict target set.
 Diagnostic completion proves only the selected build, not release readiness
 or a performance improvement.
 
+Native Go builds can omit `build_cmd`. For one binary, DSR builds the module
+root by default. Set `main_package` to build a different primary package.
+For a workspace family, DSR builds `./cmd/<binary>` for each selected member
+unless `main_package` selects the primary or `workspace_binary_packages`
+maps a binary to another directory. An explicit package mapping takes precedence.
+
+```yaml
+language: go
+binary_name: client
+main_package: ./apps/client
+workspace_binaries: [client, daemon, migrate]
+workspace_binaries_by_target:
+  windows/amd64: [client, daemon]
+workspace_binary_packages:
+  daemon: ./services/server
+```
+
+This builds `migrate` from `./cmd/migrate` on targets that include it. Use
+package directories relative to the Go module, such as `.` and `./apps/client`,
+and write Windows mapping keys without the `.exe` suffix. Generated commands
+use `-buildvcs=false` so Go can compile a staged source snapshot without Git
+metadata. DSR records the pinned Git revision for strict releases. An explicit
+`build_cmd` at the platform or repository level continues to select that recipe.
+
 For Rust workspaces that ship more than one executable, list each name under
 `workspace_binaries`. DSR packages them together and also includes every
 regular companion file named by `include_files`; every path component must be

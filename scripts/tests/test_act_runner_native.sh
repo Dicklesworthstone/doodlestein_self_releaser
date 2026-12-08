@@ -1287,11 +1287,15 @@ source "$root/src/config.sh" || exit 90
 source "${DSR_TEST_ACT_RUNNER:-$root/src/act_runner.sh}" || exit 91
 source "$root/src/artifact_naming.sh" || exit 92
 host_health_is_ready() { return 0; }
+if [[ -n ${DSR_TEST_GO_ATTEMPT_UUID:-} ]]; then
+    _act_generate_uuid() { printf '%s\n' "$DSR_TEST_GO_ATTEMPT_UUID"; }
+fi
 act_run_native_build outputs "$platform" v1.0.0 output-test '' '' '' localnative
 '''
 
 def run_case(name, command, *, expected=True, platform=host_platform, overrides=None,
-             inherited=None, library=False, family=None, preparation=None, predispatch=False):
+             inherited=None, library=False, family=None, preparation=None, predispatch=False,
+             recipe=None, omit_binary_name=False):
     case = work / name
     source, installed = case / 'source', case / 'installed'
     source.mkdir(parents=True); installed.mkdir()
@@ -1321,12 +1325,18 @@ def run_case(name, command, *, expected=True, platform=host_platform, overrides=
         command = 'printf dispatched > .dsr-command-dispatched; ' + command
     config = dict(tool_name='outputs', repo='fixture/outputs', language='go', binary_name='tool',
                   local_path=str(source), targets=[platform], act_job_map={platform: None},
-                  hosts={platform: 'localnative'}, build_cmd=command.replace('@CASE@', str(case)),
+                  hosts={platform: 'localnative'},
                   env=recipe_env, artifact_naming='${name}-${version}-${os}-${arch}.${ext}',
                   archive_format={'linux': 'tar.gz', 'windows': 'zip'}, include_files=[],
                   include_extra_files=False, flat_archive=True)
     if family:
         config['workspace_binaries'] = family
+    if command is not None:
+        config['build_cmd'] = command.replace('@CASE@', str(case))
+    if recipe:
+        config.update(recipe)
+    if omit_binary_name:
+        del config['binary_name']
     write(case / 'config/repos.d/outputs.yaml', json.dumps(config))
     write(case / 'config/hosts.yaml', json.dumps(dict(schema_version='1.0.0', hosts={
         'localnative': dict(platform=host_platform, connection='local', concurrency=1)})))
@@ -1371,7 +1381,111 @@ def run_case(name, command, *, expected=True, platform=host_platform, overrides=
     check(name + ' preserves source controls', before == (source / 'go.mod').read_bytes())
     return case, receipt
 
-if sys.argv[2] == 'chdir':
+if sys.argv[2] == 'generated':
+    def program(case, directory, value):
+        write(case / 'source' / directory / 'main.go',
+              'package main\nfunc main() { println(' + json.dumps(value) + ') }\n')
+
+    def mapped(case):
+        program(case, 'cmd/tool', 'wrong conventional primary')
+        program(case, 'cmd/agent', 'wrong conventional companion')
+        program(case, 'application/cli', 'fresh-tool')
+        program(case, 'internal/service', 'fresh-agent')
+
+    def public(case, arguments, expected):
+        config = case / 'config'
+        write(config / 'config.yaml', 'schema_version: "1.0.0"\n')
+        write(config / 'repos.yaml', '{"tools":{}}\n')
+        cli_env = dict(environment, DSR_CONFIG_DIR=str(config),
+                       DSR_STATE_DIR=str(case / 'state'), DSR_CACHE_DIR=str(case / 'cache'),
+                       DSR_CONFIG_FILE=str(config / 'config.yaml'), DSR_REPOS_FILE=str(config / 'repos.yaml'),
+                       DSR_HOSTS_FILE=str(config / 'hosts.yaml'))
+        if arguments[0] == 'build':
+            git = ['git', '-C', str(case / 'source')]
+            for args in (['init', '-q'], ['add', '--', 'go.mod', '*.go'],
+                         ['-c', 'user.name=DSR Fixture', '-c', 'user.email=fixture@example.invalid',
+                          'commit', '-qm', 'generated Go release family'], ['tag', 'v1.0.0']):
+                subprocess.run(git + args, env=cli_env, check=True, capture_output=True, timeout=10)
+        result = subprocess.run(['bash', str(root / 'dsr'), '--json', '--dry-run', *arguments],
+                                env=cli_env, capture_output=True, text=True, timeout=45)
+        write(case / (arguments[0] + '-cli.stdout'), result.stdout)
+        write(case / (arguments[0] + '-cli.stderr'), result.stderr)
+        try:
+            receipt = json.loads(result.stdout)
+        except ValueError:
+            receipt = {}
+        ok = result.returncode == expected
+        if arguments[0] == 'config':
+            ok = ok and receipt.get('exit_code') == expected and receipt.get('details', {}).get('valid') == (expected == 0)
+            if expected == 4:
+                ok = ok and 'Invalid generated Go package configuration' in result.stdout
+        elif expected == 4:
+            ok = ok and 'Go main_package' in result.stderr
+        else:
+            ok = ok and receipt.get('exit_code') == 0 and receipt.get('details', {}).get('mode') == 'dry_run'
+        check(case.name + ' public ' + arguments[0] + ' exit ' + str(expected), ok)
+
+    run_case('generated-root-singleton', None)
+    run_case('generated-implicit-tool-name', None, omit_binary_name=True)
+    run_case('generated-conventional-family', None, family=['alpha', 'beta'])
+    run_case('generated-posix-suffix', None, family=['tool', 'tool.exe'],
+             recipe={'workspace_binary_packages': {'tool': './cmd/native', 'tool.exe': './cmd/compat'}},
+             preparation=lambda case: (program(case, 'cmd/native', 'fresh-tool'), program(case, 'cmd/compat', 'fresh-tool.exe')))
+    def tracked(case):
+        write(case / 'source/.dsr-go-bin/tool', 'operator file\n')
+        git = ['git', '-C', str(case / 'source')]
+        for args in (['init', '-q'], ['add', '.dsr-go-bin/tool', 'go.mod', 'main.go'],
+                     ['-c', 'user.name=DSR Fixture', '-c', 'user.email=fixture@example.invalid',
+                      'commit', '-qm', 'user-owned output-like path']):
+            subprocess.run(git + args, check=True, capture_output=True, timeout=10)
+    case, _ = run_case('generated-tracked-output', None, preparation=tracked)
+    retry = subprocess.run(['bash', '-c', driver, 'go-output-test', str(root), str(case), host_platform],
+                           env=environment, capture_output=True, text=True, timeout=45)
+    check('retry executes fresh binary while preserving tracked output-like path',
+          retry.returncode == 0 and subprocess.run([json.loads(retry.stdout)['artifact_path']],
+          capture_output=True, text=True, timeout=5).stderr.strip() == 'fresh-73' and
+          (case / 'source/.dsr-go-bin/tool').read_text() == 'operator file\n' and
+          not list((case / 'source').glob('dsr-build-go-*')))
+    collision_uuid = 'd7fd363d-7f13-4f83-b8fa-985ce6668a56'
+    def linked(case):
+        (case / 'operator').mkdir()
+        write(case / 'operator/tool', 'untouched\n')
+        (case / 'source' / ('dsr-build-go-' + collision_uuid.replace('-', ''))).symlink_to(case / 'operator', target_is_directory=True)
+    case, receipt = run_case('generated-exclusive-output', None, expected=False, preparation=linked,
+             inherited={'DSR_TEST_GO_ATTEMPT_UUID': collision_uuid})
+    check('existing output link and its target survive refusal',
+          (case / 'operator/tool').read_text() == 'untouched\n' and
+          next((case / 'source').glob('dsr-build-go-*')).is_symlink() and 'native_execution' not in receipt)
+    run_case('generated-library-package', None, library=True, recipe={'main_package':'./library'}, expected=False)
+    run_case('generated-file-operand', None, recipe={'main_package':'./main.go'}, expected=False)
+    mapped_case, _ = run_case('generated-selected-family', None, family=['tool', 'agent'],
+             recipe={'workspace_binaries': ['unshipped'], 'workspace_binaries_by_target': {host_platform: ['tool', 'agent']},
+                     'main_package': './application/cli', 'workspace_binary_packages': {'agent': './internal/service'}},
+             preparation=mapped)
+    public(mapped_case, ['config', 'validate'], 0)
+    public(mapped_case, ['build', 'outputs', '--version', '1.0.0', '--no-sync'], 0)
+    run_case('generated-windows-package', None, platform='windows/amd64',
+             recipe={'main_package': './application/win'}, preparation=lambda case: program(case, 'application/win', 'fresh-73'))
+    run_case('generated-empty-target-family', None, recipe={
+        'workspace_binaries': ['unshipped'], 'workspace_binaries_by_target': {host_platform: []}})
+    for label, recipe in [
+        ('escaping-package', {'main_package': './../external'}),
+        ('package-pattern', {'workspace_binary_packages': {'tool': './cmd/app...'}}),
+        ('unselected-name', {'workspace_binary_packages': {'typo': '.'}}),
+        ('nonmapping', {'workspace_binary_packages': False}),
+    ]:
+        case, receipt = run_case('generated-invalid-' + label, None, expected=False, recipe=recipe)
+        check(label + ' fails before compiler dispatch', 'native_execution' not in receipt and
+              not (case / 'source/.dsr-go-bin').exists())
+        if label == 'escaping-package':
+            public(case, ['config', 'validate'], 4)
+            public(case, ['build', 'outputs', '--version', '1.0.0', '--no-sync'], 4)
+    explicit = 'go build -o tool .'
+    run_case('generated-explicit-global-recipe', explicit, recipe={'main_package': '../unused'})
+    explicit_case, _ = run_case('generated-explicit-platform-recipe', None,
+             recipe={'main_package': '../unused', 'cross_compile': {host_platform: {'build_cmd': explicit}}})
+    public(explicit_case, ['config', 'validate'], 0)
+elif sys.argv[2] == 'chdir':
     def nested(case):
         write(case / 'source/nested/main.go', 'package main\nfunc main() { println("fresh-73") }\n')
 
@@ -1599,6 +1713,10 @@ PY
 
 if [[ "${1:-}" == --go-outputs-only ]]; then
     test_go_native_output_selection
+    exit $?
+fi
+if [[ "${1:-}" == --generated-go-only ]]; then
+    test_go_native_output_selection generated
     exit $?
 fi
 if [[ "${1:-}" == --go-command-context-only ]]; then

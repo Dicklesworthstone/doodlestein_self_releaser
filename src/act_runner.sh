@@ -10903,7 +10903,14 @@ act_get_build_cmd() {
         jq -r '.' <<< "$command"
         return
     fi
-    [[ $(jq -r '.language' <<< "$document") == rust ]] || return 0
+    case "$(jq -r '.language' <<< "$document")" in
+        go)
+            _act_generated_go_command "$tool_name" "$config_file" "$platform" "$document" "${4:-}"
+            return
+            ;;
+        rust) ;;
+        *) return 0 ;;
+    esac
 
     family=$(_act_generated_cargo_family "$config_file" "$platform" "$document" "${4:-}") || return 4
     jq -er --slurpfile families /dev/fd/3 '
@@ -10923,6 +10930,30 @@ act_get_build_cmd() {
              "cargo build --locked --message-format=json-render-diagnostics --profile " + $profile + " --workspace" +
              $flags + ([$family[] | select(.profile == $profile) | " --bin " + .bin] | join(""))] | join(" && ")
         end' 3<<< "$family" <<< "$document" || return 4
+}
+
+_act_generated_go_command() {
+    local tool="$1" config_file="$2" platform="$3" document="$4" triple="$5" binaries settings
+    local output_dir="${6:-.dsr-go-bin}"
+    if ! declare -F _config_generated_go_packages_json >/dev/null; then
+        # shellcheck source=SCRIPTDIR/config.sh
+        source "$_ACT_RUNNER_MODULE_DIR/config.sh" || return 3
+    fi
+    settings=$(_config_generated_go_packages_json "$tool" selected "$platform" <<< "$document") || return 4
+    binaries=$(_act_workspace_binaries_for_target "$config_file" "$platform" diagnostic-native "$triple") || return 4
+    # Planning uses one conservative in-tree namespace. Execution supplies
+    # its own attempt directory before the worker's output plan is resolved.
+    jq -er --arg names "$binaries" --arg platform "$platform" --arg directory "$output_dir" '
+        def stem: sub("\\.exe$"; ""; "i");
+        . as $settings | ($platform | startswith("windows/")) as $windows |
+        (if $names == "" then [.primary] else $names | split("\n") end) |
+        map(. as $name | (if $windows then stem else . end) as $key |
+            (if $windows then $key + ".exe" else $name end) as $output |
+            ($settings.packages[$key] //
+             (if $key == ($settings.primary | if $windows then stem else . end) then $settings.main else null end) //
+             (if $names == "" then "." else "./cmd/" + (if $windows then $key else $name end) end)) as $package |
+            "go build -buildvcs=false -o " + $directory + "/" + $output + " " + $package + "/") |
+        join(" && ")' <<< "$settings" || return 4
 }
 
 _act_generated_cargo_family() {
@@ -16087,13 +16118,13 @@ act_run_native_build() {
     fi
 
     local_path=$(act_get_local_path "$tool_name")
-    local recipe_document generated_cargo cargo_family='[]'
+    local recipe_document generated_language cargo_family='[]'
     recipe_document=$(yq -o=json -I=0 '.' "$config_file") || return 4
-    generated_cargo=$(jq -r --arg platform "$platform" '
-        .language=="rust" and ((.cross_compile[$platform].build_cmd // .build_cmd)==null)
+    generated_language=$(jq -r --arg platform "$platform" '
+        if (.cross_compile[$platform].build_cmd // .build_cmd)==null then .language // "" else "" end
     ' <<< "$recipe_document") || return 4
     build_cmd=$(act_get_build_cmd "$tool_name" "$platform" "$recipe_document") || return 4
-    if [[ "$generated_cargo" == true ]]; then
+    if [[ "$generated_language" == rust ]]; then
         cargo_family=$(_act_generated_cargo_family "$config_file" "$platform" "$recipe_document") || return 4
         if [[ "$platform" == windows/* && -n "$remote_path_override" ]] &&
            jq -e 'map(.profile)|unique|length>1' <<< "$cargo_family" >/dev/null; then
@@ -16111,6 +16142,9 @@ act_run_native_build() {
     # later in this backend. This remains a refusal, not RCH execution proof.
     dsr_native_rch_environment_policy "$platform" "$build_env" || return 4
     binary_name=$(yq -r '.binary_name // ""' "$config_file" 2>/dev/null)
+    if [[ "$generated_language" == go && -z "$binary_name" ]]; then
+        binary_name="$tool_name"
+    fi
     declared_build_profile=$(yq -r '.build_profile // ""' "$config_file" 2>/dev/null) || return 4
     build_profile="${declared_build_profile:-release}"
 
@@ -16241,7 +16275,7 @@ act_run_native_build() {
     if [[ "$language" == rust ]]; then
         local cargo_profile
         cargo_profile=""
-        if [[ "$generated_cargo" != true ]] &&
+        if [[ "$generated_language" != rust ]] &&
            ! cargo_profile=$(_act_cargo_output_profile "$build_cmd" "$build_env" "${declared_build_profile:-dev}"); then
             _log_error "Cannot resolve one native Cargo output profile; use a literal profile shared by every executable producer"
             return 4
@@ -16845,6 +16879,20 @@ act_run_native_build() {
     fi
     # Where in-tree outputs of this build land (collection reads from here).
     local artifact_source_root="${output_stage_source:-$remote_path}"
+    local generated_go_output_root="" generated_go_directory generated_go_uuid
+    if [[ "$generated_language" == go ]]; then
+        if [[ -n "$output_stage_root" ]]; then
+            # The source copy may contain any tracked name, including links.
+            # Its private stage parent admits only plain, non-dot sibling names.
+            generated_go_directory=../.dsr-go-bin
+        else
+            generated_go_uuid=$(_act_generate_uuid) || return 4
+            generated_go_directory="dsr-build-go-${generated_go_uuid//-/}"
+            generated_go_output_root="${remote_path%/}/$generated_go_directory"
+        fi
+        build_cmd=$(_act_generated_go_command "$tool_name" "$config_file" "$platform" \
+            "$recipe_document" "$selected_triple" "$generated_go_directory") || return 4
+    fi
 
     if [[ "$language" == go ]] && $strict_native_build; then
         build_env=$(_act_strict_go_build_env "$tool_name" "$release_git_sha" "$release_git_ref" \
@@ -17371,6 +17419,28 @@ EOF
         build_transport_timeout=$((_ACT_BUILD_TIMEOUT + 60))
     fi
 
+    if [[ -n "$generated_go_output_root" ]]; then
+        local reserve_command reserve_status=0
+        if _act_is_windows_host "$host"; then
+            local win_output_root
+            win_output_root=$(_act_windows_cmd_path "$generated_go_output_root") || return 4
+            reserve_command=$(_act_windows_cmd_via_powershell "mkdir \"$win_output_root\"") || return 4
+        else
+            reserve_command="umask 077 && mkdir -- '${generated_go_output_root//\'/\'\\\'\'}'"
+        fi
+        _act_ssh_exec "$host" "$reserve_command" 30 >/dev/null || reserve_status=$?
+        if _act_native_preparation_interrupted "$reserve_status" "$tool_name" "$platform" \
+                "$host" "$native_target_triple" build_preparation null; then
+            return "$reserve_status"
+        fi
+        if [[ "$reserve_status" != 0 ]]; then
+            _log_error "Could not reserve a fresh Go output directory on $host"
+            return 4
+        fi
+        # Only a directory exclusively created by this attempt enters cleanup.
+        output_stage_root="$generated_go_output_root"
+    fi
+
     # A cancelled build still removes its stage roots (see
     # _act_stage_cleanup_on_signal). Only in a subshell: the orchestrator
     # always runs this function inside $(...), and a direct caller's traps
@@ -17732,7 +17802,7 @@ EOF
         fi
     fi
 
-    if [[ $exit_code -eq 0 && "$generated_cargo" == true ]]; then
+    if [[ $exit_code -eq 0 && "$generated_language" == rust ]]; then
         local cargo_paths='{}' cargo_name cargo_profile_name cargo_output_path
         while IFS=$'\t' read -r cargo_name cargo_profile_name; do
             cargo_output_path=$(act_get_remote_artifact_path rust "$artifact_source_root" "$build_env" \
@@ -23606,6 +23676,7 @@ export -f act_get_flags act_get_targets act_get_native_host act_get_build_strate
 export -f _act_native_host_capability
 export -f act_list_tools act_build_matrix
 export -f act_get_build_cmd act_substitute_build_cmd_tokens act_get_build_env act_get_repo act_get_local_path
+export -f _act_generated_go_command _act_workspace_binaries_for_target _act_workspace_target_setting_json _act_is_safe_basename
 export -f _act_materialized_source_path
 export -f act_get_build_env_value act_get_remote_artifact_path
 export -f _act_cargo_profile_directory _act_cargo_output_profile _act_cargo_isolated_output_command
