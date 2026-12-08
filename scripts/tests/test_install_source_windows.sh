@@ -160,14 +160,16 @@ host = re.search(r'^host: (\S+)$', compiler, re.M).group(1)
 fixture['host_target'] = host
 for name, subdir, package, features, binaries in (
         ('default-member', '.', '', [], ['app']),
+        ('non-default-singleton', '.', '', [], ['helper']),
         ('member-feature', '.', 'member-provider', ['cli'], ['app-feature']),
         ('member-current', 'companion', '', [], ['helper']),
         ('workspace-family', '.', '', [], ['app', 'helper'])):
     arguments = ['cargo', 'build', '--locked', '--offline', '--release', '--message-format=json',
                  '--manifest-path', workspace / subdir / 'Cargo.toml', '--target', host,
                  '--target-dir', work / 'oracle-target']
-    if package:
-        arguments += ['--package', package]
+    expected_package = 'companion-provider' if name == 'non-default-singleton' else package
+    if expected_package:
+        arguments += ['--package', expected_package]
     elif len(binaries) > 1:
         arguments += ['--workspace']
     for feature in features:
@@ -183,7 +185,8 @@ for name, subdir, package, features, binaries in (
     assert len(providers) == len(binaries), name + ': actual Cargo did not identify the requested family'
     for provider in providers:
         run([provider['executable']], 'oracle-output-' + name + '-' + provider['target']['name'])
-    fixture['workspace_cases'].append(dict(name=name, subdir=subdir, package=package, features=features,
+    fixture['workspace_cases'].append(dict(name=name, subdir=subdir, package=package,
+                                          expected_package=expected_package, features=features,
                                           binaries=[binary + '.exe' for binary in binaries], providers=providers))
     print('PASS: real Cargo builds and executes ' + name + ' from the committed workspace', flush=True)
 (work / 'fixture.json').write_text(json.dumps(fixture))
@@ -392,7 +395,7 @@ foreach ($case in $fixture.workspace_cases) {
         }
     }
     Check-ProviderCase ($case.name + ' preserves actual build package, features and complete binary selection') `
-        ($requests.Count -eq 1 -and $package -ceq $case.package -and
+        ($requests.Count -eq 1 -and $package -ceq $case.expected_package -and
          (ConvertTo-Json -Compress -InputObject @($features)) -ceq (ConvertTo-Json -Compress -InputObject @($case.features)) -and
          (ConvertTo-Json -Compress -InputObject @($bins)) -ceq (ConvertTo-Json -Compress -InputObject @($case.binaries | ForEach-Object { $_.Substring(0, $_.Length - 4) })) -and
          (('--workspace' -cin $requests[0].arguments) -eq ($case.binaries.Count -gt 1 -and -not $case.package)))

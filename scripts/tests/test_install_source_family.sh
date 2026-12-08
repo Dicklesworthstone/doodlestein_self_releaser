@@ -249,13 +249,15 @@ test_cargo_source_providers() (
         "${provider_matches[0]}" 2>/dev/null
     }
     provider_root_manifest() {
+        local members='["helper"]'
+        [[ "${2:-}" != with_other ]] || members='["helper", "other"]'
         cat > "$upstream/Cargo.toml" <<TOML
 [package]
 name = "root-package"
 version = "1.0.0"
 edition = "2021"
 [workspace]
-members = ["helper"]
+members = $members
 default-members = ["$1"]
 resolver = "2"
 [[bin]]
@@ -264,11 +266,14 @@ path = "src/main.rs"
 TOML
     }
     provider_helper_manifest() {
+        local minimum=''
+        [[ -z "${2:-}" ]] || minimum="rust-version = \"$2\""
         cat > "$upstream/helper/Cargo.toml" <<TOML
 [package]
 name = "helper-package"
 version = "1.0.0"
 edition = "2021"
+$minimum
 [features]
 default = ["cli"]
 cli = []
@@ -349,10 +354,32 @@ RUST
     provider_check 'member feature policy is retained in the source receipt' jq -e \
         '.cargo_features == ["cli"] and .cargo_no_default_features == true' "$fixtures/package-feature.json"
 
+    provider_build unique-member helper --no-default-features --feature cli
+    provider_check 'one command outside the default members selects its own package and features' provider_equal "$status" 0
+    provider_check 'the inferred package produces the requested executable' provider_equal \
+        "$(provider_binary_output unique-member helper)" pinned-helper
+    provider_check 'only the inferred package builds' test ! -e "$fixtures/unique-member.build-script"
+
+    provider_helper_manifest src/main.rs 1.999
+    provider_commit 'Inferred provider requires an unavailable compiler' || return 1
+    provider_build inferred-msrv helper
+    provider_check 'the inferred package sets the minimum compiler version' provider_equal "$status" 3
+    provider_check 'an incompatible inferred provider cannot compile' \
+        bash -c '! grep -qx build "$1"' _ "$fixtures/inferred-msrv.calls"
+    provider_check 'an incompatible inferred provider cannot produce a receipt' test ! -e "$fixtures/inferred-msrv/receipt.json"
+    provider_helper_manifest src/main.rs
+    provider_commit 'Restore the compatible helper' || return 1
+
+    provider_build explicit-mismatch helper --package root-package
+    provider_refused explicit-mismatch 'an explicit package that does not provide the command'
+
     provider_build member-directory helper --subdir helper
     provider_check 'a member directory is selected independently of workspace root defaults' provider_equal "$status" 0
     provider_check 'member source selection executes the pinned companion' provider_equal \
         "$(provider_binary_output member-directory helper)" pinned-helper
+
+    provider_build member-mismatch app --subdir helper
+    provider_refused member-mismatch 'a member directory that does not provide the command'
 
     provider_root_manifest helper
     provider_commit 'Root package delegates default builds to workspace member' || return 1
@@ -362,6 +389,34 @@ RUST
         "$(provider_binary_output default-member helper)" pinned-helper
     provider_root_manifest .
     provider_commit 'Restore root default member' || return 1
+
+    # Add a second non-default provider. A default match remains authoritative,
+    # while two fallback candidates must be disambiguated by the caller.
+    mkdir -p "$upstream/other/src" || return 1
+    cat > "$upstream/other/Cargo.toml" <<'TOML'
+[package]
+name = "other-package"
+version = "1.0.0"
+edition = "2021"
+[[bin]]
+name = "helper"
+path = "src/main.rs"
+TOML
+    printf 'fn main() { println!("other-helper"); }\n' > "$upstream/other/src/main.rs"
+    provider_root_manifest . with_other
+    command cargo generate-lockfile --offline --manifest-path "$upstream/Cargo.toml" || return 1
+    provider_commit 'Two non-default workspace packages provide the same command' || return 1
+    provider_build ambiguous-single helper
+    provider_refused ambiguous-single 'ambiguous non-default workspace executables'
+    provider_root_manifest helper with_other
+    provider_commit 'Prefer the declared default command provider' || return 1
+    provider_build preferred-default helper
+    provider_check 'the default provider wins over the competing non-default package' provider_equal "$status" 0
+    provider_check 'the preferred default supplies its executable bytes' provider_equal \
+        "$(provider_binary_output preferred-default helper)" pinned-helper
+    provider_root_manifest .
+    command cargo generate-lockfile --offline --manifest-path "$upstream/Cargo.toml" || return 1
+    provider_commit 'Restore the original two-package workspace' || return 1
 
     record_drift=true
     provider_build artifact-drift app --bin helper --bin app

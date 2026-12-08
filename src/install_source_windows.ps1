@@ -1177,8 +1177,10 @@ function Build-DsrRustSourceOutputs {
     }
     $null = Get-DsrPlainPath $lock -File
     $pathComparison = if ([OperatingSystem]::IsWindows()) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
-    $packages = @($metadata.packages | Where-Object { $_.id -cin $metadata.workspace_members })
-    if ($Policy.source.package) {
+    $members = @($metadata.packages | Where-Object { $_.id -cin $metadata.workspace_members })
+    $packages = $members
+    $buildPackage = $Policy.source.package
+    if ($buildPackage) {
         $packages = @($packages | Where-Object { $_.name -ceq $Policy.source.package })
         if ($packages.Count -ne 1) { Stop-DsrInstall 'Requested Cargo source package is not one workspace member' 6 }
     } elseif ($Selection.binaries.Count -eq 1) {
@@ -1193,6 +1195,20 @@ function Build-DsrRustSourceOutputs {
             if ($current.Count -eq 1) { $packages = $current }
             elseif ($metadata.Contains('workspace_default_members')) {
                 $packages = @($packages | Where-Object { $_.id -cin $metadata.workspace_default_members })
+            }
+        }
+        if ($manifest.Equals($workspaceManifest, $pathComparison)) {
+            $name = $Selection.binaries[0]
+            $requestedBin = $name.Substring(0, $name.Length - 4)
+            $providesBin = {
+                @($_.targets | Where-Object { $_.name -ceq $requestedBin -and 'bin' -cin $_.kind }).Count -gt 0
+            }
+            if (@($packages | Where-Object $providesBin).Count -eq 0) {
+                $packages = @($members | Where-Object $providesBin)
+                if ($packages.Count -ne 1) {
+                    Stop-DsrInstall ('Cargo must identify exactly one workspace package providing ' + $name) 6
+                }
+                $buildPackage = $packages[0].name
             }
         }
     }
@@ -1251,7 +1267,7 @@ function Build-DsrRustSourceOutputs {
     }
     $buildArguments = @('build', '--locked', '--release', '--message-format=json-render-diagnostics',
         '--manifest-path', $manifest, '--target', $target, '--target-dir', $targetDirectory)
-    if ($Policy.source.package) { $buildArguments += @('--package', $Policy.source.package) }
+    if ($buildPackage) { $buildArguments += @('--package', $buildPackage) }
     elseif ($Selection.binaries.Count -gt 1) { $buildArguments += '--workspace' }
     foreach ($provider in $providers) { $buildArguments += @('--bin', $provider.cargo_bin) }
     $buildArguments += $featureArguments

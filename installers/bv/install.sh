@@ -3336,7 +3336,17 @@ _isb_cargo_source_context() (
              elif ($workspace.workspace_default_members | type) == "array" then
                  $members | map(select(.id as $id | $workspace.workspace_default_members | index($id) != null))
              else $members end
-         end) as $packages |
+         end) as $defaults |
+        def providing($name): map(select(any(.targets[];
+            .name == $name and (.kind | type == "array" and index("bin") != null))));
+        # An explicit executable at a workspace root can live outside its
+        # default members. Pass the unique fallback package to Cargo explicitly.
+        (if $package == "" and ($names | length) == 1 and
+            ($manifest | native_path) == (($workspace.workspace_root + "/Cargo.toml") | native_path) and
+            ($defaults | providing($names[0]) | length) == 0 then
+            $members | providing($names[0]) | select(length == 1) | .[0]
+         else null end) as $fallback |
+        (if $fallback == null then $defaults else [$fallback] end) as $packages |
         select($package == "" or ($packages | length) == 1) |
         {workspace_root:$workspace.workspace_root,
          providers:[$names[] as $name | $packages[] as $package | $package.targets[] |
@@ -3345,7 +3355,8 @@ _isb_cargo_source_context() (
         select(all(.providers[]; (.package_id | type == "string" and length > 0) and
             (.manifest_path | source_path) and (.src_path | source_path))) |
         .providers as $providers |
-        select(all($names[]; . as $name | any($providers[]; .name == $name)))
+        select(all($names[]; . as $name | any($providers[]; .name == $name))) |
+        if $fallback == null then . else . + {selected_package:$fallback.name} end
     ' "$metadata" > "$cargo_sources"; then
         _isb_log 'Cargo did not identify the selected source executable providers'
         return 6
@@ -3520,6 +3531,9 @@ _isb_compile() (
                 _isb_cargo_source_context "$_ISB_CHECKOUT_ROOT" "$tree" "$output" "$limit" \
                     "$package" "$windows_paths" "$requested_names" || return $?
                 source_context="$output/cargo-sources.json"
+                local selected_package
+                selected_package=$(jq -r '.selected_package // ""' "$source_context") || return 6
+                [[ -z "$selected_package" ]] || args+=(--package "$selected_package")
                 if $rch_delivery; then
                     provider_digest=$(_isb_sha256 "$source_context") || return 6
                 fi
