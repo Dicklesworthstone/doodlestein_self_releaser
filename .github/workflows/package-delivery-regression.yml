@@ -1,0 +1,28 @@
+name: Package delivery regression tests
+on:
+  push:
+    branches: [main]
+    paths:
+      - src/release_formulas.sh
+      - scripts/tests/test_release_formulas.sh
+      - .github/workflows/package-delivery-regression.yml
+permissions:
+  contents: read
+jobs:
+  deliver:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check package selection and recovery against local Git repositories
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/dsr-test-bin"
+          GOBIN="$RUNNER_TEMP/dsr-test-bin" go install github.com/mikefarah/yq/v4@v4.47.1
+          export PATH="$RUNNER_TEMP/dsr-test-bin:$PATH"
+          bash -n src/release_formulas.sh
+          bash -n scripts/tests/test_release_formulas.sh
+          FORMULAS_TEST_SCOPE=standalone-selection timeout 120 bash scripts/tests/test_release_formulas.sh
+          FORMULAS_TEST_SCOPE=delivery timeout 120 bash scripts/tests/test_release_formulas.sh

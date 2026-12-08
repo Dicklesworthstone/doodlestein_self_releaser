@@ -2805,6 +2805,13 @@ the requirements for historical checkpoints.
 GitHub release. Use `--dry-run` to inspect the exact assets and recipe paths.
 A regular run retains the local commits. Add `--push` to publish them.
 
+The command reads `formulas.managers` from the tool recipe, then from the
+global file selected by `--config`. Both managers are enabled by default.
+The same global file supplies the tap and bucket. Use `--managers homebrew,scoop`
+to request both explicitly, or `--skip-homebrew` or `--skip-scoop` to select
+one. A recovery command retains its original manager set and destinations
+even if the configuration changes.
+
 ```bash
 dsr --json --dry-run release formulas ntm 1.39.0 --homebrew-kind both --skip-scoop
 dsr release formulas franken_code_browser 0.1.0 --package-name franken-code-browser --homebrew-kind cask --skip-scoop --push

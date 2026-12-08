@@ -702,6 +702,61 @@ formula_delivery_seed() {
         "${2:-scoop}" > "$DSR_CONFIG_FILE"
 }
 
+formula_standalone_selection_cases() {
+    local ACT_REPOS_DIR DSR_CONFIG_FILE before_brew status=0 fault
+    formula_delivery_seed standalone-config scoop || return 1
+    printf 'formulas: {managers: [homebrew], scoop_bucket: wrong/bucket}\n' > "$DSR_CONFIG_DIR/config.yaml"
+    before_brew=$(remote_sha homebrew) || return 1
+    DRY_RUN=false JSON_MODE=true cmd_release_formulas tool 1.0.1 --push \
+        > "$CASE/output.json" 2> "$CASE/stderr.log" || status=$?
+    check 'direct delivery honors the selected file and manager' equal "$status" 0
+    check 'only the configured bucket receives the verified update' json_is "$CASE/output.json" \
+        '.details.scoop.bucket=="owner/scoop-bucket" and .details.scoop.pushed and .details.homebrew.status=="skipped"'
+    check 'unselected tap retains its original commit' equal "$(remote_sha homebrew)" "$before_brew"
+    printf 'formulas: {managers: [homebrew]}\n' > "$ACT_REPOS_DIR/tool.yaml"
+    invoke true
+    check 'tool manager selection takes precedence in standalone preview' json_is "$CASE/output.json" \
+        '.details.homebrew.status=="planned" and .details.scoop.status=="skipped"'
+    invoke true --managers scoop,homebrew
+    check 'explicit pair selects both managers' json_is "$CASE/output.json" \
+        '.details.homebrew.status=="planned" and .details.scoop.status=="planned"'
+    invoke true --package-name tool --homebrew-kind formula --expected-repo owner/tool \
+        --expected-release-id 9 --expected-sha "$SHA"
+    check 'legacy bound two-manager retry keeps both destinations' json_is "$CASE/output.json" \
+        '.details.homebrew.status=="planned" and .details.scoop.status=="planned"'
+    printf 'formulas: {managers: []}\n' > "$ACT_REPOS_DIR/tool.yaml"
+    : > "$API_CALLS"; : > "$GIT_CALLS"
+    invoke false --push
+    check 'empty manager configuration refuses delivery' equal "$RESULT" 4
+    check 'invalid configuration stops before release acquisition' test ! -s "$API_CALLS"
+    check 'invalid configuration stops before any package clone' test ! -s "$GIT_CALLS"
+    invoke true --skip-homebrew
+    check 'explicit single-manager delivery retains its established meaning' json_is "$CASE/output.json" \
+        '.details.homebrew.status=="skipped" and .details.scoop.status=="planned"'
+    invoke false --managers scoop --skip-scoop --push
+    check 'contradictory explicit manager choices fail' equal "$RESULT" 4
+    for fault in 5 130; do
+        (
+            jq() {
+                if [[ "$*" == *'as $selected_managers'* ]]; then
+                    command jq "$@" || return $?
+                    return "$fault"
+                fi
+                command jq "$@"
+            }
+            invoke false --managers scoop --push
+            printf '%s\n' "$RESULT" > "$CASE/routing.exit"
+        )
+        if [[ "$fault" == 130 ]]; then
+            check 'interrupted plan parser preserves the signal' json_is "$CASE/output.json" \
+                '.exit_code==5 and .details.operation_exit_code==130'
+        else
+            check 'ordinary parser failure after emitting a plan refuses the configuration' equal "$(cat "$CASE/routing.exit")" 4
+        fi
+        check 'a failed route parser never starts a package clone' test ! -s "$GIT_CALLS"
+    done
+}
+
 formula_delivery_scoop_cases() {
     local ACT_REPOS_DIR DSR_CONFIG_FILE plan before after status value
     formula_delivery_seed delivery-scoop || return 1
@@ -905,6 +960,7 @@ formula_finalization_cases() {
 
 case "${FORMULAS_TEST_SCOPE:-all}" in
     finalized) formula_finalization_cases || exit 1; printf '\nResults: %s passed, %s failed\n' "$PASS" "$FAIL"; [[ "$FAIL" -eq 0 ]]; exit $? ;;
+    standalone-selection) formula_standalone_selection_cases || exit 1; printf '\nResults: %s passed, %s failed\n' "$PASS" "$FAIL"; [[ "$FAIL" -eq 0 ]]; exit $? ;;
     delivery-parser) formula_delivery_argument_admission_cases || exit 1; printf '\nResults: %s passed, %s failed\n' "$PASS" "$FAIL"; [[ "$FAIL" -eq 0 ]]; exit $? ;;
     delivery-scoop) formula_delivery_scoop_cases || exit 1; printf '\nResults: %s passed, %s failed\n' "$PASS" "$FAIL"; [[ "$FAIL" -eq 0 ]]; exit $? ;;
     delivery) formula_delivery_scoop_cases && formula_delivery_dual_cases || exit 1; printf '\nResults: %s passed, %s failed\n' "$PASS" "$FAIL"; [[ "$FAIL" -eq 0 ]]; exit $? ;;
@@ -1161,6 +1217,7 @@ formula_partial_inventory_cases || exit 1
 formula_companion_cases || exit 1
 formula_cask_cases || exit 1
 formula_arch_cask_cases || exit 1
+formula_standalone_selection_cases || exit 1
 formula_delivery_scoop_cases || exit 1
 formula_delivery_dual_cases || exit 1
 formula_delivery_argument_admission_cases || exit 1

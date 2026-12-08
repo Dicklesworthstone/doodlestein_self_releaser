@@ -39,6 +39,13 @@ _formulas_failure_status() {
     return "$2"
 }
 
+# jq and yq use small nonzero exits for malformed inputs. Only process
+# deadlines and signals are interruptions at a local parser boundary.
+_formulas_parse_failure() {
+    if (($1 == 124 || $1 == 125 || $1 >= 129)); then return "$1"; fi
+    return 4
+}
+
 # Git credentials are scoped to this invocation, not written to global config
 # or embedded in URLs. Keep user identity and URL settings, but isolate all
 # repository/index plumbing and injected configuration from the caller. The
@@ -690,41 +697,48 @@ _formulas_revalidate() {
 # selected value back to the existing command explicitly, so later config
 # edits cannot change the package, manager set, or destination repositories.
 _formulas_delivery_plan() {
-    local tool="$1" global_formulas=null tool_formulas=null plan dependency homebrew_selected
+    local tool="$1" managers="${2:-}" package="${3:-}" kind="${4:-}" tap="${5:-}" bucket="${6:-}"
+    local global_formulas=null tool_formulas=null plan dependency homebrew_selected parse_status
     local global_file="${DSR_CONFIG_FILE:-${DSR_CONFIG_DIR:-$HOME/.config/dsr}/config.yaml}"
     local tool_file="${ACT_REPOS_DIR:-${DSR_CONFIG_DIR:-$HOME/.config/dsr}/repos.d}/$tool.yaml"
-    for dependency in jq yq git base64; do
+    for dependency in jq git base64; do
         command -v "$dependency" >/dev/null || { log_error "Missing formula delivery dependency: $dependency"; return 3; }
     done
-    if [[ -f "$global_file" ]]; then
-        global_formulas=$(yq -o=json -I=0 '.formulas' "$global_file") || return 4
+    # A fully specified retry carries its original routing decision.
+    if [[ -f "$global_file" && ( -z "$managers" || -z "$tap" || -z "$bucket" ) ]]; then
+        command -v yq >/dev/null || { log_error "Reading formula configuration requires yq"; return 3; }
+        global_formulas=$(yq -o=json -I=0 '.formulas' "$global_file") || { _formulas_parse_failure "$?"; return $?; }
     fi
-    if [[ -f "$tool_file" ]]; then
-        tool_formulas=$(yq -o=json -I=0 '.formulas' "$tool_file") || return 4
+    if [[ -f "$tool_file" && ( -z "$managers" || -z "$package" || -z "$kind" ) ]]; then
+        command -v yq >/dev/null || { log_error "Reading formula configuration requires yq"; return 3; }
+        tool_formulas=$(yq -o=json -I=0 '.formulas' "$tool_file") || { _formulas_parse_failure "$?"; return $?; }
     fi
-    if ! plan=$(jq -nc --arg tool "$tool" --argjson global "$global_formulas" --argjson recipe "$tool_formulas" '
+    plan=$(jq -nc --arg tool "$tool" --argjson global "$global_formulas" --argjson recipe "$tool_formulas" \
+        --arg managers "$managers" --arg package "$package" --arg kind "$kind" --arg tap "$tap" --arg bucket "$bucket" '
         def object: if . == null then {} elif type == "object" then . else error("formulas must be an object") end;
         def repo: type == "string" and test("\\A[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\\z");
         ($global | object) as $global | ($recipe | object) as $recipe |
-        (if $recipe | has("managers") then $recipe.managers
+        (if $managers != "" then ($managers | split(","))
+         elif $recipe | has("managers") then $recipe.managers
          elif $global | has("managers") then $global.managers
-         else ["homebrew", "scoop"] end) as $managers |
+         else ["homebrew", "scoop"] end) as $selected_managers |
         {tool:$tool,
-         managers:$managers,
-         package_name:(if $recipe | has("package_name") then $recipe.package_name else $tool end),
-         homebrew_kind:(if $recipe | has("homebrew_kind") then $recipe.homebrew_kind else "formula" end),
-         homebrew_tap:(if $global.homebrew_tap == null or $global.homebrew_tap == "" then "Dicklesworthstone/homebrew-tap" else $global.homebrew_tap end),
-         scoop_bucket:(if $global.scoop_bucket == null or $global.scoop_bucket == "" then "Dicklesworthstone/scoop-bucket" else $global.scoop_bucket end)} |
+         managers:$selected_managers,
+         package_name:(if $package != "" then $package elif $recipe | has("package_name") then $recipe.package_name else $tool end),
+         homebrew_kind:(if $kind != "" then $kind elif $recipe | has("homebrew_kind") then $recipe.homebrew_kind else "formula" end),
+         homebrew_tap:(if $tap != "" then $tap elif $global.homebrew_tap == null or $global.homebrew_tap == "" then "Dicklesworthstone/homebrew-tap" else $global.homebrew_tap end),
+         scoop_bucket:(if $bucket != "" then $bucket elif $global.scoop_bucket == null or $global.scoop_bucket == "" then "Dicklesworthstone/scoop-bucket" else $global.scoop_bucket end)} |
         if (.managers | type == "array" and length > 0 and (unique | length) == length and
                 all(.[]; . == "homebrew" or . == "scoop")) and
            (.package_name | type == "string" and test("\\A[A-Za-z0-9][A-Za-z0-9._-]*\\z")) and
            (.homebrew_kind | . == "formula" or . == "cask" or . == "both") and
            (.homebrew_tap | repo) and (.scoop_bucket | repo)
-        then . else error("invalid formula delivery selection") end'); then
+        then . else error("invalid formula delivery selection") end') || {
+        parse_status=$?
         log_error "Invalid formulas configuration for $tool"
-        return 4
-    fi
-    homebrew_selected=$(jq -er '.managers | index("homebrew") != null | tostring' <<< "$plan") || return 4
+        _formulas_parse_failure "$parse_status"; return $?
+    }
+    homebrew_selected=$(jq -er '.managers | index("homebrew") != null | tostring' <<< "$plan") || { _formulas_parse_failure "$?"; return $?; }
     if [[ "$homebrew_selected" == true ]] && ! command -v ruby >/dev/null; then
         log_error "Ruby is required to safely parse Homebrew formulas"
         return 3
@@ -785,6 +799,7 @@ _formulas_deliver_release() {
         --expected-repo "$repo" --expected-release-id "$release_id" --expected-sha "$sha")
     [[ "$homebrew_selected" == true ]] || args+=(--skip-homebrew)
     [[ "$scoop_selected" == true ]] || args+=(--skip-scoop)
+    if [[ "$homebrew_selected" == true && "$scoop_selected" == true ]]; then args+=(--managers homebrew,scoop); fi
     if [[ -n "$receipt$receipt_pin" ]]; then
         [[ -n "$receipt" && "$receipt_pin" =~ ^[0-9a-f]{64}$ ]] || return 4
         args+=(--finalized-result "$receipt" --receipt-sha256 "$receipt_pin")
@@ -829,12 +844,13 @@ cmd_release_formulas() (
     local tool_name="" version="" package_name="" homebrew_tap="" scoop_bucket=""
     local homebrew_kind="" finalized_result="" receipt_pin="" selection="" admitted="" pin_status=0
     local expected_repo="" expected_release_id="" expected_sha=""
-    local skip_homebrew=false skip_scoop=false push_changes=false
+    local skip_homebrew=false skip_scoop=false push_changes=false requested_managers=""
+    local delivery_plan selection_row manager_csv
     local dry_run="${DRY_RUN:-false}" start_time
     start_time=$(date +%s)
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --tool|-t|--version|-V|--package-name|--homebrew-kind|--homebrew-tap|--scoop-bucket|--finalized-result|--receipt-sha256|--expected-repo|--expected-release-id|--expected-sha)
+            --tool|-t|--version|-V|--package-name|--homebrew-kind|--homebrew-tap|--scoop-bucket|--managers|--finalized-result|--receipt-sha256|--expected-repo|--expected-release-id|--expected-sha)
                 if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
                     _formulas_error 4 "Missing value for $1"; return 4
                 fi
@@ -845,6 +861,7 @@ cmd_release_formulas() (
                     --homebrew-kind) homebrew_kind="$2" ;;
                     --homebrew-tap) homebrew_tap="$2" ;;
                     --scoop-bucket) scoop_bucket="$2" ;;
+                    --managers) requested_managers="$2" ;;
                     --finalized-result) finalized_result="$2" ;;
                     --receipt-sha256) receipt_pin="$2" ;;
                     --expected-repo) expected_repo="$2" ;;
@@ -870,6 +887,7 @@ OPTIONS:
     --homebrew-kind <kind>     Update formula (default), cask, or both in one tap commit
     --homebrew-tap <repo>      Override configured Homebrew repository
     --scoop-bucket <repo>      Override configured Scoop repository
+    --managers <list>          Select homebrew, scoop, or both separated by a comma
     --skip-homebrew            Update Scoop only
     --skip-scoop               Update Homebrew only
     --push                     Push verified commits to the cloned branches
@@ -884,6 +902,8 @@ Every configured download must resolve to its exact release asset; bytes,
 size and available GitHub digests are verified. Homebrew requires Ruby for
 non-evaluating syntax parsing. Scoop uses bucket/<name>.json when bucket/
 exists, otherwise <name>.json at the repository root.
+Manager selection defaults to the tool configuration, then the selected global
+configuration, then both. An explicit manager list or skip switch overrides it.
 The package name defaults to formulas.package_name in repos.d/<tool>.yaml,
 then to the tool key. It selects only the recipe filenames. Release assets
 must still belong to the tool's configured GitHub repository.
@@ -902,6 +922,19 @@ HELP
                 shift ;;
         esac
     done
+    if [[ -n "$requested_managers" && ( "$skip_homebrew" == true || "$skip_scoop" == true ) ]]; then
+        _formulas_error 4 "--managers conflicts with --skip-homebrew and --skip-scoop"; return 4
+    fi
+    if $skip_homebrew; then
+        requested_managers=scoop
+        homebrew_kind="${homebrew_kind:-formula}"
+    elif $skip_scoop; then
+        requested_managers=homebrew
+    elif [[ -z "$requested_managers" && -n "$expected_repo" && -n "$expected_release_id" && -n "$expected_sha" &&
+            -n "$package_name" && -n "$homebrew_kind" && -n "$homebrew_tap" && -n "$scoop_bucket" ]]; then
+        # Older generated two-manager retries pinned every other selection.
+        requested_managers=homebrew,scoop
+    fi
     if [[ -n "$finalized_result$receipt_pin" ]]; then
         if [[ -z "$finalized_result" || ! "$receipt_pin" =~ ^[0-9a-f]{64}$ ]]; then
             _formulas_error 4 "Supply both a finalization result and its lowercase SHA-256"; return 4
@@ -935,13 +968,24 @@ HELP
            ! "$expected_release_id" =~ ^[1-9][0-9]{0,15}$ ]] || ((expected_release_id > 9007199254740991)); }; then
         _formulas_error 4 "Expected repository, release ID and full source SHA must be supplied together"; return 4
     fi
-    local dependency
-    for dependency in jq git base64; do
-        command -v "$dependency" >/dev/null || { _formulas_error 3 "Missing dependency: $dependency"; return 3; }
-    done
-    if ! $skip_homebrew && ! command -v ruby >/dev/null; then
-        _formulas_error 3 "Ruby is required to safely parse Homebrew formulas"; return 3
+    local plan_status=0
+    delivery_plan=$(_formulas_delivery_plan "$tool_name" "$requested_managers" "$package_name" \
+        "$homebrew_kind" "$homebrew_tap" "$scoop_bucket") || plan_status=$?
+    if ((plan_status != 0)); then
+        _formulas_operation_error "$plan_status" "$plan_status" "Cannot resolve package delivery configuration"; return $?
     fi
+    selection_row=$(jq -er '[.package_name,.homebrew_kind,.homebrew_tap,.scoop_bucket,(.managers|join(","))]|@tsv' \
+        <<< "$delivery_plan") || {
+        _formulas_parse_failure "$?"; plan_status=$?
+        _formulas_operation_error "$plan_status" 4 "Cannot read selected package routing"; return $?
+    }
+    IFS=$'\t' read -r package_name homebrew_kind homebrew_tap scoop_bucket manager_csv <<< "$selection_row" || return 4
+    case "$manager_csv" in
+        scoop) skip_homebrew=true ;;
+        homebrew) skip_scoop=true ;;
+        homebrew,scoop|scoop,homebrew) ;;
+        *) _formulas_error 4 "Invalid package manager selection"; return 4 ;;
+    esac
     local authentication_status=0
     gh_require_auth || authentication_status=$?
     if ((authentication_status != 0)); then
@@ -949,57 +993,16 @@ HELP
         return "$authentication_status"
     fi
     act_load_repo_config "$tool_name" >/dev/null || { _formulas_error 4 "Tool not found: $tool_name"; return 4; }
-    local tool_config="${ACT_REPOS_DIR:-${DSR_CONFIG_DIR:-$HOME/.config/dsr}/repos.d}/$tool_name.yaml"
-    if [[ -z "$package_name" ]]; then
-        if [[ -f "$tool_config" ]]; then
-            # Validate the typed value before emitting shell text: a sequence,
-            # null member or trailing newline cannot silently redirect a write.
-            package_name=$(yq -o=json -I=0 '.formulas' "$tool_config" |
-                jq -ers --arg tool "$tool_name" '
-                    select(length == 1) | .[0] |
-                    if . == null then $tool
-                    elif type == "object" then
-                        if has("package_name") then .package_name else $tool end
-                    else empty end |
-                    select(type == "string" and test("\\A[A-Za-z0-9][A-Za-z0-9._-]*\\z"))') || {
-                _formulas_error 4 "Invalid formulas.package_name for $tool_name"; return 4
-            }
-        else
-            package_name="$tool_name"
-        fi
-    fi
-    if [[ -z "$homebrew_kind" && -f "$tool_config" && "$skip_homebrew" == false ]]; then
-        homebrew_kind=$(yq -o=json -I=0 '.formulas' "$tool_config" |
-            jq -ers 'select(length==1) | .[0] |
-              if . == null then "formula" elif type == "object" then
-                if has("homebrew_kind") then .homebrew_kind else "formula" end else empty end |
-              select(. == "formula" or . == "cask" or . == "both")') || {
-            _formulas_error 4 "Invalid formulas.homebrew_kind for $tool_name"; return 4
-        }
-    fi
-    homebrew_kind="${homebrew_kind:-formula}"
-    case "$homebrew_kind" in formula|cask|both) ;; *) _formulas_error 4 "Expected Homebrew kind formula, cask or both"; return 4 ;; esac
-    local repo tag release release_id source_sha config_file status=0
+    local repo tag release release_id source_sha status=0
     repo=$(act_get_repo "$tool_name") || return 4
     [[ "$repo" == */* ]] || repo="Dicklesworthstone/$repo"
     if [[ -n "$expected_repo" && "$repo" != "$expected_repo" ]]; then
         _formulas_error 7 "Configured repository differs from the original publication"; return 7
     fi
     tag=$(git_ops_version_to_tag "$version") || return 4
-    config_file="${DSR_CONFIG_DIR:-$HOME/.config/dsr}/config.yaml"
-    if [[ -z "$homebrew_tap" ]] && command -v yq >/dev/null && [[ -f "$config_file" ]]; then
-        homebrew_tap=$(yq -r '.formulas.homebrew_tap // ""' "$config_file") || return 4
+    if [[ ! "$repo" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+        _formulas_error 4 "Invalid repository: $repo"; return 4
     fi
-    if [[ -z "$scoop_bucket" ]] && command -v yq >/dev/null && [[ -f "$config_file" ]]; then
-        scoop_bucket=$(yq -r '.formulas.scoop_bucket // ""' "$config_file") || return 4
-    fi
-    homebrew_tap="${homebrew_tap:-Dicklesworthstone/homebrew-tap}"
-    scoop_bucket="${scoop_bucket:-Dicklesworthstone/scoop-bucket}"
-    for dependency in "$repo" "$homebrew_tap" "$scoop_bucket"; do
-        [[ "$dependency" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || {
-            _formulas_error 4 "Invalid repository: $dependency"; return 4
-        }
-    done
     release=$(gh_api "repos/$repo/releases/tags/$tag" --no-cache) || status=$?
     if ((status != 0)); then
         _formulas_operation_error "$status" 7 "Release observation did not complete: $repo $tag"; return $?
