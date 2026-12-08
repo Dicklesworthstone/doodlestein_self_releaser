@@ -3,8 +3,8 @@
 # Real tar archives and SHA256; only remote transports/minisign failure are fixtures.
 set -uo pipefail
 case "$#:${1:-}" in
-    0:|1:--static-go-only|1:--static-go-routing-only|1:--strict-contracts-only|1:--credential-routing-only|1:--cache-identity-only|1:--executable-targets-only|1:--github-size-only) ;;
-    *) printf 'Usage: %s [--static-go-only|--static-go-routing-only|--strict-contracts-only|--credential-routing-only|--cache-identity-only|--executable-targets-only|--github-size-only]\n' "$0" >&2; exit 4 ;;
+    0:|1:--portable-bash-only|1:--static-go-only|1:--static-go-routing-only|1:--strict-contracts-only|1:--credential-routing-only|1:--cache-identity-only|1:--executable-targets-only|1:--github-size-only) ;;
+    *) printf 'Usage: %s [--portable-bash-only|--static-go-only|--static-go-routing-only|--strict-contracts-only|--credential-routing-only|--cache-identity-only|--executable-targets-only|--github-size-only]\n' "$0" >&2; exit 4 ;;
 esac
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ROOT="${DSR_TEST_ROOT:-$ROOT}"
@@ -489,6 +489,123 @@ fi
 success() { [[ $status -eq 0 && -x "$case_dir/bin/demo" ]] && jq -es 'length == 1 and .[0].status == "success"' "$case_dir/out" >/dev/null; }
 blocked() { [[ $status -ne 0 && ! -e "$case_dir/bin/demo" && ! -e "$case_dir/cache/demo/example/demo/v1.2.3/$os-$arch/tar.gz/$asset/payload" ]]; }
 set_manifest() { printf '%s\n' "$1" > "$REMOTE/checksums.sha256"; }
+
+# Keep local registration, signed HTTP payload and offline cache on the public
+# installer path. Only uname/ldd and GitHub transport are fixture adapters.
+test_portable_bash_release() (
+    local tree="$work/portable-bash" mode cached saved before key
+    local -x DSR_CONFIG_DIR="$tree/config" REMOTE="$tree/remote" CALLS="$tree/calls"
+    local -x DSR_REPOS_FILE="$tree/config/repos.yaml" DSR_INSTALLER_DIR="$tree/generated"
+    local -x INSTALL_DIR="$tree/bin" MOCK_LIBC=musl MOCK_ARCH=x86_64 MOCK_OS=Linux
+    local -a VERSION_ARGS=(--version v1.7.1) key_args=()
+    local work="$tree" installer="$tree/generated/ru/install.sh" status=0 case_id=0 case_dir='' failed=0 passed=0
+    command -v minisign >/dev/null || { echo 'Portable Bash cases require minisign'; return 77; }
+    mkdir -p "$DSR_CONFIG_DIR/repos.d" "$REMOTE" "$tree/host" "$INSTALL_DIR" || return 1
+    if [[ "$(minisign -h 2>&1)" == *SLH-DSA* ]]; then key_args=(-E); fi
+    minisign -G ${key_args[@]+"${key_args[@]}"} -W -p "$tree/test.pub" -s "$tree/test.key" >/dev/null || return 1
+    key=$(tail -1 "$tree/test.pub") || return 1
+    cat > "$DSR_CONFIG_DIR/repos.d/ru.yaml" <<'YAML'
+tool_name: ru
+repo: Dicklesworthstone/repo_updater
+binary_name: ru
+language: bash
+archive_format: binary
+artifact_naming: ${binary}
+targets: [linux/amd64]
+YAML
+    printf 'minisign_pubkey: %s\n' "$key" >> "$DSR_CONFIG_DIR/repos.d/ru.yaml"
+    local uname_real
+    uname_real=$(command -v uname) || return 1
+    export uname_real
+    cat > "$tree/host/uname" <<'SH'
+#!/bin/sh
+case "$1" in -s) echo "$MOCK_OS" ;; -m) echo "$MOCK_ARCH" ;; *) exec "$uname_real" "$@" ;; esac
+SH
+    cat > "$tree/host/ldd" <<'SH'
+#!/bin/sh
+printf 'ldd %s\n' "$MOCK_LIBC" >> "$CALLS"
+case "$MOCK_LIBC" in musl) echo 'musl libc' >&2 ;; *) echo unavailable >&2 ;; esac
+exit 1
+SH
+    printf '#!/bin/sh\nexit 1\n' > "$tree/host/getconf"
+    printf '#!/bin/sh\nprintf "git %%s\\n" "$*" >> "$CALLS"\nexit 1\n' > "$tree/host/git"
+    chmod 755 "$tree/host/"* || return 1
+    export PATH="$tree/host:$PATH"
+    if [[ -n "${DSR_TEST_RU_RELEASE:-}" ]]; then
+        cp "$DSR_TEST_RU_RELEASE" "$REMOTE/ru" && cp "$DSR_TEST_RU_RELEASE.sha256" "$REMOTE/ru.sha256" || return 1
+        check 'real v1.7.1 script matches its published checksum' test "$(sha256sum < "$REMOTE/ru" | awk '{print $1}')" = \
+            "$(cat "$REMOTE/ru.sha256")"
+    else
+        printf '#!/usr/bin/env bash\nprintf "ru 1.7.1\\n"\n' > "$REMOTE/ru"
+        sha256sum < "$REMOTE/ru" | awk '{print $1}' > "$REMOTE/ru.sha256"
+    fi
+    minisign -S -s "$tree/test.key" -m "$REMOTE/ru" -x "$REMOTE/ru.minisig" || return 1
+    bash "$ROOT/dsr" --json installer generate ru --output-dir "$tree/generated" > "$tree/generate.json" || return 1
+    check 'public generator emits the portable Bash installer' jq -e '.status == "success"' "$tree/generate.json"
+    : > "$CALLS"
+    run_install --cache-dir "$tree/cache" --allow-source-build --yes
+    check 'musl installs the signed release bytes with source consent enabled' cmp -s "$REMOTE/ru" "$INSTALL_DIR/ru"
+    check 'release acquisition succeeded without source fallback' jq -e '.status == "success" and .method != "source"' "$case_dir/out"
+    check 'release-first installation skipped the source checkout' test "$(grep -c '^git ' "$CALLS" || true)" -eq 0
+    cached="$tree/cache/ru/Dicklesworthstone/repo_updater/v1.7.1/linux-amd64-portable-bash/none/ru/payload"
+    check 'portable cache holds the authenticated bytes' cmp -s "$cached" "$REMOTE/ru"
+    saved=$(sha256sum "$INSTALL_DIR/ru") || return 1
+    before=$(wc -l < "$CALLS")
+    MOCK_LIBC=unknown run_install --offline --require-signatures --cache-dir "$tree/cache" --yes
+    check 'unknown libc replays the signed cached release' test "$status" -eq 0
+    check 'portable replay performs no transport or libc probe' test "$before" -eq "$(wc -l < "$CALLS")"
+    run_install --libc musl --cache-dir "$tree/cache" --yes
+    check 'explicit musl selection still requires a compatible declared target' test "$status" -eq 4
+    run_install --libc gnu --cache-dir "$tree/cache" --yes
+    check 'the portable command cannot acquire the implicit GNU target' test "$status" -eq 4
+    MOCK_ARCH=aarch64 run_install --cache-dir "$tree/cache" --yes
+    check 'the portable route honors the configured target list' test "$status" -eq 4
+    MOCK_OS=Darwin run_install --cache-dir "$tree/cache" --yes
+    check 'the raw release cannot bypass an excluded operating system' test "$status" -eq 4
+    MOCK_OS=MINGW64_NT run_install --cache-dir "$tree/cache" --yes
+    check 'excluded Windows cannot inherit an implicit compiler target' test "$status" -eq 4
+    printf 'Junk cached bytes\n' >> "$cached"
+    run_install --offline --cache-dir "$tree/cache" --yes
+    check 'offline replay rejects changed payload bytes' test "$status" -ne 0
+    check 'offline failure preserves the prior executable' test "$saved" = "$(sha256sum "$INSTALL_DIR/ru")"
+
+    for mode in syntax other-interpreter executable null-byte checksum signature; do
+        case "$mode" in
+            syntax) printf '#!/bin/bash\nif true; then\n' > "$REMOTE/ru" ;;
+            other-interpreter) printf '#!/bin/sh\nexit 0\n' > "$REMOTE/ru" ;;
+            executable) cp "$uname_real" "$REMOTE/ru" || return 1 ;;
+            null-byte) printf '#!/bin/bash\n# comment\000\n' > "$REMOTE/ru" ;;
+            checksum|signature) printf '#!/bin/bash\nexit 0\n' > "$REMOTE/ru" ;;
+        esac
+        sha256sum < "$REMOTE/ru" | awk '{print $1}' > "$REMOTE/ru.sha256"
+        minisign -S -s "$tree/test.key" -m "$REMOTE/ru" -x "$REMOTE/ru.minisig" || return 1
+        if [[ "$mode" == checksum ]]; then printf '\n' >> "$REMOTE/ru"; fi
+        if [[ "$mode" == signature ]]; then printf 'invalid\n' > "$REMOTE/ru.minisig"; fi
+        run_install --allow-source-build --yes
+        case "$mode" in
+            checksum|signature) check "$mode refuses installation" test "$status" -eq 1 ;;
+            *) check "$mode refuses installation" test "$status" -eq 7 ;;
+        esac
+        check "$mode preserves the installed release" test "$saved" = "$(sha256sum "$INSTALL_DIR/ru")"
+    done
+    cp "$DSR_CONFIG_DIR/repos.d/ru.yaml" "$tree/raw-config.yaml" || return 1
+    for mode in triple family; do
+        cp "$tree/raw-config.yaml" "$DSR_CONFIG_DIR/repos.d/ru.yaml" || return 1
+        case "$mode" in
+            triple) printf 'target_triples: {linux/amd64: x86_64-unknown-linux-gnu}\n' ;;
+            family) printf 'workspace_binaries_by_target: {linux/amd64: [ru, helper]}\n' ;;
+        esac >> "$DSR_CONFIG_DIR/repos.d/ru.yaml"
+        bash "$ROOT/dsr" --json installer generate ru --output-dir "$tree/generated-$mode" \
+            > "$tree/generate-$mode.json" || return 1
+        installer="$tree/generated-$mode/ru/install.sh"
+        run_install --cache-dir "$tree/cache" --yes
+        check "$mode keeps native routing and cannot borrow the portable cache" test "$status" -eq 4
+    done
+    printf 'Portable Bash release: %s passed, %s failed\n' "$passed" "$failed"
+    ((failed == 0))
+)
+if [[ "${1:-}" == --portable-bash-only ]]; then test_portable_bash_release; exit $?; fi
+if (($# == 0)) && command -v minisign >/dev/null; then test_portable_bash_release || exit 1; fi
 
 # Public generator and generated CLI, with real payloads/checksums and an
 # external gh response fixture. Transport size limits must hold identically

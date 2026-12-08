@@ -468,9 +468,22 @@ __LIBC_INDEPENDENT_GO_CASES__
     return 1
 }
 
+# Generated from the explicit raw Bash release recipe. A target outside its
+# configured matrix is unavailable even if it would have a native ABI match.
+_portable_bash_release() {
+    case "$1" in
+__PORTABLE_BASH_CASES__
+    esac
+    return 1
+}
+
 # Target triples released for a platform, primary first.
 _target_triple_candidates() {
     local os="$1" arch="$2"
+    if [[ "$SOURCE_LANGUAGE" == bash && -z "$_LIBC" ]] && _portable_bash_release "$os/$arch"; then
+        echo portable-bash
+        return 0
+    fi
     _configured_target_triples "$os" "$arch" && return 0
 
     case "${os}/${arch}" in
@@ -519,7 +532,22 @@ _detect_linux_libc() {
 # library. Explicit requests are exact. An automatic GNU -> musl fallback is
 # allowed only by linux_libc_fallback: musl; musl never falls back to GNU.
 _select_target_triple() {
-    local os="$1" arch="$2" candidates libc="$_LIBC" triple
+    local os="$1" arch="$2" candidates libc="$_LIBC" triple disposition=0
+    if [[ "$SOURCE_LANGUAGE" == bash ]]; then
+        _portable_bash_release "$os/$arch" || disposition=$?
+        if ((disposition == 4)); then
+            _log_error "No Bash release configured for $os/$arch"
+            return 4
+        fi
+        if ((disposition == 0)); then
+            if [[ -n "$libc" ]]; then
+                _log_error "The portable Bash release for $os/$arch has no configured --libc variant"
+                return 4
+            fi
+            echo portable-bash
+            return 0
+        fi
+    fi
     candidates=$(_target_triple_candidates "$os" "$arch")
     if [[ "$os" != linux ]]; then
         [[ -z "$libc" ]] || { _log_error "--libc is supported only on Linux"; return 4; }
@@ -576,7 +604,9 @@ _fallback_target_triple() {
 
 _target_cache_platform() {
     local platform="$1"
-    if [[ -z "$_LIBC" ]] && _libc_independent_go_platform "$platform"; then
+    if [[ "$_TARGET_TRIPLE" == portable-bash && -z "$_LIBC" ]] && _portable_bash_release "$platform"; then
+        printf '%s/portable-bash\n' "$platform"
+    elif [[ -z "$_LIBC" ]] && _libc_independent_go_platform "$platform"; then
         # Do not adopt a generic cache made before the no-CGO build policy was
         # embedded: those bytes may have required the original host's libc.
         printf '%s/cgo-disabled\n' "$platform"
@@ -1642,8 +1672,22 @@ _installer_native_payload() {
 }
 
 _installer_validate_executable() {
-    local path="$1" platform="$2" size data line
+    local path="$1" platform="$2" size data line interpreter syntax_status
     [[ -f "$path" && ! -L "$path" && -s "$path" ]] || return 7
+    if [[ "$_TARGET_TRIPLE" == portable-bash && -z "$_LIBC" ]] && _portable_bash_release "$platform"; then
+        for interpreter in '/usr/bin/env bash' /bin/bash /usr/bin/bash; do
+            if head -c "$((3 + ${#interpreter}))" "$path" | cmp -s - <(printf '#!%s\n' "$interpreter"); then
+                if LC_ALL=C tr -d '\000' < "$path" | cmp -s - "$path"; then
+                    "$BASH" --noprofile --norc -p -n -- "$path" && return 0
+                    syntax_status=$?
+                    ((syntax_status < 129)) || return 5
+                fi
+                break
+            fi
+        done
+        _log_error "Invalid standalone Bash release command: ${path##*/}"
+        return 7
+    fi
     command -v od >/dev/null 2>&1 || { _log_error 'od is required to inspect executable headers'; return 3; }
     size=$(wc -c < "$path" | tr -d '[:space:]') || return 1
     [[ "$size" =~ ^[1-9][0-9]*$ && ${#size} -le 10 ]] && (( size <= 4294967295 )) || return 7
@@ -4132,6 +4176,40 @@ _install_gen_workspace_cases() {
     printf ' ;;\n'
 }
 
+# A raw, explicitly named Bash command carries no native ABI. Only the
+# configured singleton for each Unix platform can own this representation.
+_install_gen_portable_bash_cases() {
+    local config_file="$1" language="$2" strict="$3" binary="$4" platforms rows
+    [[ "$language" == bash && "$strict" == false ]] || return 0
+    command -v yq >/dev/null && command -v jq >/dev/null || return 0
+    platforms=$(dsr_platform_list) || return 4
+    rows=$(yq -o=json -I=0 '.' "$config_file" | jq -ers --arg primary "$binary" --arg platforms "$platforms" '
+        if length == 1 and (.[0] | type == "object") then .[0] else error("invalid Bash recipe") end |
+        . as $doc | ($platforms | split("\n")) as $supported |
+        if .artifact_naming != "${binary}" or .archive_format == null then "" else
+            (.targets // $supported) as $targets |
+            if ($targets | type != "array" or length == 0 or
+                (all(.[]; . as $p | $supported | index($p) != null) | not))
+            then error("invalid portable Bash release targets") else
+                [$targets[] as $p | ($p | split("/")[0]) as $os |
+                 select($os != "windows") |
+                 (if ($doc.archive_format | type) == "object" then $doc.archive_format[$os]
+                  else $doc.archive_format end) as $format |
+                 select($format == "binary" or $format == "none") |
+                 select($doc.target_triples[$p] == null and ($os != "linux" or $doc.linux_libc_fallback == null)) |
+                 ($doc.workspace_binaries_by_target[$p] // $doc.workspace_binaries // []) as $family |
+                 select($family == [] or $family == [$primary]) | $p] as $portable |
+                if ($portable | length) == 0 then "" else
+                    [$supported[] as $p |
+                     if ($targets | index($p)) == null then "        " + $p + ") return 4 ;;"
+                     elif ($portable | index($p)) != null then "        " + $p + ") return 0 ;;"
+                     else empty end] | join("\n")
+                end
+            end
+        end') || return 4
+    printf '%s\n' "$rows"
+}
+
 # A native Go build's global environment is followed by its platform environment.
 # Only an exact CGO_ENABLED=0 enables a generic, libc-independent installer.
 # An inline environment override or shared build mode makes that inference
@@ -4365,7 +4443,7 @@ install_gen_create() {
     # Extract values
     local repo binary_name language workflow_path local_path
     local archive_linux archive_darwin archive_windows archive_freebsd archive_formats
-    local artifact_naming linux_libc_fallback=none workspace_binary_cases libc_independent_go_cases native_variant_cases
+    local artifact_naming linux_libc_fallback=none workspace_binary_cases portable_bash_cases libc_independent_go_cases native_variant_cases
     local contract_model strict_release_contract=false contract_asset_cases=''
     local source_subdir source_entry source_package source_engine toolchain_engine field value output_observation
     local cargo_selection source_cargo_features source_cargo_no_default_features go_tags source_go_tags
@@ -4543,6 +4621,7 @@ install_gen_create() {
         done < <(jq -r '.[] | [.platform,.target_triple,.name,.format] | @tsv' <<< "$contract_model")
     fi
 
+    portable_bash_cases=$(_install_gen_portable_bash_cases "$config_file" "$language" "$strict_release_contract" "$binary_name") || return $?
     libc_independent_go_cases=$(_install_gen_libc_independent_go_cases \
         "$config_file" "$language" "$strict_release_contract") || return $?
     native_variant_cases=$(_install_gen_native_variant_cases \
@@ -4654,6 +4733,7 @@ install_gen_create() {
     template="${template//__CONTRACT_ASSET_CASES__/"$contract_asset_cases"}"
     template="${template//__MINISIGN_PUBKEY__/$minisign_pubkey}"
     template="${template//__TARGET_TRIPLE_CASES__/$target_triple_cases}"
+    template="${template//__PORTABLE_BASH_CASES__/"$portable_bash_cases"}"
     template="${template//__LIBC_INDEPENDENT_GO_CASES__/"$libc_independent_go_cases"}"
     template="${template//__NATIVE_VARIANT_CASES__/"$native_variant_cases"}"
     template="${template//__ARCH_ALIAS_CASES__/$arch_alias_cases}"

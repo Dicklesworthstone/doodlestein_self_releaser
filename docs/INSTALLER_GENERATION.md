@@ -1087,16 +1087,30 @@ not a hermetic or signed release.
 
 ### Standalone Bash commands
 
-Set `language: bash` for tools distributed as standalone Bash commands on
-Linux, macOS or FreeBSD. For example, this recipe installs the committed `ru`
-script through the same `--from-source` and `--allow-source-build` paths:
+Set `language: bash` for standalone Bash commands on Linux, macOS or
+FreeBSD. This recipe installs the raw `ru` release asset and verifies its
+`ru.sha256` sidecar. It also supports building from a pinned source checkout.
 
 ```yaml
 tool_name: ru
 repo: Dicklesworthstone/repo_updater
 binary_name: ru
 language: bash
+archive_format: binary
+artifact_naming: ${binary}
 ```
+
+On a configured Unix target, a single raw Bash command named by the explicit
+`${binary}` template installs without probing Linux libc. This also works
+on musl and on systems where libc detection is unavailable. A portable-only
+release rejects `--libc` because it has no ABI-specific asset. A configured
+target triple, Linux libc fallback policy or strict release contract keeps
+its existing target-selection rules. Workspace families still require
+all configured executables. The installer verifies the configured release
+signature, checks the interpreter and parses the script with Bash before
+replacement. Verified bytes can be reused with `--offline --version TAG`
+from a distinct portable Bash cache entry. `--allow-source-build` tries the
+release first and permits source fallback on acquisition absence.
 
 Each selected command defaults to its basename inside `source_subdir`.
 `source_entry` can override the primary's path. Companions listed in

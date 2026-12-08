@@ -4278,9 +4278,22 @@ _libc_independent_go_platform() {
     return 1
 }
 
+# Generated from the explicit raw Bash release recipe. A target outside its
+# configured matrix is unavailable even if it would have a native ABI match.
+_portable_bash_release() {
+    case "$1" in
+
+    esac
+    return 1
+}
+
 # Target triples released for a platform, primary first.
 _target_triple_candidates() {
     local os="$1" arch="$2"
+    if [[ "$SOURCE_LANGUAGE" == bash && -z "$_LIBC" ]] && _portable_bash_release "$os/$arch"; then
+        echo portable-bash
+        return 0
+    fi
     _configured_target_triples "$os" "$arch" && return 0
 
     case "${os}/${arch}" in
@@ -4329,7 +4342,22 @@ _detect_linux_libc() {
 # library. Explicit requests are exact. An automatic GNU -> musl fallback is
 # allowed only by linux_libc_fallback: musl; musl never falls back to GNU.
 _select_target_triple() {
-    local os="$1" arch="$2" candidates libc="$_LIBC" triple
+    local os="$1" arch="$2" candidates libc="$_LIBC" triple disposition=0
+    if [[ "$SOURCE_LANGUAGE" == bash ]]; then
+        _portable_bash_release "$os/$arch" || disposition=$?
+        if ((disposition == 4)); then
+            _log_error "No Bash release configured for $os/$arch"
+            return 4
+        fi
+        if ((disposition == 0)); then
+            if [[ -n "$libc" ]]; then
+                _log_error "The portable Bash release for $os/$arch has no configured --libc variant"
+                return 4
+            fi
+            echo portable-bash
+            return 0
+        fi
+    fi
     candidates=$(_target_triple_candidates "$os" "$arch")
     if [[ "$os" != linux ]]; then
         [[ -z "$libc" ]] || { _log_error "--libc is supported only on Linux"; return 4; }
@@ -4386,7 +4414,9 @@ _fallback_target_triple() {
 
 _target_cache_platform() {
     local platform="$1"
-    if [[ -z "$_LIBC" ]] && _libc_independent_go_platform "$platform"; then
+    if [[ "$_TARGET_TRIPLE" == portable-bash && -z "$_LIBC" ]] && _portable_bash_release "$platform"; then
+        printf '%s/portable-bash\n' "$platform"
+    elif [[ -z "$_LIBC" ]] && _libc_independent_go_platform "$platform"; then
         # Do not adopt a generic cache made before the no-CGO build policy was
         # embedded: those bytes may have required the original host's libc.
         printf '%s/cgo-disabled\n' "$platform"
@@ -5452,8 +5482,22 @@ _installer_native_payload() {
 }
 
 _installer_validate_executable() {
-    local path="$1" platform="$2" size data line
+    local path="$1" platform="$2" size data line interpreter syntax_status
     [[ -f "$path" && ! -L "$path" && -s "$path" ]] || return 7
+    if [[ "$_TARGET_TRIPLE" == portable-bash && -z "$_LIBC" ]] && _portable_bash_release "$platform"; then
+        for interpreter in '/usr/bin/env bash' /bin/bash /usr/bin/bash; do
+            if head -c "$((3 + ${#interpreter}))" "$path" | cmp -s - <(printf '#!%s\n' "$interpreter"); then
+                if LC_ALL=C tr -d '\000' < "$path" | cmp -s - "$path"; then
+                    "$BASH" --noprofile --norc -p -n -- "$path" && return 0
+                    syntax_status=$?
+                    ((syntax_status < 129)) || return 5
+                fi
+                break
+            fi
+        done
+        _log_error "Invalid standalone Bash release command: ${path##*/}"
+        return 7
+    fi
     command -v od >/dev/null 2>&1 || { _log_error 'od is required to inspect executable headers'; return 3; }
     size=$(wc -c < "$path" | tr -d '[:space:]') || return 1
     [[ "$size" =~ ^[1-9][0-9]*$ && ${#size} -le 10 ]] && (( size <= 4294967295 )) || return 7
