@@ -579,12 +579,62 @@ _formulas_finalized_assets() {
     ' 3<<< "$selection" "$work/finalized-sbom.json" > "$work/finalized-assets.json" || return 7
 }
 
+# Decide whether a publication-bound job still moves the package forward.
+# The current tag comes from the selected package repository, including formulas
+# without a version stanza. Numeric identifiers stay as strings to avoid rounding.
+_formulas_check_delivery_order() {
+    local repo="$1" current="$2" requested="$3" release="$4" order previous status
+    [[ "$current" != "$requested" ]] || return 0
+    order=$(jq -nr --arg current "${current#v}" --arg requested "${requested#v}" '
+        def numeric: [length, .];
+        def precedence:
+            [capture("\\A(?<core>(?:0|[1-9][0-9]*)(?:\\.(?:0|[1-9][0-9]*)){2})(?:-(?<pre>[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*))?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?\\z")] | first |
+            if . == null then null else
+                (.pre // "" | split(".")) as $pre |
+                if any($pre[]; test("^0[0-9]+$")) then null else
+                    [(.core | split(".") | map(numeric)), (.pre == null),
+                     ($pre | map(if test("^[0-9]+$") then [0, numeric] else [1, .] end))]
+                end
+            end;
+        ($current | precedence) as $old | ($requested | precedence) as $new |
+        if $old == null or $new == null or $new == $old then "publication-time"
+        elif $new > $old then "forward" else "older" end') || {
+        _formulas_parse_failure "$?"; return $?;
+    }
+    case "$order" in
+        forward) return 0 ;;
+        older)
+            printf 'Package already selects %s, which is newer than requested release %s' "$current" "$requested"
+            return 7 ;;
+        publication-time) ;;
+        *) return 4 ;;
+    esac
+    # Build metadata has no SemVer precedence. Support it and non-SemVer tags
+    # by consulting publication times for the exact pair of public releases.
+    previous=$(gh_api "repos/$repo/releases/tags/$current" --no-cache) || {
+        status=$?; _formulas_failure_status "$status" 8; return $?;
+    }
+    jq -es --arg current "$current" --arg requested "$requested" --slurpfile prior /dev/fd/3 '
+        def published($tag): select(.tag_name == $tag and .draft == false) | .published_at |
+            select(type == "string") | fromdateiso8601;
+        select(length == 1 and ($prior | length == 1)) |
+        ($prior[0] | published($current)) < (.[0] | published($requested))
+    ' 3<<< "$previous" <<< "$release" >/dev/null || {
+        status=$?
+        if ((status == 124 || status == 125 || status >= 129)); then return "$status"; fi
+        printf 'Cannot establish that release %s was published after the selected package tag %s' "$requested" "$current"
+        return 7
+    }
+}
+
 # Convert each existing download URL into an exact new asset name. Version
 # substitution is literal and does not rescan newly inserted version text.
 # Versionless compatibility names and all architecture/triple spellings remain
 # intact. No first-match platform regex and no guessed checksum-sidecar name.
 _formulas_plan_assets() {
     local repo="$1" tag="$2" release_id="$3" scan="$4" work="$5" finalized_assets="${6:-}"
+    local bound_release="${7:-}" order_message
+    local -A checked_tags=()
     local prefix="https://github.com/$repo/releases/download/"
     local url base rest old_tag old_name name fragment asset id size hash digest old_version new_tag
     local cached receipt actual_size after plan_json status selected_hash
@@ -619,6 +669,14 @@ _formulas_plan_assets() {
         if [[ -n "$old_version" && "${old_version#v}" != "${old_tag#v}" ]]; then
             log_error "Recipe version and release URL disagree: $url"
             return 4
+        fi
+        if [[ -n "$bound_release" && -z "${checked_tags[$old_tag]:-}" ]]; then
+            order_message=$(_formulas_check_delivery_order "$repo" "$old_tag" "$tag" "$bound_release") || {
+                status=$?
+                printf '%s\n' "${order_message:-Cannot determine delivery order for $old_tag and $tag}" > "$work/order-error"
+                return "$status"
+            }
+            checked_tags[$old_tag]=1
         fi
         if jq -e --arg url "$url" 'has($url)' "$work/plan.json" >/dev/null; then
             continue
@@ -940,6 +998,9 @@ Local commits and evidence are retained under XDG state when not a dry run.
 The three --expected-* options must be used together. Release/fallback
 --update-formulas emits a retry command with this original publication binding.
 Retries verify current remote recipes; already accepted updates stay unchanged.
+A publication-bound delivery refuses to roll a newer package back. SemVer
+precedence determines version order. For other tags or distinct builds of
+equal precedence, the requested release must have a later publication time.
 HELP
                 return 0 ;;
             -*) _formulas_error 4 "Unknown option: $1"; return 4 ;;
@@ -1087,7 +1148,8 @@ HELP
     [[ "$homebrew_kind" == formula ]] || brew_paths+=("Casks/$package_name.rb")
     local -A rendered=()
     local manager recipe path kind slot recipe_kind scoop_path="bucket/$package_name.json"
-    local checkout entry blob_sha
+    local checkout entry blob_sha bound_release='' order_error
+    [[ -z "$expected_release_id" ]] || bound_release="$release"
     # Complete preflight for EVERY requested manager before making any commit.
     for manager in "${managers[@]}"; do
         if [[ "$dry_run" != true ]]; then
@@ -1141,12 +1203,16 @@ HELP
             rendered[$path]="$slot.updated"
             "_formulas_$manager" scan "$recipe" "$work/plan.json" "${tag#v}" "$repo" "$recipe_kind" "$package_name" > "$slot.scan.json" || status=$?
             if ((status == 0)); then
-                _formulas_plan_assets "$repo" "$tag" "$release_id" "$slot.scan.json" "$work" "$finalized_assets" || status=$?
+                _formulas_plan_assets "$repo" "$tag" "$release_id" "$slot.scan.json" "$work" "$finalized_assets" "$bound_release" || status=$?
             fi
             if ((status == 0)); then
                 "_formulas_$manager" apply "$recipe" "$work/plan.json" "${tag#v}" "$repo" "$recipe_kind" "$package_name" > "$slot.updated" || status=$?
             fi
             if ((status != 0)); then
+                if [[ -s "$work/order-error" ]]; then
+                    IFS= read -r order_error < "$work/order-error"
+                    _formulas_operation_error "$status" "$status" "$path: $order_error" "$work"; return $?
+                fi
                 _formulas_operation_error "$status" 1 "Cannot verify/render $path; no repositories were pushed" "$work"; return $?
             fi
         done

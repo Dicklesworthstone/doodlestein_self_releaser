@@ -944,6 +944,78 @@ formula_delivery_dual_cases() {
         '.status=="completed" and .result.homebrew.status=="unchanged" and .result.scoop.status=="pushed"'
 }
 
+formula_delivery_order_cases() (
+    local ACT_REPOS_DIR DSR_CONFIG_FILE plan tap_head bucket_head current requested expected rc
+    formula_delivery_seed delayed-release 'homebrew, scoop' || return 1
+    # Another publication advanced the second manager while our bound 1.0.1
+    # delivery was delayed. The tap still contains 1.0.0.
+    cat > "$CASE/scoop-source/bucket/tool.json" <<'JSON'
+{"version":"1.0.12","url":"https://github.com/owner/tool/releases/download/v1.0.12/tool-1.0.12-x86_64-pc-windows-msvc.zip","hash":"newer-package"}
+JSON
+    command git -C "$CASE/scoop-source" commit -qam 'Deliver newer release first' &&
+        command git -C "$CASE/scoop-source" push -q "$CASE/scoop.git" HEAD:main || return 1
+    plan=$(_formulas_delivery_plan tool) || return 1
+    tap_head=$(remote_sha homebrew); bucket_head=$(remote_sha scoop)
+    _formulas_deliver_release tool 1.0.1 owner/tool 9 "$SHA" "$plan" \
+        > "$CASE/retry.json" 2> "$CASE/retry.log" || return 1
+    check 'delayed delivery names the superseding package and both release tags' json_is "$CASE/retry.json" \
+        '.status=="failed" and .exit_code==7 and (.result.error|contains("bucket/tool.json") and contains("v1.0.12") and contains("v1.0.1"))'
+    check 'older delivery preserves the newer package commit' equal "$(remote_sha scoop)" "$bucket_head"
+    check 'superseded second manager prevents the first manager push' equal "$(remote_sha homebrew)" "$tap_head"
+    check 'superseded handoff never attempts a push' no_pushes
+    invoke false --skip-homebrew --push
+    check 'an explicit standalone selection can still roll back a package' equal "$RESULT" 0
+    check 'standalone rollback writes the requested verified version' equal \
+        "$(command git --git-dir="$CASE/scoop.git" show main:bucket/tool.json | jq -r .version)" 1.0.1
+
+    # Versionless Homebrew metadata uses its actual release download tag.
+    cat > "$CASE/homebrew-source/Formula/tool.rb" <<'RUBY'
+class Tool < Formula
+  url "https://github.com/owner/tool/releases/download/v2.0.0/tool-linux-x86_64.tar.gz"
+  sha256 "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+end
+RUBY
+    command git -C "$CASE/homebrew-source" commit -qam 'Publish versionless formula' &&
+        command git -C "$CASE/homebrew-source" push -q "$CASE/homebrew.git" HEAD:main || return 1
+    invoke true --skip-scoop --expected-repo owner/tool --expected-release-id 9 --expected-sha "$SHA"
+    check 'bound preview detects a newer tag without a Homebrew version stanza' equal "$RESULT" 7
+    check 'preview identifies the newer tracked formula' json_is "$CASE/output.json" \
+        '(.details.error|contains("Formula/tool.rb") and contains("v2.0.0"))'
+
+    # Exercise SemVer precedence beyond numeric precision and across releases.
+    while read -r current requested expected; do
+        rc=0
+        _formulas_check_delivery_order owner/tool "$current" "$requested" '{}' >/dev/null || rc=$?
+        check "publication order $current to $requested" equal "$rc" "$expected"
+    done <<'VERSIONS'
+v1.0.0-rc.2 v1.0.0-rc.11 0
+v1.0.0-rc.11 v1.0.0-rc.2 7
+v1.0.0 v1.0.0-rc.999 7
+v1.0.0-rc v1.0.0 0
+v9007199254740993.0.0 v9007199254740992.0.0 7
+VERSIONS
+
+    local served_tag=v2026.10 published=2026-10-01T00:00:00Z transport=0
+    local target='{"tag_name":"v2026.11","draft":false,"published_at":"2026-11-01T00:00:00Z"}'
+    gh_api() {
+        [[ "$1" == "repos/owner/tool/releases/tags/$current" && "$2" == --no-cache ]] || return 8
+        jq -nc --arg tag "$served_tag" --arg published "$published" '{tag_name:$tag,draft:false,published_at:$published}'
+        return "$transport"
+    }
+    current=v2026.10
+    check 'non-SemVer tags use exact public release times' _formulas_check_delivery_order owner/tool "$current" v2026.11 "$target"
+    published=2026-11-03T00:00:00Z
+    rc=0; _formulas_check_delivery_order owner/tool "$current" v2026.11 "$target" >/dev/null || rc=$?
+    check 'out-of-order calendar release is blocked' equal "$rc" 7
+    published=2026-10-01T00:00:00Z served_tag=vOTHER
+    rc=0; _formulas_check_delivery_order owner/tool "$current" v2026.11 "$target" >/dev/null || rc=$?
+    check 'publication time from another tag cannot permit a downgrade' equal "$rc" 7
+    current=v1.0.0+worker.7 served_tag=$current transport=143
+    rc=0; _formulas_check_delivery_order owner/tool "$current" v1.0.0+worker.9 '{}' >/dev/null || rc=$?
+    check 'interrupted publication lookup for equal-precedence builds stays terminal' equal "$rc" 143
+    ((FAIL == 0))
+)
+
 formula_delivery_argument_admission_cases() {
     local ACT_REPOS_DIR DSR_CONFIG_FILE plan fault
     for fault in 130 5; do
@@ -1046,6 +1118,7 @@ formula_finalization_cases() {
 }
 
 case "${FORMULAS_TEST_SCOPE:-all}" in
+    delivery-order) formula_delivery_order_cases; exit $? ;;
     finalized) formula_finalization_cases || exit 1; printf '\nResults: %s passed, %s failed\n' "$PASS" "$FAIL"; [[ "$FAIL" -eq 0 ]]; exit $? ;;
     standalone-selection) formula_standalone_selection_cases || exit 1; printf '\nResults: %s passed, %s failed\n' "$PASS" "$FAIL"; [[ "$FAIL" -eq 0 ]]; exit $? ;;
     delivery-parser) formula_delivery_argument_admission_cases || exit 1; printf '\nResults: %s passed, %s failed\n' "$PASS" "$FAIL"; [[ "$FAIL" -eq 0 ]]; exit $? ;;
@@ -1309,6 +1382,7 @@ formula_arch_cask_cases || exit 1
 formula_standalone_selection_cases || exit 1
 formula_delivery_scoop_cases || exit 1
 formula_delivery_dual_cases || exit 1
+formula_delivery_order_cases || exit 1
 formula_delivery_argument_admission_cases || exit 1
 
 printf '\nResults: %s passed, %s failed\n' "$PASS" "$FAIL"

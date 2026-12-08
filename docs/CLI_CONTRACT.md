@@ -2812,6 +2812,16 @@ to request both explicitly, or `--skip-homebrew` or `--skip-scoop` to select
 one. A recovery command retains its original manager set and destinations
 even if the configuration changes.
 
+Automatic delivery and its publication-bound recovery command check the
+release tag in every selected recipe before committing to any package
+repository. If a newer version has already reached the tap or bucket, DSR
+reports exit 7 for package delivery and identifies the conflicting recipe.
+It compares SemVer precedence, including prerelease identifiers. For other
+tag formats and different builds with equal precedence, it checks the
+publication times of both exact public releases. An unavailable or ambiguous
+ordering stops the handoff. An explicit standalone `dsr release formulas`
+command without a publication binding can still select an older release.
+
 ```bash
 dsr --json --dry-run release formulas ntm 1.39.0 --homebrew-kind both --skip-scoop
 dsr release formulas franken_code_browser 0.1.0 --package-name franken-code-browser --homebrew-kind cask --skip-scoop --push
