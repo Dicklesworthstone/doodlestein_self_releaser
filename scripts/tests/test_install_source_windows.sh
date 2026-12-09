@@ -432,7 +432,9 @@ if [[ "$#" == 1 && "$1" == --rust-features-only ]]; then
 fi
 
 dependencies=(pwsh git go cargo rustc minisign python3 jq yq)
-if [[ " $* " == *' --bun-only '* || " $* " == *' --bun-workspaces-only '* ]]; then
+if [[ " $* " == *' --go-packages-only '* ]]; then
+    dependencies=(pwsh git go python3 jq yq)
+elif [[ " $* " == *' --bun-only '* || " $* " == *' --bun-workspaces-only '* ]]; then
     dependencies=(pwsh git bun minisign python3 jq yq)
 elif [[ " $* " == *' --go-tags-only '* ]]; then
     dependencies=(pwsh git go minisign python3 jq yq)
@@ -477,6 +479,7 @@ arguments.add_argument("--workspace-baseline-project", type=Path, help="Frozen c
 arguments.add_argument("--go-workspace-only", action="store_true", help="Run the generated Go workspace caller regression")
 arguments.add_argument("--go-tags-only", action="store_true", help="Run generated Go tag selection and real Windows family compilation")
 arguments.add_argument("--go-modules-only", action="store_true", help="Run ordinary Go module source-custody and vendoring controls")
+arguments.add_argument("--go-packages-only", action="store_true", help="Install mapped Go packages through the generated Bash and Windows clients")
 arguments.add_argument("--go-bootstrap-only", action="store_true", help="Run explicit private Go compiler acquisition and source activation controls")
 arguments.add_argument("--bun-bootstrap-only", action="store_true", help="Run private Bun acquisition, committed version selection and genuine TypeScript family controls")
 arguments.add_argument("--bun-release-selection-only", action="store_true", help="Check compatible stable Bun selection against the real semver oracle and bounded official release inventories")
@@ -581,7 +584,7 @@ required(["git", "-C", upstream, "add", "."], "git-add-v2")
 required(["git", "-C", upstream, "commit", "--quiet", "-m", "Advance source HEAD"], "git-commit-v2")
 second_commit = required(["git", "-C", upstream, "rev-parse", "HEAD"], "git-pin-v2")
 public_key = ''
-if not options.go_bootstrap_only and not options.bun_bootstrap_only and not options.bun_release_selection_only and not options.rust_bootstrap_only:
+if not options.go_packages_only and not options.go_bootstrap_only and not options.bun_bootstrap_only and not options.bun_release_selection_only and not options.rust_bootstrap_only:
     required(["minisign", "-G", "-W", "-p", root / "key.pub", "-s", root / "key.sec"], "keygen")
     public_key = (root / "key.pub").read_text().splitlines()[-1]
 
@@ -1392,6 +1395,64 @@ def test_go_tags():
         refused, _, _ = generate('go-tags-source', 'go-tags-invalid-generation-' + str(index))
         check('invalid recipe cannot replace the existing Windows installer ' + str(index),
               refused.returncode == 4 and tagged_runtime.read_bytes() == original_installer)
+
+
+def test_go_packages():
+    tool = "mapped-commands"
+    project_path = "example.invalid/windows-source/"
+    recipe = dict(source_entry="", main_package="./project/apps/primary",
+                  workspace_binary_packages={"helper": "./project/cmd/arm-helper"},
+                  workspace_binaries_by_target={}, target_triples={}, targets=["windows/amd64", "linux/amd64"])
+    config(tool, **recipe)
+    generated, windows, _ = generate(tool, "mapped-windows-generate")
+    check("Windows mapped Go family generates", generated.returncode == 0, generated.stderr.decode(errors="replace"))
+    public, receipt, case = invoke("mapped-windows", selected_runtime=windows)
+    check("Windows installer builds both mapped commands from the tagged checkout",
+          public.returncode == 0 and receipt.get("source", {}).get("source_commit") == first_commit,
+          public.stderr.decode(errors="replace"))
+    prefix = Path(case["parameters"]["Prefix"])
+    for name, entry in (("app", "apps/primary"), ("helper", "cmd/arm-helper")):
+        if public.returncode == 0:
+            metadata = required(["go", "version", "-m", prefix / (name + ".exe")], "mapped-pe-" + name)
+            check("Windows " + name + " binary contains the selected package",
+                  "path\t" + project_path + entry + "\n" in metadata and machine(prefix / (name + ".exe")) == 0x8664)
+    if sys.platform != "win32":
+        generated = command([project / "dsr", "--json", "installer", "generate", tool], "mapped-unix-generate")
+        check("Unix mapped Go family generates", generated.returncode == 0)
+        local_config = root / "mapped-unix.gitconfig"
+        required(["git", "config", "--file", local_config, "url." + upstream.as_uri() + ".insteadOf",
+                  "https://github.com/fixture/" + tool + ".git"], "mapped-local-transport")
+        destination = root / "mapped-unix-bin"
+        unix = command(["bash", root / "generated" / tool / "install.sh", "--from-source", "--version", "v1.2.3",
+                        "--dir", destination, "--yes", "--no-skills", "--json"], "mapped-unix-source",
+                       extra={"GIT_CONFIG_GLOBAL": str(local_config), "GIT_CONFIG_NOSYSTEM": "1"})
+        check("Unix installer builds mapped family from the same tag", unix.returncode == 0, unix.stderr.decode(errors="replace"))
+        if unix.returncode == 0:
+            for name, expected in (("app", "primary-v1"), ("helper", "arm-helper-v1")):
+                check("Unix " + name + " runs the requested provider", required([destination / name], "mapped-run-" + name) == expected)
+
+    # The source-specific primary overrides the native primary selection.
+    # Mapping the companion outside source_subdir must never fall back to the
+    # valid but different cmd/helper package in the selected project.
+    config(tool, **(recipe | {"source_entry": "cmd/helper", "main_package": "./missing"}))
+    _, selected, _ = generate(tool, "mapped-primary-override")
+    override, receipt, _ = invoke("mapped-explicit", selected_runtime=selected)
+    check("explicit primary entry wins over the native main package", override.returncode == 0 and
+          receipt["source"]["source_entries"][0]["entry"] == "cmd/helper", override.stderr.decode(errors="replace"))
+    config(tool, **(recipe | {"workspace_binary_packages": {"helper": "./outside"}}))
+    _, selected, _ = generate(tool, "mapped-outside-generate")
+    before = {p.name: digest(p) for p in prefix.glob("*.exe")}
+    refused, _, scope = invoke("mapped-outside", selected_runtime=selected, parameters={"Prefix": str(prefix)})
+    check("out-of-scope provider cannot replace the installed family", refused.returncode == 4 and
+          before and before == {p.name: digest(p) for p in prefix.glob("*.exe")} and
+          not any(row["arguments"][0] == "build" for row in calls(scope)))
+
+
+if options.go_packages_only or options.go_only:
+    test_go_packages()
+if options.go_packages_only:
+    print(f"Mapped Go installer packages: {passed} passed, {failed} failed", flush=True)
+    raise SystemExit(1 if failed else 0)
 
 
 if options.go_tags_only:

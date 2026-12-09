@@ -20,11 +20,27 @@ function Test-DsrSourceRelativePath {
 
 function Assert-DsrSourcePolicy {
     param($Source)
-    Assert-DsrFields $Source @('language', 'subdir') @('entry', 'package', 'features', 'no_default_features', 'go_tags')
+    Assert-DsrFields $Source @('language', 'subdir') @('entry', 'package', 'features', 'no_default_features', 'go_tags', 'go_packages')
     if (-not (Test-DsrSourceRelativePath $Source.subdir -Root)) { Stop-DsrInstall 'Invalid embedded Windows source directory' }
     if ($Source.language -cin @('go', 'bun', 'typescript')) {
         if ($Source.language -ceq 'go') {
-            Assert-DsrFields $Source @('language', 'subdir', 'entry') @('go_tags')
+            Assert-DsrFields $Source @('language', 'subdir', 'entry') @('go_tags', 'go_packages')
+            if ($Source.Contains('go_packages')) {
+                $settings = $Source.go_packages
+                Assert-DsrFields $settings @('main', 'packages')
+                if ($settings.packages -isnot [Collections.IDictionary]) { Stop-DsrInstall 'Invalid Go package map' 4 }
+                foreach ($name in $settings.packages.psbase.Keys) {
+                    if (-not (Test-DsrName $name)) { Stop-DsrInstall 'Invalid Go package command name' 4 }
+                }
+                $paths = @($settings.packages.psbase.Values)
+                if ($null -ne $settings.main) { $paths += $settings.main }
+                foreach ($path in $paths) {
+                    if ($path -isnot [string] -or $path.Contains('...') -or ($path -cne '.' -and
+                        $path -cnotmatch '\A\./[A-Za-z0-9_][A-Za-z0-9._+\-]*(/[A-Za-z0-9_][A-Za-z0-9._+\-]*)*\z')) {
+                        Stop-DsrInstall 'Invalid literal Go package directory' 4
+                    }
+                }
+            }
             if ($Source.Contains('go_tags')) {
                 if ($Source.go_tags -isnot [array] -or $Source.go_tags.Count -gt 64) {
                     Stop-DsrInstall 'Go source tags must be an array of at most 64 literal names' 4
@@ -2112,6 +2128,20 @@ function Build-DsrSourceFamily {
             $entry = ''
             $isPrimary = $name.Equals($primary, [StringComparison]::OrdinalIgnoreCase)
             if ($isPrimary) { $entry = $Policy.source.entry }
+            if (-not $entry -and $Policy.source.Contains('go_packages')) {
+                $key = $name.Substring(0, $name.Length - 4)
+                $mapped = $Policy.source.go_packages.packages[$key]
+                if (-not $mapped -and $isPrimary) { $mapped = $Policy.source.go_packages.main }
+                if ($mapped) {
+                    $entry = if ($mapped -ceq '.') { '.' } else { $mapped.Substring(2) }
+                    $subdir = $Policy.source.subdir
+                    if ($subdir -cne '.') {
+                        if ($entry -ceq $subdir) { $entry = '.' }
+                        elseif ($entry.StartsWith($subdir + '/', [StringComparison]::Ordinal)) { $entry = $entry.Substring($subdir.Length + 1) }
+                        else { Stop-DsrInstall ('Go package is outside source_subdir: ' + $mapped) 4 }
+                    }
+                }
+            }
             if (-not $entry) {
                 $entry = 'cmd/' + $name.Substring(0, $name.Length - 4)
                 $candidate = Get-DsrPlainPath ([IO.Path]::Combine($buildRoot, $entry))

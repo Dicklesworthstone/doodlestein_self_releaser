@@ -133,6 +133,7 @@ SOURCE_PACKAGE='__SOURCE_PACKAGE__'
 SOURCE_CARGO_FEATURES=(__SOURCE_CARGO_FEATURES__)
 SOURCE_CARGO_NO_DEFAULT_FEATURES=__SOURCE_CARGO_NO_DEFAULT_FEATURES__
 SOURCE_GO_TAGS=(__SOURCE_GO_TAGS__)
+SOURCE_GO_PACKAGES_B64='__SOURCE_GO_PACKAGES_B64__'
 
 __SOURCE_BUILD_ENGINE__
 
@@ -3039,6 +3040,11 @@ _install_from_source() {
     for feature in ${SOURCE_CARGO_FEATURES[@]+"${SOURCE_CARGO_FEATURES[@]}"}; do args+=(--feature "$feature"); done
     $SOURCE_CARGO_NO_DEFAULT_FEATURES && args+=(--no-default-features)
     for tag in ${SOURCE_GO_TAGS[@]+"${SOURCE_GO_TAGS[@]}"}; do args+=(--go-tag "$tag"); done
+    if [[ -n "$SOURCE_GO_PACKAGES_B64" ]]; then
+        local go_packages
+        go_packages=$(jq -ncer --arg data "$SOURCE_GO_PACKAGES_B64" '$data | @base64d | fromjson') || return 4
+        args+=(--go-packages "$go_packages")
+    fi
     if ((${#SOURCE_GO_TAGS[@]})); then
         expected_go_tags=$(printf '%s\n' "${SOURCE_GO_TAGS[@]}" | jq -Rsc 'split("\n")[:-1]') || return 6
     fi
@@ -3986,6 +3992,26 @@ _install_gen_cargo_selection() {
 # One explicit, typed Go selection drives both generated runtimes. In
 # particular, an empty configured array still requires an explicit Go recipe;
 # otherwise a misspelled or omitted language could silently discard policy.
+_install_gen_go_packages() (
+    local file="$1" tool="$2" language="$3" document
+    [[ "$language" == go ]] || { printf 'null\n'; return 0; }
+    if ! command -v yq >/dev/null || ! command -v jq >/dev/null; then
+        _install_gen_identities "$file" "$tool" >/dev/null || return $?
+        if grep -Eq '^[[:space:]]*(main_package|workspace_binary_packages):' "$file"; then
+            log_error 'yq and jq are required to validate Go source package selection'
+            return 3
+        fi
+        printf 'null\n'; return 0
+    fi
+    # shellcheck source=SCRIPTDIR/config.sh
+    source "$_IG_SCRIPT_DIR/config.sh" || return 3
+    document=$(_config_read_single_mapping_json "$file") || return 4
+    if ! jq -e 'has("main_package") or has("workspace_binary_packages")' <<< "$document" >/dev/null; then
+        printf 'null\n'; return 0
+    fi
+    _config_generated_go_packages_json "$tool" selected <<< "$document" | jq -ce '{main,packages}'
+)
+
 _install_gen_go_tags() {
     local file="$1" language="$2" selection
     if ! command -v yq >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
@@ -4447,6 +4473,7 @@ install_gen_create() {
     local contract_model strict_release_contract=false contract_asset_cases=''
     local source_subdir source_entry source_package source_engine toolchain_engine field value output_observation
     local cargo_selection source_cargo_features source_cargo_no_default_features go_tags source_go_tags
+    local go_packages source_go_packages=''
 
     local identities
     identities=$(_install_gen_identities "$config_file" "$tool_name") || return $?
@@ -4455,6 +4482,10 @@ install_gen_create() {
     language=$(_install_gen_yaml_get "$config_file" "language" "go")
     cargo_selection=$(_install_gen_cargo_selection "$config_file" "$language") || return $?
     go_tags=$(_install_gen_go_tags "$config_file" "$language") || return $?
+    go_packages=$(_install_gen_go_packages "$config_file" "$tool_name" "$language") || return $?
+    if [[ "$go_packages" != null ]]; then
+        source_go_packages=$(jq -er '@base64' <<< "$go_packages") || return 4
+    fi
     if command -v jq >/dev/null 2>&1; then
         source_cargo_features=$(jq -r '.features[] | @sh' <<< "$cargo_selection") || return 4
         source_cargo_no_default_features=$(jq -r '.no_default_features' <<< "$cargo_selection") || return 4
@@ -4719,6 +4750,7 @@ install_gen_create() {
     template="${template//__HELP_TEXT__/"$help_text"}"
 
     # Replace placeholders
+    template="${template//__SOURCE_GO_PACKAGES_B64__/"$source_go_packages"}"
     template="${template//__TOOL_NAME__/$tool_name}"
     template="${template//__REPO__/$repo}"
     template="${template//__BINARY_NAME__/$binary_name}"
@@ -4810,7 +4842,7 @@ install_gen_create() {
 _install_gen_windows_policy() (
     local config_file="$1" requested="$2" identities tool repo binary config_dir config_tool
     local document targets platform triple format archive_formats local_path key contract_model
-    local names dll_map dlls row plan name source_policy cargo_selection go_tags policy='{}' version_marker='0.0.0-DSRINSTALLERVERSION'
+    local names dll_map dlls row plan name source_policy cargo_selection go_tags go_packages policy='{}' version_marker='0.0.0-DSRINSTALLERVERSION'
     command -v yq >/dev/null && command -v jq >/dev/null || {
         log_error 'yq and jq are required to generate a PowerShell installer'; return 3;
     }
@@ -4828,7 +4860,8 @@ _install_gen_windows_policy() (
     document=$(_config_read_single_mapping_json "$config_file") || return 4
     cargo_selection=$(_install_gen_cargo_selection "$config_file" "$(jq -r '.language // ""' <<< "$document")") || return $?
     go_tags=$(_install_gen_go_tags "$config_file" "$(jq -r '.language // ""' <<< "$document")") || return $?
-    source_policy=$(jq -c --argjson cargo "$cargo_selection" --argjson go_tags "$go_tags" '
+    go_packages=$(_install_gen_go_packages "$config_file" "$tool" "$(jq -r '.language // ""' <<< "$document")") || return $?
+    source_policy=$(jq -c --argjson cargo "$cargo_selection" --argjson go_tags "$go_tags" --argjson go_packages "$go_packages" '
         def source_path:
             type == "string" and length > 0 and length <= 1024 and
             (. == "." or (split("/") | length <= 64 and all(.[];
@@ -4840,7 +4873,8 @@ _install_gen_windows_policy() (
             {language:.language, subdir:(.source_subdir // "."), entry:(.source_entry // "")} as $source |
             if ($source.subdir | source_path) and ($source.entry | type == "string" and (. == "" or source_path)) and
                 ((.source_package // "") == "")
-            then $source + (if .language == "go" then {go_tags:$go_tags} else {} end)
+            then $source + (if .language == "go" then {go_tags:$go_tags} else {} end) +
+                (if $go_packages == null then {} else {go_packages:$go_packages} end)
             else error("invalid Windows Go/Bun source selection") end
         elif .language == "rust" then
             {language:"rust", subdir:(.source_subdir // "."), package:(.source_package // "")} as $source |

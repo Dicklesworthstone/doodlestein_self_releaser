@@ -77,6 +77,7 @@ SOURCE_PACKAGE=''
 SOURCE_CARGO_FEATURES=()
 SOURCE_CARGO_NO_DEFAULT_FEATURES=false
 SOURCE_GO_TAGS=()
+SOURCE_GO_PACKAGES_B64=''
 
 #!/usr/bin/env bash
 # toolchain_detect.sh - Toolchain detection and installation for dsr installers
@@ -2568,6 +2569,12 @@ _isb_prepare_toolchain() {
 _isb_source_entries() (
     local language="$1" tree="$2" binary="$3" entry="$4"
     shift 4
+    local settings='' subdir=. mapped
+    if [[ ${1:-} == --go-packages ]]; then
+        [[ "$language" == go && $# -ge 3 ]] || return 4
+        settings=$2; subdir=$3; shift 3
+        _isb_relative_path "$subdir" || return 4
+    fi
     local name source_name selected primary windows=false
     local -a entries=()
     case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) windows=true ;; esac
@@ -2582,6 +2589,23 @@ _isb_source_entries() (
         $windows && source_name="${source_name%.exe}"
         selected=''
         $primary && selected="$entry"
+        if [[ -n "$settings" && -z "$selected" ]]; then
+            mapped=$(jq -er --arg name "$source_name" --argjson primary "$primary" '
+                .packages[$name] // (if $primary then .main else null end) // ""
+                | select(type == "string")' <<< "$settings") || return 4
+            if [[ -n "$mapped" ]]; then
+                [[ "$mapped" == . || "$mapped" == ./* ]] || return 4
+                selected="${mapped#./}"
+                _isb_relative_path "$selected" && [[ "$selected" != *...* ]] || return 4
+                if [[ "$subdir" != . ]]; then
+                    case "$selected" in
+                        "$subdir") selected=. ;;
+                        "$subdir/"*) selected="${selected#"$subdir"/}" ;;
+                        *) _isb_log "Go package $mapped is outside source_subdir $subdir"; return 4 ;;
+                    esac
+                fi
+            fi
+        fi
         if [[ -z "$selected" ]]; then
             case "$language" in
                 bash) selected="$source_name" ;;
@@ -3403,6 +3427,7 @@ _isb_compile() (
     shift 7
     local -a binaries=() targets=() entries=() features=() go_tags=() go_options=()
     local no_default_features=false cargo_selection=false go_selection=false feature go_tag_list
+    local go_packages='' go_subdir=.
     while (($#)); do
         case "$1" in
             --feature)
@@ -3413,6 +3438,9 @@ _isb_compile() (
             --go-tag)
                 [[ $# -ge 2 ]] || return 4
                 go_tags+=("$2"); go_selection=true; shift 2 ;;
+            --go-packages)
+                [[ $# -ge 3 && -n "$2" ]] || return 4
+                go_packages=$2; go_subdir=$3; go_selection=true; shift 3 ;;
             -*) return 4 ;;
             *) binaries+=("$1"); shift ;;
         esac
@@ -3629,7 +3657,7 @@ _isb_compile() (
             fi
             ;;
         go)
-            resolved_entries=$(_isb_source_entries "$language" "$tree" "$binary" "$entry" "${binaries[@]}") || return $?
+            resolved_entries=$(_isb_source_entries go "$tree" "$binary" "$entry" --go-packages "$go_packages" "$go_subdir" "${binaries[@]}") || return $?
             while IFS= read -r selected_entry; do entries+=("$selected_entry"); done <<< "$resolved_entries"
             export GOENV=off GOWORK=off GOTOOLCHAIN=local GOFLAGS='' GO111MODULE=on GOTELEMETRY=off
             local go_requirements
@@ -3677,6 +3705,7 @@ _isb_compile() (
                     status=$?; [[ $status == 5 ]] && return 5; return 6;
                 }
                 targets+=("$target")
+                jq -nc --arg name "$name" --arg entry "${entries[$index]}" '{name:$name,entry:$entry}' >> "$output/go-entries.jsonl" || return 1
             done
             ;;
         bun|typescript)
@@ -3735,14 +3764,14 @@ install_source_build() (
     unset GIT_NAMESPACE GIT_REPLACE_REF_BASE GIT_TEMPLATE_DIR
     local allow=false subdir=. entry='' package='' limit=3600 _ISB_INSTALL_TOOLCHAIN=false
     local no_default_features=false cargo_selection=false cargo_features_json='[]' feature
-    local go_selection=false go_tags_json='[]' tag
+    local go_selection=false go_tags_json='[]' go_packages='' tag
     local -a binaries=() features=() cargo_options=() go_tags=() go_options=()
     while (($#)); do
         case "$1" in
             --allow-build) allow=true; shift ;;
             --install-toolchain) _ISB_INSTALL_TOOLCHAIN=true; shift ;;
             --no-default-features) no_default_features=true; cargo_selection=true; shift ;;
-            --subdir|--entry|--package|--timeout|--bin|--feature|--go-tag)
+            --subdir|--entry|--package|--timeout|--bin|--feature|--go-tag|--go-packages)
                 [[ $# -ge 2 && -n "$2" ]] || return 4
                 case "$1" in
                     --subdir) subdir="$2" ;;
@@ -3752,6 +3781,7 @@ install_source_build() (
                     --bin) binaries+=("$2") ;;
                     --feature) features+=("$2"); cargo_selection=true ;;
                     --go-tag) go_tags+=("$2"); go_selection=true ;;
+                    --go-packages) go_packages=$2; go_selection=true ;;
                 esac
                 shift 2 ;;
             *) return 4 ;;
@@ -3789,6 +3819,7 @@ install_source_build() (
     for feature in ${features[@]+"${features[@]}"}; do cargo_options+=(--feature "$feature"); done
     $no_default_features && cargo_options+=(--no-default-features)
     for tag in ${go_tags[@]+"${go_tags[@]}"}; do go_options+=(--go-tag "$tag"); done
+    [[ -z "$go_packages" ]] || go_options+=(--go-packages "$go_packages" "$subdir")
     ((${#binaries[@]})) || binaries=("$binary")
     local -A binary_keys=()
     local -a binary_names=()
@@ -3898,7 +3929,8 @@ install_source_build() (
     payload="$primary_payload"; sha="$primary_sha"; size="$primary_size"
     binaries_json=$(printf '%s\n' "${binary_receipts[@]}" | jq -sc '.') || return 1
     local toolchain_receipt=null go_context_file=/dev/null bun_context_file=/dev/null rch_context_file=/dev/null
-    local bash_entries_file=/dev/null
+    local bash_entries_file=/dev/null go_entries_file=/dev/null
+    [[ "$language" != go ]] || go_entries_file="$output/go-entries.jsonl"
     [[ "$language" != bash ]] || bash_entries_file="$output/bash-entries.jsonl"
     if [[ -f "$output/toolchain/receipt.json" ]]; then
         toolchain_receipt=$(jq -ce 'del(.root,.bin_dir)' "$output/toolchain/receipt.json") || return 7
@@ -3923,6 +3955,7 @@ install_source_build() (
         --argjson toolchain "$toolchain_receipt" \
         --slurpfile go_context "$go_context_file" \
         --slurpfile bash_entries "$bash_entries_file" \
+        --slurpfile go_entries "$go_entries_file" \
         --slurpfile bun_context "$bun_context_file" \
         --slurpfile rch_context "$rch_context_file" \
         --arg compiler "$(cat "$output/compiler.log")" \
@@ -3933,7 +3966,7 @@ install_source_build() (
           binaries:$binaries,signed_release:false} +
           (if $language == "rust" then {cargo_features:$cargo_features,
             cargo_no_default_features:$cargo_no_default_features} else {} end) +
-          (if $language == "go" then {go_tags:$go_tags} else {} end) +
+          (if $language == "go" then {go_tags:$go_tags,source_entries:$go_entries} else {} end) +
           (if $language == "bash" then {source_entries:$bash_entries} else {} end) +
           (if $toolchain == null then {} else {toolchain:$toolchain} end) +
           (if $go_context[0].go_workspace == null then {} else {go_workspace:$go_context[0].go_workspace} end) +
@@ -6849,6 +6882,11 @@ _install_from_source() {
     for feature in ${SOURCE_CARGO_FEATURES[@]+"${SOURCE_CARGO_FEATURES[@]}"}; do args+=(--feature "$feature"); done
     $SOURCE_CARGO_NO_DEFAULT_FEATURES && args+=(--no-default-features)
     for tag in ${SOURCE_GO_TAGS[@]+"${SOURCE_GO_TAGS[@]}"}; do args+=(--go-tag "$tag"); done
+    if [[ -n "$SOURCE_GO_PACKAGES_B64" ]]; then
+        local go_packages
+        go_packages=$(jq -ncer --arg data "$SOURCE_GO_PACKAGES_B64" '$data | @base64d | fromjson') || return 4
+        args+=(--go-packages "$go_packages")
+    fi
     if ((${#SOURCE_GO_TAGS[@]})); then
         expected_go_tags=$(printf '%s\n' "${SOURCE_GO_TAGS[@]}" | jq -Rsc 'split("\n")[:-1]') || return 6
     fi

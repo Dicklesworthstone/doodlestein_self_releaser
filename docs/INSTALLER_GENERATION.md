@@ -1068,9 +1068,18 @@ source_entry: entry/main
 
 For this Go configuration, the primary comes from `project/entry/main`, while
 the companions come from `project/cmd/app-helper` and `project/cmd/app-worker`.
-Without `source_entry`, the primary uses `cmd/app` when that path exists and
-otherwise the module root. Each companion requires its own `cmd/<name>`
-directory; it never falls back to the primary's package. DSR resolves all
+Both Bash and PowerShell source installers honor the Go release recipe's
+`workspace_binary_packages` and `main_package`. For the primary command,
+`source_entry` takes precedence over its package mapping, followed by
+`main_package`. A companion uses its package mapping when present. Go package
+paths such as `./project/services/worker` start at the checkout root and must
+lie within the selected `source_subdir`. Windows mapping keys omit the
+`.exe` suffix.
+
+With no declared provider, the primary uses `cmd/app` when that path exists
+and otherwise the module root. A companion defaults to `cmd/<name>`. The
+source receipt records the package directory used for each executable.
+DSR resolves all
 selected paths and requires every selected Go package to be `main` before the
 first build. It preserves the existing readonly/vendor dependency policy and
 builds for the installing machine, regardless of inherited `GOOS`, `GOARCH`,

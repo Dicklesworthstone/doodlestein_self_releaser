@@ -189,7 +189,7 @@ function Get-DsrInstallPolicy {
             Stop-DsrInstall ('Unsupported configured Windows platform: ' + $platform)
         }
         $selection = $policy.platforms[$platform]
-        Assert-DsrFields $selection @('name', 'format', 'binaries', 'target_triple')
+        Assert-DsrFields $selection @('name', 'format', 'binaries', 'target_triple') @('runtime_dlls')
         if ($selection.name -isnot [string] -or
             -not (Test-DsrWindowsName $selection.name.Replace('${version}', '1.2.3')) -or
             $selection.format -cnotin @('zip', 'tar.gz', 'tar.xz', 'none') -or
@@ -206,6 +206,18 @@ function Get-DsrInstallPolicy {
             if (-not (Test-DsrWindowsName $name) -or $name.Length -gt 200 -or
                 -not $name.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase) -or
                 -not $names.Add($name)) { Stop-DsrInstall 'Invalid or colliding Windows executable family' }
+        }
+        if ($selection.Contains('runtime_dlls')) {
+            if ($selection.runtime_dlls -isnot [array] -or $selection.format -ceq 'none' -or
+                $selection.runtime_dlls.Count + $selection.binaries.Count -gt 64) {
+                Stop-DsrInstall 'Runtime DLLs require an archive with at most 64 selected files'
+            }
+            foreach ($name in $selection.runtime_dlls) {
+                if (-not (Test-DsrWindowsName $name) -or $name.Length -gt 200 -or
+                    -not $name.EndsWith('.dll', [StringComparison]::OrdinalIgnoreCase) -or -not $names.Add($name)) {
+                    Stop-DsrInstall 'Invalid or colliding Windows runtime DLL name'
+                }
+            }
         }
         $primary = $policy.binary_name
         if (-not $primary.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) { $primary += '.exe' }
@@ -810,7 +822,7 @@ function Assert-DsrSignature {
 }
 
 function Assert-DsrPeMachine {
-    param([string]$Path, [string]$Platform)
+    param([string]$Path, [string]$Platform, [switch]$Dll)
     $expected = @{ 'windows/amd64' = 0x8664; 'windows/arm64' = 0xaa64; 'windows/386' = 0x014c }[$Platform]
     $stream = Open-DsrReadFile $Path
     $reader = [IO.BinaryReader]::new($stream)
@@ -829,7 +841,7 @@ function Assert-DsrPeMachine {
         $magic = $reader.ReadUInt16()
         $expectedMagic = if ($Platform -ceq 'windows/386') { 0x10b } else { 0x20b }
         if ($optionalSize -lt 2 -or $offset + 24 + $optionalSize -gt $stream.Length -or
-            ($characteristics -band 2) -eq 0 -or ($characteristics -band 0x2000) -ne 0 -or $magic -ne $expectedMagic) {
+            ($characteristics -band 2) -eq 0 -or ([bool]($characteristics -band 0x2000) -ne [bool]$Dll) -or $magic -ne $expectedMagic) {
             Stop-DsrInstall 'Invalid executable PE image or incompatible optional header' 7
         }
     } finally { $reader.Dispose(); $stream.Dispose() }
@@ -1094,8 +1106,15 @@ public sealed class DsrWindowsXzReadStream : Stream {
     return [DsrWindowsXzReadStream]::new($command.Source, $Stream, $script:DsrXzTimeoutSeconds)
 }
 
+function Get-DsrReleaseFileNames {
+    param($Selection)
+    $Selection.binaries
+    if ($Selection.Contains('runtime_dlls')) { $Selection.runtime_dlls }
+}
+
 function Expand-DsrTarPayload {
     param([string]$Payload, $Selection, [string]$Destination)
+    $members = @(Get-DsrReleaseFileNames $Selection)
     $stream = Open-DsrReadFile $Payload
     $decoded = $null; $bounded = $null; $archive = $null
     try {
@@ -1143,7 +1162,7 @@ function Expand-DsrTarPayload {
                 Stop-DsrInstall 'TAR expanded size exceeds admission limits' 7
             }
             if ($directory) { continue }
-            foreach ($binary in $Selection.binaries) {
+            foreach ($binary in $members) {
                 if (-not $parts[-1].Equals($binary, [StringComparison]::OrdinalIgnoreCase)) { continue }
                 if (-not $selected.Add($binary) -or $entry.Length -eq 0 -or $null -eq $entry.DataStream) {
                     Stop-DsrInstall 'Missing or ambiguous executable TAR member' 7
@@ -1181,7 +1200,7 @@ function Expand-DsrTarPayload {
                 }
             } finally { $footer.Dispose() }
         }
-        if ($selected.Count -ne $Selection.binaries.Count) { Stop-DsrInstall 'TAR does not contain every selected executable' 7 }
+        if ($selected.Count -ne $members.Count) { Stop-DsrInstall 'TAR does not contain every selected executable' 7 }
     } finally {
         if ($null -ne $archive) { $archive.Dispose() }
         if ($null -ne $bounded) { $bounded.Dispose() }
@@ -1192,9 +1211,10 @@ function Expand-DsrTarPayload {
 
 function Expand-DsrPayload {
     param([string]$Payload, $Selection, [string]$Platform, [string]$Destination)
+    $members = @(Get-DsrReleaseFileNames $Selection)
     $null = New-DsrPrivateDirectory $Destination
     if ($Selection.format -ceq 'none') {
-        Copy-DsrNewFile $Payload ([IO.Path]::Combine($Destination, $Selection.binaries[0]))
+        Copy-DsrNewFile $Payload ([IO.Path]::Combine($Destination, $members[0]))
     } elseif ($Selection.format -cin @('tar.gz', 'tar.xz')) {
         Expand-DsrTarPayload $Payload $Selection $Destination
     } else {
@@ -1223,7 +1243,7 @@ function Expand-DsrPayload {
                     Stop-DsrInstall 'ZIP expanded size exceeds admission limits' 7
                 }
                 if (-not $directory) {
-                    foreach ($binary in $Selection.binaries) {
+                    foreach ($binary in $members) {
                         if ($parts[-1].Equals($binary, [StringComparison]::OrdinalIgnoreCase)) {
                             if ($selected.ContainsKey($binary) -or $entry.Length -eq 0) { Stop-DsrInstall 'Missing or ambiguous executable ZIP member' 7 }
                             $selected[$binary] = $entry
@@ -1231,8 +1251,8 @@ function Expand-DsrPayload {
                     }
                 }
             }
-            if ($selected.Count -ne $Selection.binaries.Count) { Stop-DsrInstall 'ZIP does not contain every selected executable' 7 }
-            foreach ($binary in $Selection.binaries) {
+            if ($selected.Count -ne $members.Count) { Stop-DsrInstall 'ZIP does not contain every selected executable' 7 }
+            foreach ($binary in $members) {
                 $entry = $selected[$binary]
                 $incoming = $entry.Open()
                 try {
@@ -1255,7 +1275,9 @@ function Expand-DsrPayload {
             $stream.Dispose()
         }
     }
-    foreach ($binary in $Selection.binaries) { Assert-DsrPeMachine ([IO.Path]::Combine($Destination, $binary)) $Platform }
+    foreach ($binary in $members) {
+        Assert-DsrPeMachine ([IO.Path]::Combine($Destination, $binary)) $Platform -Dll:($binary.EndsWith('.dll', [StringComparison]::OrdinalIgnoreCase))
+    }
 }
 
 function Get-DsrCacheReceipt {
@@ -1317,11 +1339,27 @@ function Test-DsrSourceRelativePath {
 
 function Assert-DsrSourcePolicy {
     param($Source)
-    Assert-DsrFields $Source @('language', 'subdir') @('entry', 'package', 'features', 'no_default_features', 'go_tags')
+    Assert-DsrFields $Source @('language', 'subdir') @('entry', 'package', 'features', 'no_default_features', 'go_tags', 'go_packages')
     if (-not (Test-DsrSourceRelativePath $Source.subdir -Root)) { Stop-DsrInstall 'Invalid embedded Windows source directory' }
     if ($Source.language -cin @('go', 'bun', 'typescript')) {
         if ($Source.language -ceq 'go') {
-            Assert-DsrFields $Source @('language', 'subdir', 'entry') @('go_tags')
+            Assert-DsrFields $Source @('language', 'subdir', 'entry') @('go_tags', 'go_packages')
+            if ($Source.Contains('go_packages')) {
+                $settings = $Source.go_packages
+                Assert-DsrFields $settings @('main', 'packages')
+                if ($settings.packages -isnot [Collections.IDictionary]) { Stop-DsrInstall 'Invalid Go package map' 4 }
+                foreach ($name in $settings.packages.psbase.Keys) {
+                    if (-not (Test-DsrName $name)) { Stop-DsrInstall 'Invalid Go package command name' 4 }
+                }
+                $paths = @($settings.packages.psbase.Values)
+                if ($null -ne $settings.main) { $paths += $settings.main }
+                foreach ($path in $paths) {
+                    if ($path -isnot [string] -or $path.Contains('...') -or ($path -cne '.' -and
+                        $path -cnotmatch '\A\./[A-Za-z0-9_][A-Za-z0-9._+\-]*(/[A-Za-z0-9_][A-Za-z0-9._+\-]*)*\z')) {
+                        Stop-DsrInstall 'Invalid literal Go package directory' 4
+                    }
+                }
+            }
             if ($Source.Contains('go_tags')) {
                 if ($Source.go_tags -isnot [array] -or $Source.go_tags.Count -gt 64) {
                     Stop-DsrInstall 'Go source tags must be an array of at most 64 literal names' 4
@@ -2813,7 +2851,8 @@ function Invoke-DsrToolchainDownload {
         $official = $metadata -or ($uri.Host -ceq 'go.dev' -and -not $uri.Query -and
             $uri.AbsolutePath -cmatch '^/dl/go[1-9][0-9]*\.[0-9]+(?:\.[0-9]+)?\.windows-(amd64|arm64|386)\.zip$')
     } elseif ($Language -ceq 'bun') {
-        $metadata = $Url -ceq 'https://api.github.com/repos/oven-sh/bun/releases/latest'
+        $metadata = $Url -ceq 'https://api.github.com/repos/oven-sh/bun/releases/latest' -or
+            $Url -cmatch '^https://api\.github\.com/repos/oven-sh/bun/releases\?per_page=100&page=([1-9]|10)$'
         $official = $metadata -or ($uri.Host -ceq 'github.com' -and -not $uri.Query -and
             $uri.AbsolutePath -cmatch '^/oven-sh/bun/releases/download/bun-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)/(SHASUMS256\.txt|bun-windows-(x64(?:-baseline)?|aarch64)\.zip)$')
     } elseif ($Language -ceq 'rust') {
@@ -3102,6 +3141,127 @@ function Test-DsrBunEngineRange {
     return $true
 }
 
+function Get-DsrBunRangeEndpoint {
+    param([string]$Value)
+    $components = [int[]]@(0, 0, 0)
+    $specified = 0
+    foreach ($part in $Value.Split('.')) {
+        if ($part -cin @('x', 'X', '*')) { break }
+        $components[$specified] = [int]$part
+        $specified++
+    }
+    $lower = [version]::new($components[0], $components[1], $components[2])
+    $upper = if ($specified -eq 1) { [version]::new($components[0] + 1, 0, 0) }
+        elseif ($specified -eq 2) { [version]::new($components[0], $components[1] + 1, 0) }
+        else { $null }
+    return @{ lower = $lower; upper = $upper; specified = $specified }
+}
+
+function Test-DsrBunVersionRange {
+    param([string]$Version, [string]$Range)
+    if (-not (Test-DsrBunReleaseVersion $Version) -or -not (Test-DsrBunEngineRange $Range)) {
+        Stop-DsrInstall 'Invalid released Bun version or stable numeric engine range' 4
+    }
+    if (-not $Range) { return $true }
+    $candidate = [version]$Version
+    # This bounded stable-version matcher can select a compiler before Bun
+    # exists. The downloaded compiler still checks its own semver predicate
+    # before any project dependencies or source are executed.
+    foreach ($clause in ($Range.Trim() -split '\s*\|\|\s*')) {
+        if ($clause.Contains(' - ', [StringComparison]::Ordinal)) {
+            $bounds = $clause -split ' - '
+            $minimum = Get-DsrBunRangeEndpoint $bounds[0]
+            $maximum = Get-DsrBunRangeEndpoint $bounds[1]
+            if ($candidate -ge $minimum.lower -and
+                (($maximum.specified -eq 3 -and $candidate -le $maximum.lower) -or
+                 ($maximum.specified -lt 3 -and $candidate -lt $maximum.upper))) { return $true }
+            continue
+        }
+        $satisfied = $true
+        foreach ($term in ($clause -split ' +')) {
+            $selection = [regex]::Match($term, '^(<=|>=|<|>|=|~|\^)?(.*)$')
+            $operator = $selection.Groups[1].Value
+            $endpoint = Get-DsrBunRangeEndpoint $selection.Groups[2].Value
+            $count = $endpoint.specified
+            $lower = $endpoint.lower
+            $upper = $endpoint.upper
+            $matchesTerm = switch ($operator) {
+                '<' { $count -gt 0 -and $candidate -lt $lower }
+                '>' { if ($count -eq 3) { $candidate -gt $lower } else { $count -gt 0 -and $candidate -ge $upper } }
+                '<=' { if ($count -eq 3) { $candidate -le $lower } else { $count -eq 0 -or $candidate -lt $upper } }
+                '>=' { $count -eq 0 -or $candidate -ge $lower }
+                '~' {
+                    if ($count -eq 0) { $true } else {
+                        if ($count -gt 1) { $upper = [version]::new($lower.Major, $lower.Minor + 1, 0) }
+                        $candidate -ge $lower -and $candidate -lt $upper
+                    }
+                }
+                '^' {
+                    if ($count -eq 0) { $true } else {
+                        $upper = if ($lower.Major -gt 0 -or $count -eq 1) { [version]::new($lower.Major + 1, 0, 0) }
+                            elseif ($lower.Minor -gt 0 -or $count -eq 2) { [version]::new(0, $lower.Minor + 1, 0) }
+                            else { [version]::new(0, 0, $lower.Build + 1) }
+                        $candidate -ge $lower -and $candidate -lt $upper
+                    }
+                }
+                default {
+                    if ($count -eq 3) { $candidate -eq $lower }
+                    else { $count -eq 0 -or ($candidate -ge $lower -and $candidate -lt $upper) }
+                }
+            }
+            if (-not $matchesTerm) { $satisfied = $false; break }
+        }
+        if ($satisfied) { return $true }
+    }
+    return $false
+}
+
+function Select-DsrBunCompatibleRelease {
+    param([string]$Engine, [string]$Directory, [int]$Timeout)
+    if (-not $Engine -or -not (Test-DsrBunEngineRange $Engine)) {
+        Stop-DsrInstall 'Compatible Bun selection requires a stable numeric engines.bun range' 4
+    }
+    $versions = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $selected = ''
+    $selectedVersion = $null
+    for ($page = 1; $page -le 10; $page++) {
+        $metadata = [IO.Path]::Combine($Directory, ('bun-releases-' + $page + '.json'))
+        $url = 'https://api.github.com/repos/oven-sh/bun/releases?per_page=100&page=' + $page
+        Invoke-DsrToolchainDownload 'bun' $url $metadata 8388608 $Timeout
+        $releases = ConvertFrom-DsrJson (Read-DsrTextFile $metadata)
+        if ($releases -isnot [array] -or $releases.Count -gt 100) {
+            Stop-DsrInstall 'Official Bun releases must be a bounded release inventory' 7
+        }
+        foreach ($release in $releases) {
+            if ($release -isnot [Collections.IDictionary] -or -not $release.Contains('tag_name') -or
+                $release.tag_name -isnot [string] -or $release.tag_name.Length -lt 1 -or $release.tag_name.Length -gt 256 -or
+                $release.tag_name -match '[\x00-\x1f\x7f]' -or
+                -not $release.Contains('draft') -or $release.draft -isnot [bool] -or
+                -not $release.Contains('prerelease') -or $release.prerelease -isnot [bool]) {
+                Stop-DsrInstall 'Malformed official Bun release metadata' 7
+            }
+            if ($release.draft -or $release.prerelease -or
+                -not $release.tag_name.StartsWith('bun-v', [StringComparison]::Ordinal)) { continue }
+            $version = $release.tag_name.Substring(5)
+            if (-not (Test-DsrBunReleaseVersion $version)) { continue }
+            if (-not $versions.Add($version)) { Stop-DsrInstall 'Duplicate official Bun release version' 7 }
+            $numeric = [version]$version
+            if ((Test-DsrBunVersionRange $version $Engine) -and
+                ($null -eq $selectedVersion -or $numeric -gt $selectedVersion)) {
+                $selected = $version
+                $selectedVersion = $numeric
+            }
+        }
+        # GitHub orders releases by creation, not numeric compiler version.
+        # Finish the bounded inventory before accepting its greatest match.
+        if ($releases.Count -lt 100) {
+            if (-not $selected) { Stop-DsrInstall 'No published stable Bun release satisfies engines.bun; commit a compatible packageManager bun@X.Y.Z pin' 7 }
+            return $selected
+        }
+    }
+    Stop-DsrInstall 'Bun release inventory did not finish within 10 pages; commit an exact compatible packageManager bun@X.Y.Z pin' 7
+}
+
 function Get-DsrBunBootstrapRequirement {
     param([string]$Source, [string]$DependencyRoot, [string[]]$Files)
     $manifest = Get-DsrPlainPath ([IO.Path]::Combine($DependencyRoot, 'package.json')) -File
@@ -3195,7 +3355,9 @@ function Select-DsrBunSourceCompiler {
     }
     $private = New-DsrPrivateDirectory ([IO.Path]::Combine($Work, 'toolchain'))
     $version = $Requirement.requested_version
-    if (-not $version) {
+    if (-not $version -and $Requirement.engine) {
+        $version = Select-DsrBunCompatibleRelease $Requirement.engine $private $Timeout
+    } elseif (-not $version) {
         $metadata = [IO.Path]::Combine($private, 'bun-release.json')
         Invoke-DsrToolchainDownload 'bun' 'https://api.github.com/repos/oven-sh/bun/releases/latest' $metadata 8388608 $Timeout
         $release = ConvertFrom-DsrJson (Read-DsrTextFile $metadata)
@@ -3285,6 +3447,20 @@ function Build-DsrSourceFamily {
             $entry = ''
             $isPrimary = $name.Equals($primary, [StringComparison]::OrdinalIgnoreCase)
             if ($isPrimary) { $entry = $Policy.source.entry }
+            if (-not $entry -and $Policy.source.Contains('go_packages')) {
+                $key = $name.Substring(0, $name.Length - 4)
+                $mapped = $Policy.source.go_packages.packages[$key]
+                if (-not $mapped -and $isPrimary) { $mapped = $Policy.source.go_packages.main }
+                if ($mapped) {
+                    $entry = if ($mapped -ceq '.') { '.' } else { $mapped.Substring(2) }
+                    $subdir = $Policy.source.subdir
+                    if ($subdir -cne '.') {
+                        if ($entry -ceq $subdir) { $entry = '.' }
+                        elseif ($entry.StartsWith($subdir + '/', [StringComparison]::Ordinal)) { $entry = $entry.Substring($subdir.Length + 1) }
+                        else { Stop-DsrInstall ('Go package is outside source_subdir: ' + $mapped) 4 }
+                    }
+                }
+            }
             if (-not $entry) {
                 $entry = 'cmd/' + $name.Substring(0, $name.Length - 4)
                 $candidate = Get-DsrPlainPath ([IO.Path]::Combine($buildRoot, $entry))
@@ -3471,8 +3647,8 @@ function Get-DsrInstallTransaction {
         foreach ($row in $journal.binaries) {
             Assert-DsrFields $row @('name', 'previous', 'installed')
             if (-not (Test-DsrWindowsName $row.name) -or $row.name.Length -gt 200 -or
-                -not $row.name.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase) -or -not $names.Add($row.name)) {
-                Stop-DsrInstall 'Invalid or colliding interrupted-installation executable names' 7
+                $row.name -inotmatch '\.(?:exe|dll)\z' -or -not $names.Add($row.name)) {
+                Stop-DsrInstall 'Invalid or colliding interrupted-installation file names' 7
             }
             Assert-DsrTransactionEvidence $row.installed
             if ($null -ne $row.previous) { Assert-DsrTransactionEvidence $row.previous }
@@ -3757,6 +3933,9 @@ function Install-DsrExecutableFamily {
 function Install-DsrSourceFamily {
     param($Policy, $Selection, [string]$Platform, [string]$Reference, [string]$Work, [int]$Timeout,
           [string]$CacheRoot, [string]$PrefixPath, $TransactionIdentity, [switch]$Yes, [switch]$InstallToolchain)
+    if ($Selection.Contains('runtime_dlls') -and $Selection.runtime_dlls.Count) {
+        Stop-DsrInstall 'This release requires runtime DLLs. The source builder only produces executables.' 4
+    }
     Write-DsrInstallLog ('Building ' + $Policy.repo + ' at ' + $Reference + '; this is a local source build, not a signed release')
     $built = Build-DsrSourceFamily $Policy $Selection $Platform $Reference $Work $Timeout -InstallToolchain:$InstallToolchain
     # Persist byte evidence before activation. This is a build receipt, not an
@@ -4093,15 +4272,19 @@ explicit source fetches use the same token at that repository's HTTPS Git URL.
             if ($freshness.status -ceq 'unknown') { Write-DsrInstallLog 'Freshness unknown; keeping the verified release' }
             else { Write-DsrInstallVerbose 'Latest release is within the requested commit-distance threshold' }
         }
-        $installed = Install-DsrExecutableFamily $expanded $prefixPath $selection.binaries $transactionIdentity -Yes:$Yes
+        $installed = Install-DsrExecutableFamily $expanded $prefixPath @(Get-DsrReleaseFileNames $selection) $transactionIdentity -Yes:$Yes
         $primary = $policy.binary_name
         if (-not $primary.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) { $primary += '.exe' }
         $primaryRow = @($installed | Where-Object { $_.name.Equals($primary, [StringComparison]::OrdinalIgnoreCase) })[0]
         $result = @{ tool = $tool; repository = $policy.repo; status = 'success'; version = $tag; platform = $platform;
             target_triple = $selection.target_triple; path = $primaryRow.path; binaries = @($installed);
             cache = @{ path = $cache; offline = [bool]$Offline }; signature_verified = [bool]$policy.public_key; exit_code = 0 }
+        if ($selection.Contains('runtime_dlls')) {
+            $result.runtime_dlls = @($installed | Where-Object { $_.name -iin $selection.runtime_dlls })
+            $result.binaries = @($installed | Where-Object { $_.name -iin $selection.binaries })
+        }
         if ($null -ne $freshness) { $result.freshness = $freshness }
-        Write-DsrInstallLog ('Installed ' + $tool + ' ' + $tag + ' (' + $installed.Count + ' executable(s))')
+        Write-DsrInstallLog ('Installed ' + $tool + ' ' + $tag + ' (' + $installed.Count + ' file(s))')
         if ($Json) { [Console]::Out.WriteLine(($result | ConvertTo-Json -Depth 12 -Compress)) }
         else { [Console]::Out.WriteLine($primaryRow.path) }
         return 0
