@@ -771,8 +771,9 @@ _upgrade_source_family() {
     jq -ce --arg platform "$1" --arg libc "$2" --arg primary "$3" '
         def name: type == "string" and length <= 255 and test("\\A[A-Za-z0-9][A-Za-z0-9._+-]*\\z") and
             (contains("..") | not) and (ascii_downcase | endswith(".sha256") | not);
-        def family: type == "array" and length == (unique | length) and all(.[]; name)
-            and (length == 0 or index($primary) != null);
+        def identity: if $platform | startswith("windows/") then ascii_downcase | sub("\\.exe$"; "") else . end;
+        def family: type == "array" and all(.[]; name) and (map(identity) |
+            length == (unique | length) and (length == 0 or index($primary | identity) != null));
         def path: type == "string" and test("\\A[A-Za-z0-9_][A-Za-z0-9._+/-]*\\z") and
             (split("/") | all(.[]; . != "" and . != "." and . != ".." and . != ".git"));
         def triples: if type == "array" then . else [.] end;
@@ -815,14 +816,16 @@ _upgrade_go_providers() {
     local platform="$1" libc="$2" primary="$3" config="$4" names settings
     names=$(_upgrade_source_family "$platform" "$libc" "$primary" <<< "$config") || return 4
     settings=$(_config_generated_go_packages_json "$primary" selected "$platform" <<< "$config") || return 4
-    jq -ce --arg primary "$primary" --argjson names "$names" --argjson settings "$settings" '
+    jq -ce --arg platform "$platform" --arg primary "$primary" --argjson names "$names" --argjson settings "$settings" '
         def below($base; $p): if $base == "." then $p elif $p == "." then $base else $base + "/" + $p end;
+        def key: if $platform | startswith("windows/") then sub("\\.exe$"; ""; "i") else . end;
+        def identity: key | if $platform | startswith("windows/") then ascii_downcase else . end;
         . as $c | (.source_subdir // ".") as $base |
-        [$names[] as $name |
-         ($settings.packages[$name] // (if $name == $primary then $settings.main else null end)) as $mapped |
-         (if $name == $primary and ($c.source_entry // "") != "" then [below($base; $c.source_entry)]
+        [$names[] as $name | ($name | key) as $key | (($name | identity) == ($primary | identity)) as $is_primary |
+         ($settings.packages[$key] // (if $is_primary then $settings.main else null end)) as $mapped |
+         (if $is_primary and ($c.source_entry // "") != "" then [below($base; $c.source_entry)]
           elif $mapped != null then [($mapped | ltrimstr("./") | if . == "" then "." else . end)]
-          else [below($base; "cmd/" + $name)] + (if $name == $primary then [$base] else [] end) end) as $paths |
+          else [below($base; "cmd/" + $key)] + (if $is_primary then [$base] else [] end) end) as $paths |
          if all($paths[]; $base == "." or . == $base or startswith($base + "/")) then {name:$name,paths:$paths}
          else error("Go package outside source_subdir") end] as $providers |
         {providers:$providers,settings:$settings}' <<< "$config"

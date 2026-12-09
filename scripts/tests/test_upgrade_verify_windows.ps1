@@ -1,7 +1,7 @@
 # Native Windows tests exercise real CreateProcess/JobObject custody. On other
 # PowerShell 7.4+ hosts only the platform observation is explicitly substituted;
 # that portable lane does not qualify Windows process or filesystem behavior.
-param([switch]$RequireNative, [switch]$RequireCompilers, [switch]$GoTagsOnly)
+param([switch]$RequireNative, [switch]$RequireCompilers, [switch]$GoTagsOnly, [switch]$GoFamilyOnly)
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath([IO.Path]::Combine($PSScriptRoot, '..', '..'))
 . ([IO.Path]::Combine($root, 'src', 'upgrade_verify_windows.ps1'))
@@ -168,7 +168,55 @@ func main() {
     }
 }
 
+function Test-UpgradeGoFamily {
+    $go = Find-DsrUpgradeApplication go
+    if (-not $go) {
+        if ($RequireCompilers -or $GoFamilyOnly) { throw 'Go family qualification requires Go' }
+        $script:skipped++; return
+    }
+    $source = [IO.Path]::Combine($work, 'go-family')
+    foreach ($relative in @('module/apps/desk', 'module/services/helper', 'module/cmd/desk')) {
+        $null = [IO.Directory]::CreateDirectory([IO.Path]::Combine($source, $relative))
+    }
+    [IO.File]::WriteAllText([IO.Path]::Combine($source, 'module/go.mod'), "module example.org/family`n`ngo 1.20`n")
+    [IO.File]::WriteAllText([IO.Path]::Combine($source, 'module/apps/desk/main.go'), @'
+package main
+import ("fmt"; "os"; "os/exec")
+func main() {
+    if len(os.Args) != 3 || os.Args[1] != "upgrade" || os.Args[2] != "--check" { os.Exit(2) }
+    out, err := exec.Command("helper.exe").CombinedOutput()
+    if err != nil { os.Exit(3) }
+    fmt.Print(string(out))
+}
+'@)
+    $main = 'package main; import "fmt"; func main() { fmt.Println("Latest version: vVERSION") }'
+    [IO.File]::WriteAllText([IO.Path]::Combine($source, 'module/services/helper/main.go'), $main.Replace('VERSION', $expected))
+    [IO.File]::WriteAllText([IO.Path]::Combine($source, 'module/cmd/desk/main.go'), $main.Replace('VERSION', '9.9.9'))
+    $request = New-UpgradeRequest; $request.build_from_source = $true
+    $request.config = @{ binary_name = 'desk'; local_path = $source; language = 'go'; source_subdir = 'module'
+        go_updater_providers = @(
+            @{ name = 'helper.exe'; paths = @('module/services/helper') }
+            @{ name = 'desk.EXE'; paths = @('module/apps/desk') }
+        ) }
+    $row = Invoke-UpgradeFixture $request 0
+    Assert-Upgrade 'primary updater invoked its freshly built companion' ($row.built_from_source -and $row.latest_version -ceq $expected)
+    Assert-Upgrade 'worker reports the selected Windows package directories and executable hashes' (
+        $row.go_source.libc -ceq '' -and ((@($row.go_source.entries | ForEach-Object { $_.entry })) -join ',') -ceq 'module/services/helper,module/apps/desk' -and
+        ((@($row.go_source.entries | ForEach-Object { $_.name })) -join ',') -ceq 'helper.exe,desk.EXE' -and
+        @($row.go_source.entries | Where-Object { $_.sha256 -cnotmatch '^[0-9a-f]{64}$' }).Count -eq 0)
+    foreach ($invalid in @('module/absent', '.', '../module/services/helper')) {
+        $request.config.go_updater_providers[0].paths = @($invalid)
+        $row = Invoke-UpgradeFixture $request 4
+        Assert-Upgrade 'unavailable or out-of-scope companion blocks the updater' (-not $row.built_from_source -and -not $row.found_asset)
+    }
+}
+
 try {
+    if ($GoFamilyOnly) {
+        Test-UpgradeGoFamily
+        Write-Host ("Windows Go family checks: $script:passed passed")
+        exit 0
+    }
     if ($GoTagsOnly) {
         Test-UpgradeGoTags
         Write-Host ("Windows Go tag upgrade checks: $script:passed passed, $script:skipped skipped")
@@ -327,6 +375,7 @@ func main() {
     } elseif ($RequireCompilers) { throw 'Native source qualification requires Go' }
     else { $script:skipped++; Write-Host 'SKIP: Go source execution requires an installed Go compiler.' }
     Test-UpgradeGoTags
+    Test-UpgradeGoFamily
 
     $cargo = Find-DsrUpgradeApplication cargo
     if ($cargo) {

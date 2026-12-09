@@ -4682,8 +4682,16 @@ so the updater prints the latest version even when it is already current.
 dsr --json verify upgrade ru --build-from-source --version 1.7.1
 ```
 
-For Go, `source_entry` selects the main package relative to the selected project.
-Otherwise the source installer's conventional primary entry selection applies.
+Go verification builds the commands selected by `workspace_binaries` and
+`workspace_binaries_by_target` for the host. The primary uses `source_entry`
+relative to the selected project when present. For each remaining selection,
+`workspace_binary_packages` maps the command name to its checkout-relative
+package. The primary can also use `main_package`. Commands without a configured
+package use `cmd/<name>`, with the project root as a fallback for the primary.
+All selected packages must lie within `source_subdir`.
+The updater runs with the freshly built family at the front of its search path.
+`go_source.entries` records each command's name, package directory and executable
+SHA-256. A selected worker must return the full configured family.
 Go verification uses the closest `go.work` between the project and `local_path`,
 including workspaces with no root `go.mod`. A nested command can use its parent
 module. Without a repository workfile the check uses module mode. The verifier
@@ -4713,9 +4721,8 @@ fail verification before executing the update command.
 Source dependency installation, Go package inspection and compilation use
 `DSR_BUILD_TIMEOUT` (default 3600 seconds per operation). A stopped or timed-out
 source build returns interruption status 5; `--all` stops before the next tool.
-Compilation produces a fresh temporary executable and does not replace an
-installed tool or provision a compiler. This verifies
-the primary updater; it does not build or install a complete release family.
+The verifier stages fresh executables in a temporary directory and invokes
+the primary updater there. Source verification requires an installed compiler.
 `--dry-run` reports the planned build and check without executing them. JSON
 mode reports the same updater output, process exit code and expected/observed
 versions for installed binaries and fresh source builds. In a single-tool

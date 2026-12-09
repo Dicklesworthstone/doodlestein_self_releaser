@@ -589,31 +589,80 @@ function Build-DsrUpgradeExecutable {
             $cursor = $parent
         }
         if (-not $workspace -and -not $module) { Stop-DsrUpgradeVerification 'No Go module or workspace in the selected checkout' 4 }
-        if (-not $entry) {
-            $candidates = @()
-            foreach ($relative in @('.', "cmd/$name")) {
-                $directory = [IO.Path]::Combine($tree, $relative)
-                if ((Test-Path -LiteralPath $directory -PathType Container) -and
-                    @(Get-ChildItem -LiteralPath $directory -Filter '*.go' -File).Count) { $candidates += $relative }
+        if ($Config.Contains('go_updater_providers')) {
+            $providers = $Config.go_updater_providers
+            if ($providers -isnot [array] -or $providers.Count -eq 0) {
+                Stop-DsrUpgradeVerification 'Missing Go executable family' 4
             }
-            if ($candidates.Count -ne 1) { Stop-DsrUpgradeVerification 'Select one Go executable with source_entry' 4 }
-            $entry = $candidates[0]
+        } else {
+            # Standalone worker requests can select a single conventional command.
+            if (-not $entry) {
+                $choices = @('.', "cmd/$name") | Where-Object {
+                    $dir = [IO.Path]::Combine($tree, $_)
+                    (Test-Path -LiteralPath $dir -PathType Container) -and
+                        @(Get-ChildItem -LiteralPath $dir -Filter '*.go' -File).Count -gt 0
+                }
+                if (@($choices).Count -ne 1) { Stop-DsrUpgradeVerification 'Select one Go executable with source_entry' 4 }
+                $entry = @($choices)[0]
+            }
+            $explicit = Resolve-DsrUpgradeSourcePath $tree $entry -Directory
+            $providers = @(@{ name = $Binary; paths = @([IO.Path]::GetRelativePath($root, $explicit).Replace('\', '/')) })
         }
-        $null = Resolve-DsrUpgradeSourcePath $tree $entry -Directory
+
+        $members = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $plan = foreach ($provider in $providers) {
+            if ($provider -isnot [Collections.IDictionary] -or $provider['name'] -isnot [string] -or
+                $provider.paths -isnot [array] -or $provider.paths.Count -notin @(1, 2)) {
+                Stop-DsrUpgradeVerification 'Invalid Go executable family member' 4
+            }
+            $member = $provider.name -replace '(?i)\.exe$', ''
+            if ($member -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._+-]{0,254}\z' -or $member.Contains('..') -or
+                $member.EndsWith('.') -or $member -match '^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)' -or
+                -not $members.Add($member)) { Stop-DsrUpgradeVerification 'Invalid or duplicate Go executable name' 4 }
+            $selected = $null
+            foreach ($path in $provider.paths) {
+                if ($path -isnot [string] -or ($path -ne '.' -and
+                    ($path -cnotmatch '\A[A-Za-z0-9_][A-Za-z0-9._+/-]*\z' -or
+                     @($path.Split('/') | Where-Object { $_ -in @('', '.', '..', '.git') }).Count))) {
+                    Stop-DsrUpgradeVerification 'Invalid Go package path' 4
+                }
+                if ($subdir -ne '.' -and $path -cne $subdir -and
+                    -not $path.StartsWith($subdir + '/', [StringComparison]::Ordinal)) {
+                    Stop-DsrUpgradeVerification 'Go package is outside source_subdir' 4
+                }
+                if ($null -ne $selected) { continue }
+                # A conventional cmd directory takes precedence over the root.
+                if ($null -eq (Get-Item -LiteralPath ([IO.Path]::Combine($root, $path)) -Force -ErrorAction SilentlyContinue)) { continue }
+                $directory = Resolve-DsrUpgradeSourcePath $root $path -Directory
+                $relative = [IO.Path]::GetRelativePath($tree, $directory).Replace('\', '/')
+                $selected = @{ name = $provider.name; entry = $path; operand = "./$relative/";
+                    output = [IO.Path]::Combine($Work, "$member.exe") }
+            }
+            if ($null -eq $selected) { Stop-DsrUpgradeVerification ('Missing Go package for ' + $member) 4 }
+            $selected
+        }
+        if (-not $members.Contains($name)) { Stop-DsrUpgradeVerification 'Missing primary Go executable' 4 }
         $environment = @{ GOENV = 'off'; GOWORK = $(if ($workspace) { $workspace } else { 'off' });
             GOFLAGS = ''; GO111MODULE = 'on'; GOTOOLCHAIN = 'local'; GOOS = ''; GOARCH = '' }
         [string[]]$goTagArguments = @()
         if ($goTags.Count -gt 0) { $goTagArguments = @('-tags', [string]::Join(',', $goTags)) }
-        $run.Timeout = Get-DsrUpgradeBuildDeadline $clock $Timeout
-        $listed = Invoke-DsrUpgradeCommand $compiler (@('list') + $goTagArguments + @('-f', '{{.Name}}', "./$entry")) @run -Environment $environment
-        if ($listed.timed_out -or (Test-DsrUpgradeInterrupted $listed.exit_code)) { Stop-DsrUpgradeVerification 'Go package selection interrupted or timed out' 5 }
-        if ($listed.exit_code -ne 0 -or $listed.stdout.Trim() -cne 'main') {
-            Stop-DsrUpgradeVerification 'Selected Go source is not one executable package' 6
+        $receipts = foreach ($job in $plan) {
+            $run.Timeout = Get-DsrUpgradeBuildDeadline $clock $Timeout
+            $listed = Invoke-DsrUpgradeCommand $compiler (@('list') + $goTagArguments + @('-f', '{{.Name}}', $job.operand)) @run -Environment $environment
+            if ($listed.timed_out -or (Test-DsrUpgradeInterrupted $listed.exit_code)) { Stop-DsrUpgradeVerification 'Go package selection interrupted or timed out' 5 }
+            if ($listed.exit_code -ne 0 -or $listed.stdout.Trim() -cne 'main') {
+                Stop-DsrUpgradeVerification ('Selected Go source is not one executable package: ' + $job.entry) 6
+            }
+            $run.Timeout = Get-DsrUpgradeBuildDeadline $clock $Timeout
+            $built = Invoke-DsrUpgradeCommand $compiler (@('build') + $goTagArguments + @('-o', $job.output, $job.operand)) @run -Environment $environment
+            if ($built.timed_out -or (Test-DsrUpgradeInterrupted $built.exit_code)) { Stop-DsrUpgradeVerification 'Go verification build interrupted or timed out' 5 }
+            if ($built.exit_code -ne 0) { Stop-DsrUpgradeVerification ('Go verification build failed: ' + $built.stderr) 6 }
+            $artifact = Resolve-DsrUpgradeSourcePath $Work ([IO.Path]::GetFileName($job.output))
+            if ((Get-Item -LiteralPath $artifact).Length -le 0) { Stop-DsrUpgradeVerification 'Go build produced an empty executable' 6 }
+            if (($job.name -replace '(?i)\.exe$', '') -ieq $name) { $output = $artifact }
+            @{ name = $job.name; entry = $job.entry; sha256 = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant() }
         }
-        $run.Timeout = Get-DsrUpgradeBuildDeadline $clock $Timeout
-        $built = Invoke-DsrUpgradeCommand $compiler (@('build') + $goTagArguments + @('-o', $output, "./$entry")) @run -Environment $environment
-        if ($built.timed_out -or (Test-DsrUpgradeInterrupted $built.exit_code)) { Stop-DsrUpgradeVerification 'Go verification build interrupted or timed out' 5 }
-        if ($built.exit_code -ne 0) { Stop-DsrUpgradeVerification ('Go verification build failed: ' + $built.stderr) 6 }
+        if ($null -ne $BuildEvidence) { $BuildEvidence['go_source'] = @{ libc = ''; entries = @($receipts) } }
     } elseif ($language -cin @('bun', 'typescript')) {
         if ($package -or $Config.Contains('source_features') -or $Config.Contains('source_no_default_features')) {
             Stop-DsrUpgradeVerification 'Cargo source selections cannot be used for Bun or TypeScript' 4
@@ -702,8 +751,10 @@ function Invoke-DsrUpgradeRequest {
             $application = Build-DsrUpgradeExecutable $config $binary $work $Request.build_timeout -BuildEvidence $buildEvidence
             $result.built_from_source = $true
             if ($buildEvidence.Contains('go_tags')) { $result['go_tags'] = @($buildEvidence.go_tags) }
+            if ($buildEvidence.Contains('go_source')) { $result['go_source'] = $buildEvidence.go_source }
         }
         $checkEnvironment = @{}
+        if ($result.Contains('go_source')) { $checkEnvironment['PATH'] = $work + [IO.Path]::PathSeparator + $env:PATH }
         if ($result.built_from_source -and $config['language'] -cin @('bun', 'typescript')) {
             $checkEnvironment = @{ NODE_OPTIONS = $null; BUN_OPTIONS = $null }
         }

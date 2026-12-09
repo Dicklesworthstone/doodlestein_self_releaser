@@ -54,9 +54,9 @@ _upgrade_host_recipe() {
                              else ["upgrade","--check"] end)} |
         reduce (["language","source_subdir","source_entry","source_package",
                 "source_features","source_no_default_features","source_go_tags"] +
-                (if $source.language == "bash" or ($source.language == "go" and ($platform | startswith("windows/") | not))
+                (if $source.language | IN("go","bash")
                  then ["workspace_binaries","workspace_binaries_by_target","target_triples"] else [] end) +
-                (if $source.language == "go" and ($platform | startswith("windows/") | not)
+                (if $source.language == "go"
                  then ["main_package","workspace_binary_packages","targets"] else [] end))[] as $field
             (.; if $source | has($field) then .[$field] = $source[$field] else . end) |
         select((.binary_name | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9_.+-]*$") and
@@ -274,8 +274,15 @@ DSR_UPGRADE_MODULE_LOAD
 # limits and preventing a child process from consuming future program text.
 _upgrade_host_windows_program() {
     local request="$1" encoded runtime="$_DSR_UPGRADE_REMOTE_DIR/upgrade_verify_windows.ps1"
+    local config platform primary policy
     [[ -f "$runtime" && ! -L "$runtime" ]] || return 3
     command -v base64 >/dev/null && command -v tr >/dev/null || return 3
+    if jq -e '.config.language == "go"' <<< "$request" >/dev/null; then
+        platform=$(jq -er .expected_platform <<< "$request") && config=$(jq -ce .config <<< "$request") &&
+            primary=$(jq -er .binary_name <<< "$config") || return 4
+        policy=$(_upgrade_go_providers "$platform" '' "$primary" "$config") || return 4
+        request=$(jq -ce --argjson policy "$policy" '.config.go_updater_providers = $policy.providers' <<< "$request") || return 4
+    fi
     encoded=$(printf '%s' "$request" | base64 | tr -d '\r\n') || return 3
     printf '$DsrUpgradeRequest = ConvertFrom-Json -AsHashtable -InputObject ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\x27%s\x27)))\n' "$encoded"
     cat "$runtime"
@@ -335,9 +342,10 @@ _upgrade_host_execute() (
             bash_providers=$(jq -c '.config' <<< "$request" |
                 _upgrade_bash_entries "$platform" "$libc" "$(jq -r '.config.binary_name' <<< "$request")") || bash_providers=null
     fi
-    if [[ "$platform" != windows/* ]] && jq -e '.config.language == "go"' <<< "$request" >/dev/null &&
+    if jq -e '.config.language == "go"' <<< "$request" >/dev/null &&
        jq -e '.built_from_source == true' <<< "$result" >/dev/null 2>&1; then
-        libc=$(jq -er '.go_source.libc | strings | select(IN("","gnu","musl"))' <<< "$result") &&
+        libc=$(jq -er --arg platform "$platform" '.go_source.libc | strings |
+            select(if $platform | startswith("linux/") then IN("","gnu","musl") else . == "" end)' <<< "$result") &&
             recipe=$(jq -ce .config <<< "$request") &&
             go_providers=$(_upgrade_go_providers "$platform" "$libc" "$(jq -r .binary_name <<< "$recipe")" "$recipe") || go_providers=null
     fi
@@ -359,7 +367,7 @@ _upgrade_host_execute() (
             ($request.version=="" or .latest_version == ($request.version | ltrimstr("v"))))) |
         select((.built_from_source != true or $request.config.language != "go") or
             .go_tags == ($request.config.source_go_tags // [])) |
-        select(.status != "passed" or $request.config.language != "go" or ($request.expected_platform | startswith("windows/")) or
+        select(.status != "passed" or $request.config.language != "go" or
             (if .built_from_source == true then
                 $go != null and (.go_source.entries as $entries | ($entries | type) == "array" and
                   ($entries|map(.name)) == ($go.providers|map(.name)) and
@@ -528,7 +536,7 @@ _upgrade_host_family_valid() {
     primary=$(jq -er .binary_name <<< "$config") || return 4
     case "$language" in
         bash) _upgrade_bash_entries "$platform" '' "$primary" <<< "$config" >/dev/null ;;
-        go) [[ "$platform" == windows/* ]] || _upgrade_go_providers "$platform" '' "$primary" "$config" >/dev/null ;;
+        go) _upgrade_go_providers "$platform" '' "$primary" "$config" >/dev/null ;;
     esac
 }
 
