@@ -4112,7 +4112,14 @@ _act_native_host_capability() {
     [[ -n "$tool_name" ]] || return 0
     config_file="$ACT_REPOS_DIR/${tool_name}.yaml"
     [[ -f "$config_file" ]] || return 0
-    command=$(act_get_build_cmd "$tool_name" "$platform") || return 4
+    document=$(yq -o=json -I=0 '.' "$config_file") || return 4
+    if jq -e --arg p "$platform" '(.language | IN("bun","typescript")) and
+        ((.cross_compile[$p].build_cmd // .build_cmd) == null)' <<< "$document" >/dev/null; then
+        # Readiness can precede selection of the release revision.
+        command=bun
+    else
+        command=$(act_get_build_cmd "$tool_name" "$platform" "$document") || return 4
+    fi
     [[ "$command" =~ ^[[:space:]]*(cargo|go|bun|node)([[:space:]]|$) ]] || return 0
     program="${BASH_REMATCH[1]}"
     remainder="${command#"${command%%[![:space:]]*}"}"
@@ -4121,7 +4128,6 @@ _act_native_host_capability() {
     if [[ "$program" == cargo ]]; then
         case "$remainder" in +*|\"+*|\'+*) return 0 ;; esac
     fi
-    document=$(yq -o=json -I=0 '.' "$config_file") || return 4
     if ! overrides=$(jq -rs --arg platform "$platform" --arg program "$program" '
         if length == 1 and (.[0] | type == "object") then .[0]
         else error("expected one repository configuration mapping") end |
@@ -10882,7 +10888,7 @@ act_sync_sources() {
 }
 
 # Get build command from config
-# Usage: act_get_build_cmd <tool_name> [platform] [config_json] [target_triple]
+# Usage: act_get_build_cmd <tool_name> [platform] [config_json] [target_triple] [source_sha]
 act_get_build_cmd() {
     local tool_name="$1"
     local platform="${2:-}"
@@ -10904,6 +10910,10 @@ act_get_build_cmd() {
         return
     fi
     case "$(jq -r '.language' <<< "$document")" in
+        bun|typescript)
+            _act_generated_bun_command "$tool_name" "$config_file" "$platform" "$document" "${4:-}" "${5:-}"
+            return
+            ;;
         go)
             _act_generated_go_command "$tool_name" "$config_file" "$platform" "$document" "${4:-}"
             return
@@ -10954,6 +10964,120 @@ _act_generated_go_command() {
              (if $names == "" then "." else "./cmd/" + (if $windows then $key else $name end) end)) as $package |
             "go build -buildvcs=false -o " + $directory + "/" + $output + " " + $package + "/") |
         join(" && ")' <<< "$settings" || return 4
+}
+
+# Build only literal compiler invocations. Resolve package metadata from one
+# Git tree so release planning, execution and later receipt verification can
+# all select the same entry after the working copy has moved on.
+_act_generated_bun_command() {
+    local tool="$1" config="$2" platform="$3" document="$4" triple="$5" sha="$6"
+    local directory="${7:-.dsr-bun-bin}" checkout binaries
+    checkout=$(act_get_local_path "$tool") || return 4
+    binaries=$(_act_workspace_binaries_for_target "$config" "$platform" diagnostic-native "$triple") || return 4
+    python3 -I - "$checkout" "$sha" "$platform" "$tool" "$directory" "$binaries" "$triple" 3<<< "$document" <<'PY'
+import json, os, re, subprocess, sys
+
+try:
+    checkout, revision, platform, tool, output, names, triple = sys.argv[1:]
+    doc = json.load(os.fdopen(3))
+    env = {k:v for k,v in os.environ.items() if not k.startswith('GIT_')}
+    env['GIT_NO_REPLACE_OBJECTS'] = '1'
+
+    def git(*args):
+        return subprocess.check_output(['git','-C',checkout,*args], env=env, timeout=30)
+
+    if revision and not re.fullmatch('[0-9a-f]{40}', revision):
+        raise ValueError('invalid source commit')
+    revision = git('rev-parse','--verify',(revision or 'HEAD') + '^{commit}').decode().strip()
+    primary = doc.get('binary_name', tool)
+    family = names.splitlines() or [primary]
+    def path(value):
+        if isinstance(value, str) and value.startswith('./'):
+            value = value[2:]
+        if not isinstance(value,str) or not all(
+                re.fullmatch(r'[A-Za-z0-9_@.+-][A-Za-z0-9_@.+ -]*', s) and s not in ('.','..') and
+                s.lower() != '.git' for s in value.split('/')):
+            raise ValueError('expected a literal relative package path')
+        return value
+
+    subdir = doc.get('source_subdir','.')
+    prefix = '' if subdir == '.' else path(subdir) + '/'
+    manifest_path = prefix + 'package.json'
+    # ls-tree distinguishes a plain blob from a tracked link. All operands
+    # are validated literal paths, without pathspec magic.
+    def blob(name):
+        row = git('ls-tree','-z',revision,'--',name)
+        if not row:
+            return None
+        meta, member = row.rstrip(b'\0').split(b'\t',1)
+        mode, kind, oid = meta.split()
+        if member.decode() != name or kind != b'blob' or mode not in (b'100644',b'100755'):
+            raise ValueError('expected a committed regular file: ' + name)
+        return oid.decode()
+
+    manifest = blob(manifest_path)
+    package = json.loads(git('cat-file','blob',manifest)) if manifest else {}
+    if not isinstance(package,dict):
+        raise ValueError('invalid package.json')
+    locked = [name for name in ('bun.lock','bun.lockb') if blob(prefix + name)]
+    if not locked and any(package.get(key) for key in ('dependencies','devDependencies','optionalDependencies','peerDependencies','workspaces')):
+        raise ValueError('dependencies require a committed project bun.lock or bun.lockb; use build_cmd for workspace installs')
+    if locked and not manifest:
+        raise ValueError('a committed Bun lock requires package.json')
+    commands = []
+    if prefix:
+        commands.append('cd "' + prefix[:-1] + '"')
+    if locked:
+        commands.append('bun install --frozen-lockfile --ignore-scripts')
+    targets = {'linux/amd64':'linux-x64','linux/arm64':'linux-arm64','darwin/amd64':'darwin-x64',
+               'darwin/arm64':'darwin-arm64','windows/amd64':'windows-x64','windows/arm64':'windows-arm64'}
+    if platform not in targets:
+        raise ValueError('unsupported generated Bun target ' + platform)
+    runtime = targets[platform]
+    configured = (doc.get('target_triples') or {}).get(platform)
+    if configured is not None and not triple:
+        if isinstance(configured, list) and len(configured) == 1:
+            configured = configured[0]
+        if not isinstance(configured, str):
+            raise ValueError('generated Bun builds require one target triple per platform')
+        triple = configured
+    if triple:
+        os_name, arch = platform.split('/')
+        machine = {'amd64':'x86_64','arm64':'aarch64'}[arch]
+        suffix = {'linux':'unknown-linux-gnu','darwin':'apple-darwin','windows':'pc-windows-msvc'}[os_name]
+        if os_name == 'linux' and triple == machine + '-unknown-linux-musl':
+            runtime += '-musl'
+        elif triple != machine + '-' + suffix:
+            raise ValueError('configured triple has no matching Bun runtime for ' + platform)
+    if not re.fullmatch(r'[A-Za-z0-9_@/.:+ -]+',output):
+        raise ValueError('unsupported compiler output directory')
+    windows = platform.startswith('windows/')
+    primary_key = re.sub(r'(?i)\.exe$','',primary).lower() if windows else primary
+    for name in family:
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+-]*',name) or '..' in name:
+            raise ValueError('invalid executable name')
+        key = re.sub(r'(?i)\.exe$','',name) if windows else name
+        is_primary = (key.lower() if windows else key) == primary_key
+        entry = doc.get('source_entry') if is_primary else None
+        if entry is None:
+            mappings = package.get('bin')
+            if isinstance(mappings,dict):
+                entry = mappings.get(key, mappings.get(name))
+            elif is_primary:
+                entry = mappings
+        entry = path(entry)
+        if not blob(prefix + entry):
+            raise ValueError('missing committed Bun entry: ' + prefix + entry)
+        filename = key + '.exe' if windows else name
+        commands.append('bun build --compile --target=bun-' + runtime + ' "./' + entry +
+                        '" --outfile "' + output + '/' + filename + '"')
+    print(' && '.join(commands))
+except subprocess.CalledProcessError as exc:
+    sys.exit(128-exc.returncode if exc.returncode < 0 else 4)
+except (OSError, subprocess.TimeoutExpired, ValueError, TypeError) as exc:
+    print('[act] Generated Bun build: ' + str(exc), file=sys.stderr)
+    sys.exit(4)
+PY
 }
 
 _act_generated_cargo_family() {
@@ -12456,7 +12580,7 @@ _act_validate_strict_bun_result() {
     host=$(jq -er '.host | strings | select(length > 0)' <<< "$result") || return 4
     _act_is_windows_host "$host" && shell_kind=windows
     environment=$(act_get_build_env "$tool" "$platform") || return 4
-    command=$(act_get_build_cmd "$tool" "$platform") || return 4
+    command=$(act_get_build_cmd "$tool" "$platform" "" "" "$sha") || return $?
     binary_name=$(yq -r '.binary_name // ""' "$ACT_REPOS_DIR/$tool.yaml") || return 4
     language=$(yq -r '.language // ""' "$ACT_REPOS_DIR/$tool.yaml") || return 4
     command=$(act_substitute_build_cmd_tokens "$command" "${binary_name:-$tool}" \
@@ -16123,7 +16247,7 @@ act_run_native_build() {
     generated_language=$(jq -r --arg platform "$platform" '
         if (.cross_compile[$platform].build_cmd // .build_cmd)==null then .language // "" else "" end
     ' <<< "$recipe_document") || return 4
-    build_cmd=$(act_get_build_cmd "$tool_name" "$platform" "$recipe_document") || return 4
+    build_cmd=$(act_get_build_cmd "$tool_name" "$platform" "$recipe_document" "$selected_triple" "$release_git_sha") || return $?
     if [[ "$generated_language" == rust ]]; then
         cargo_family=$(_act_generated_cargo_family "$config_file" "$platform" "$recipe_document") || return 4
         if [[ "$platform" == windows/* && -n "$remote_path_override" ]] &&
@@ -16142,7 +16266,7 @@ act_run_native_build() {
     # later in this backend. This remains a refusal, not RCH execution proof.
     dsr_native_rch_environment_policy "$platform" "$build_env" || return 4
     binary_name=$(yq -r '.binary_name // ""' "$config_file" 2>/dev/null)
-    if [[ "$generated_language" == go && -z "$binary_name" ]]; then
+    if [[ -z "$binary_name" && "$generated_language" =~ ^(go|bun|typescript)$ ]]; then
         binary_name="$tool_name"
     fi
     declared_build_profile=$(yq -r '.build_profile // ""' "$config_file" 2>/dev/null) || return 4
@@ -16786,7 +16910,7 @@ act_run_native_build() {
     local output_stage_sibling_names=""
     local output_stage_dependencies='[]'
     if [[ "$language" != rust ]] && \
-       { [[ "${DSR_NATIVE_OUTPUT_STAGE:-}" == 1 ]] || $strict_native_build; } && \
+       { [[ "${DSR_NATIVE_OUTPUT_STAGE:-}" == 1 || "$generated_language" =~ ^(bun|typescript)$ ]] || $strict_native_build; } && \
        ! _act_is_windows_host "$host"; then
         if $strict_native_build; then
             if ! output_stage_dependencies=$(_act_release_source_dependency_checkouts_json "$tool_name"); then
@@ -16879,19 +17003,35 @@ act_run_native_build() {
     fi
     # Where in-tree outputs of this build land (collection reads from here).
     local artifact_source_root="${output_stage_source:-$remote_path}"
-    local generated_go_output_root="" generated_go_directory generated_go_uuid
-    if [[ "$generated_language" == go ]]; then
+    local generated_output_root="" generated_directory generated_uuid
+    if [[ "$generated_language" =~ ^(go|bun|typescript)$ ]]; then
         if [[ -n "$output_stage_root" ]]; then
             # The source copy may contain any tracked name, including links.
             # Its private stage parent admits only plain, non-dot sibling names.
-            generated_go_directory=../.dsr-go-bin
+            if [[ "$generated_language" == go ]]; then
+                generated_directory=../.dsr-go-bin
+            else
+                generated_directory="$output_stage_root/.dsr-bun-bin"
+            fi
         else
-            generated_go_uuid=$(_act_generate_uuid) || return 4
-            generated_go_directory="dsr-build-go-${generated_go_uuid//-/}"
-            generated_go_output_root="${remote_path%/}/$generated_go_directory"
+            generated_uuid=$(_act_generate_uuid) || return 4
+            generated_directory="dsr-build-${generated_language}-${generated_uuid//-/}"
+            generated_output_root="${remote_path%/}/$generated_directory"
         fi
-        build_cmd=$(_act_generated_go_command "$tool_name" "$config_file" "$platform" \
-            "$recipe_document" "$selected_triple" "$generated_go_directory") || return 4
+        if [[ "$generated_language" == go ]]; then
+            build_cmd=$(_act_generated_go_command "$tool_name" "$config_file" "$platform" \
+                "$recipe_document" "$selected_triple" "$generated_directory") || return 4
+        else
+            if [[ -n "$generated_output_root" ]]; then
+                if [[ "$build_cmd" == *'bun install --frozen-lockfile'* ]]; then
+                    _log_error 'Generated Bun dependency installs on Windows require a strict private source stage'
+                    return 4
+                fi
+                generated_directory="${generated_output_root//\\//}"
+            fi
+            build_cmd=$(_act_generated_bun_command "$tool_name" "$config_file" "$platform" \
+                "$recipe_document" "$selected_triple" "$release_git_sha" "$generated_directory") || return $?
+        fi
     fi
 
     if [[ "$language" == go ]] && $strict_native_build; then
@@ -17419,14 +17559,14 @@ EOF
         build_transport_timeout=$((_ACT_BUILD_TIMEOUT + 60))
     fi
 
-    if [[ -n "$generated_go_output_root" ]]; then
+    if [[ -n "$generated_output_root" ]]; then
         local reserve_command reserve_status=0
         if _act_is_windows_host "$host"; then
             local win_output_root
-            win_output_root=$(_act_windows_cmd_path "$generated_go_output_root") || return 4
+            win_output_root=$(_act_windows_cmd_path "$generated_output_root") || return 4
             reserve_command=$(_act_windows_cmd_via_powershell "mkdir \"$win_output_root\"") || return 4
         else
-            reserve_command="umask 077 && mkdir -- '${generated_go_output_root//\'/\'\\\'\'}'"
+            reserve_command="umask 077 && mkdir -- '${generated_output_root//\'/\'\\\'\'}'"
         fi
         _act_ssh_exec "$host" "$reserve_command" 30 >/dev/null || reserve_status=$?
         if _act_native_preparation_interrupted "$reserve_status" "$tool_name" "$platform" \
@@ -17434,11 +17574,11 @@ EOF
             return "$reserve_status"
         fi
         if [[ "$reserve_status" != 0 ]]; then
-            _log_error "Could not reserve a fresh Go output directory on $host"
+            _log_error "Could not reserve a fresh compiler output directory on $host"
             return 4
         fi
         # Only a directory exclusively created by this attempt enters cleanup.
-        output_stage_root="$generated_go_output_root"
+        output_stage_root="$generated_output_root"
     fi
 
     # A cancelled build still removes its stage roots (see
@@ -19494,7 +19634,7 @@ _act_native_output_paths() {
     build_env=$(act_get_build_env "$tool_name" "$target" 2>/dev/null) || return 4
     if [[ "$language" == go || "$language" == bun || "$language" == typescript ]]; then
         local command binary_name shell_kind=unix output_paths output_status=0
-        command=$(act_get_build_cmd "$tool_name" "$target") || return 4
+        command=$(act_get_build_cmd "$tool_name" "$target" "" "" "${7:-}") || return $?
         binary_name=$(yq -r '.binary_name // ""' "$config_file") || return 4
         [[ -n "$binary_name" ]] || binary_name="$tool_name"
         command=$(act_substitute_build_cmd_tokens "$command" "$binary_name" "$version" \
@@ -21888,7 +22028,7 @@ act_orchestrate_build() {
         if (( parallel_jobs > 1 )) &&
            { [[ "$target_sync_receipt" == null ]] || [[ "$(jq -r '.status' <<< "$target_sync_receipt")" == success ]]; }; then
             if ! output_paths=$(_act_native_output_paths "$tool_name" "$target" "$host" \
-                    "$strict_release_contract" "$source_roots_json" "$version"); then
+                    "$strict_release_contract" "$source_roots_json" "$version" "$git_sha"); then
                 _act_fail_coordinator "Unable to establish native output ownership for $tool_name/$target"
                 break
             fi
@@ -23676,6 +23816,7 @@ export -f act_get_flags act_get_targets act_get_native_host act_get_build_strate
 export -f _act_native_host_capability
 export -f act_list_tools act_build_matrix
 export -f act_get_build_cmd act_substitute_build_cmd_tokens act_get_build_env act_get_repo act_get_local_path
+export -f _act_generated_bun_command
 export -f _act_generated_go_command _act_workspace_binaries_for_target _act_workspace_target_setting_json _act_is_safe_basename
 export -f _act_materialized_source_path
 export -f act_get_build_env_value act_get_remote_artifact_path

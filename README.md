@@ -1047,6 +1047,28 @@ release build still requires the complete configured strict target set.
 Diagnostic completion proves only the selected build, not release readiness
 or a performance improvement.
 
+Native Bun and TypeScript builds can omit `build_cmd`. DSR takes each
+selected executable's entry from the committed `package.json` `bin` map.
+A scalar `bin` or a configured `source_entry` selects the primary command.
+`source_subdir` selects the package directory. For example, this recipe
+builds two standalone executables from one package.
+
+```yaml
+language: typescript
+source_subdir: packages/cli
+binary_name: suite
+workspace_binaries: [suite, suite-worker]
+```
+
+The package's `bin` map must contain entries for `suite` and `suite-worker`.
+Native release builds resolve those entries at the release commit and use
+the selected Bun runtime target. A committed project `bun.lock` or
+`bun.lockb` enables a frozen dependency install with lifecycle scripts
+disabled inside the private source stage. Dependency-bearing projects need
+a lockfile. Use an explicit `build_cmd` for custom preparation or an
+enclosing workspace's lockfile. On Windows, generated builds that install
+dependencies require a strict release source stage.
+
 Native Go builds can omit `build_cmd`. For one binary, DSR builds the module
 root by default. Set `main_package` to build a different primary package.
 For a workspace family, DSR builds `./cmd/<binary>` for each selected member

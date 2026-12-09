@@ -195,10 +195,11 @@ test_strict_bun_source_inputs() {
             return 3
         }
     done
-    python3 -I - "$PROJECT_ROOT" <<'PY'
-import copy, hashlib, json, os, pathlib, shlex, shutil, signal, subprocess, sys, tempfile
+    python3 -I - "$PROJECT_ROOT" "${1:-inputs}" <<'PY'
+import copy, hashlib, json, os, pathlib, shlex, shutil, signal, subprocess, sys, tarfile, tempfile
 
 root = pathlib.Path(sys.argv[1])
+generated = sys.argv[2] == 'generated'
 work = pathlib.Path(tempfile.mkdtemp(prefix='dsr-bun-inputs-', dir=os.environ.get('DSR_TEST_BUN_ROOT', '/var/tmp')))
 print('Retained strict Bun source evidence: ' + str(work), flush=True)
 environment = {key: value for key, value in os.environ.items()
@@ -260,6 +261,17 @@ write(source / 'runtime.dat', 'a pinned direct runtime selector, not an executab
 (source / 'linked-dir').symlink_to('nested', target_is_directory=True)
 write(sibling / 'entry.ts', 'console.log("sibling-reviewed");\n')
 sibling_sha = commit(sibling)
+if generated:
+    project = source / 'commands'
+    write(project / 'package.json', json.dumps({'name':'tools','private':True,
+          'bin':{'tool':'primary.ts','worker':'worker.ts'}, 'dependencies':{'sample':'file:./sample'}}))
+    write(project / 'sample/package.json', '{"name":"sample","version":"1.0.0","main":"index.js"}')
+    write(project / 'sample/index.js', 'export default "locked-library";')
+    write(project / 'primary.ts', 'import s from "sample"; console.log(s);')
+    write(project / 'worker.ts', 'console.log("pinned-worker");')
+    write(project / '.dsr-bun-bin/tool', 'operator file')
+    subprocess.run(['bun','install','--lockfile-only','--ignore-scripts'], cwd=project,
+                   env=environment, check=True, capture_output=True, timeout=30)
 sha = commit(source)
 git(source, 'tag', 'v1.0.0')
 outside = work / 'outside'
@@ -277,9 +289,15 @@ recipe = dict(tool_name='inputs', repo='fixture/inputs', language='typescript', 
               sibling_crates=[dict(local_path=str(sibling), relative_path='sibling', revision=sibling_sha)],
               archive_format={'linux': 'tar.gz', 'darwin': 'tar.gz'}, include_files=[],
               include_extra_files=False, flat_archive=True)
+if generated:
+    del recipe['build_cmd']
+    recipe.update(source_subdir='commands',workspace_binaries=['tool','worker'])
 write(recipe_path, json.dumps(recipe))
+build_root = work / 'stages'
+if generated and os.environ.get('DSR_TEST_DISK_ROOT'):
+    build_root = pathlib.Path(tempfile.mkdtemp(prefix='dsr-bun-stage-', dir=os.environ['DSR_TEST_DISK_ROOT']))
 write(config / 'hosts.yaml', json.dumps(dict(schema_version='1.0.0', hosts={
-    'localnative': dict(platform=platform, connection='local', concurrency=1, build_root=str(work / 'stages'))})))
+    'localnative': dict(platform=platform, connection='local', concurrency=1, build_root=str(build_root))})))
 write(config / 'repos.yaml', json.dumps(dict(schema_version='1.0.0', tools={})))
 driver = r'''
 set -uo pipefail
@@ -316,6 +334,8 @@ case "$mode" in
   reuse)
     _act_validate_strict_native_result inputs "$(cat "$selected")" "$sha" v1.0.0 "$platform" v1.0.0
     ;;
+  command) act_get_build_cmd inputs "${selected:-$platform}" "" "" "$sha" ;;
+  ordinary) act_run_native_build inputs "$platform" v1.0.0 ordinary-bun '' '' '' localnative ;;
   publication)
     contract=$(jq -nc --arg platform "$platform" '{exact_primary_assets:{($platform):"tool"}}') || exit 98
     _act_validate_contract_variant_inventory inputs "$(cat "$selected")" "$contract"
@@ -329,7 +349,7 @@ def run(mode, selected='', extra_environment=None):
     global observations
     result = subprocess.run(['bash', '-c', driver, '_', str(root), str(work), sha, platform, mode, selected],
                             env=dict(environment, **(extra_environment or {})),
-                            capture_output=True, text=True, timeout=60)
+                            capture_output=True, text=True, timeout=180 if generated else 60)
     observations += 1
     prefix = '%03d-%s' % (observations, mode)
     write(work / 'observations' / (prefix + '.stdout'), result.stdout)
@@ -347,6 +367,76 @@ check('production Git archives and source manifests are prepared', prepared.retu
 if prepared.returncode:
     print(prepared.stderr, file=sys.stderr)
     sys.exit(1)
+if generated:
+    # Change the coordinator's HEAD after snapshotting. Only the release
+    # commit's bin mapping and lockfile may select the staged commands.
+    changed_package = json.loads((project / 'package.json').read_text())
+    changed_package['bin'] = 'worker.ts'
+    write(project / 'package.json', json.dumps(changed_package))
+    later = commit(source)
+    check('tag and coordinator HEAD are distinct', later != sha)
+    pinned_plan = run('command')
+    check('the release commit selects the primary before checkout',
+          pinned_plan.returncode == 0 and '"./primary.ts"' in pinned_plan.stdout)
+    git(source, 'checkout', '--detach', sha)
+    result = run('native')
+    row = parsed(result)
+    git(source, 'checkout', '--detach', later)
+    check('native strict build produces the selected family', result.returncode == 0 and row.get('status') == 'success')
+    if result.returncode:
+        print(result.stderr, file=sys.stderr)
+    if row.get('artifact_path'):
+        expected = {'tool':'locked-library','worker':'pinned-worker'}
+        collected = []
+        with tarfile.open(row['artifact_path'], 'r|gz') as archive:
+            for member in archive:
+                name = pathlib.PurePosixPath(member.name).name
+                if name not in expected:
+                    continue
+                executable = work / 'verify-executable'
+                with executable.open('wb') as handle:
+                    shutil.copyfileobj(archive.extractfile(member), handle)
+                executable.chmod(0o700)
+                check(name + ' archive member runs its selected code',
+                      subprocess.check_output([str(executable)],text=True).strip() == expected[name])
+                collected.append(name)
+        check('archive has one executable per selected entry', sorted(collected) == sorted(expected))
+        receipt = work / 'generated-receipt.json'
+        write(receipt,json.dumps(row))
+        check('receipt replay resolves the original manifest after HEAD changed', run('reuse',str(receipt)).returncode == 0)
+    check('generated dependency install preserves the tagged checkout and user outputs',
+          not (project / 'node_modules').exists() and (project / '.dsr-bun-bin/tool').read_text() == 'operator file')
+    recipe['workspace_binaries_by_target'] = {'windows/amd64':['tool']}
+    recipe['targets'].append('windows/amd64')
+    write(recipe_path,json.dumps(recipe))
+    windows = run('command','windows/amd64')
+    check('Windows family uses the requested PE target and output name', windows.returncode == 0 and
+          '--target=bun-windows-x64' in windows.stdout and '/tool.exe"' in windows.stdout and 'worker.ts' not in windows.stdout)
+    recipe['workspace_binaries_by_target']['windows/amd64'] = ['tool.exe']
+    recipe['source_entry'] = 'worker.ts'
+    write(recipe_path,json.dumps(recipe))
+    suffixed = run('command','windows/amd64')
+    check('a suffixed Windows primary honors the configured entry', suffixed.returncode == 0 and
+          '"./worker.ts"' in suffixed.stdout and '/tool.exe"' in suffixed.stdout and 'primary.ts' not in suffixed.stdout)
+    recipe['source_entry'] = '../outside.ts'
+    write(recipe_path,json.dumps(recipe))
+    check('escaping configured entry fails before dispatch', run('command').returncode == 4)
+    recipe['build_cmd'] = 'bun run previously-configured-release'
+    write(recipe_path,json.dumps(recipe))
+    check('an explicit recipe stays authoritative', run('command').stdout.strip() == recipe['build_cmd'])
+    del recipe['source_entry'], recipe['build_cmd'], recipe['workspace_binaries_by_target']
+    recipe['workspace_binaries'] = ['tool','missing']
+    write(recipe_path,json.dumps(recipe))
+    check('a missing companion cannot compile the primary twice', run('command').returncode == 4)
+    recipe['workspace_binaries'] = ['tool']
+    write(recipe_path,json.dumps(recipe))
+    ordinary = run('ordinary')
+    ordinary_row = parsed(ordinary)
+    check('ordinary build also stages the selected singleton', ordinary.returncode == 0 and ordinary_row.get('status') == 'success')
+    if ordinary.returncode:
+        print(ordinary.stderr, file=sys.stderr)
+    print('Generated native Bun checks: %d passed, %d failed' % (checks - failures, failures), flush=True)
+    sys.exit(1 if failures else 0)
 
 saved_recipe = copy.deepcopy(recipe)
 saved_receipt = None
@@ -548,6 +638,9 @@ PY
 if [[ "$#" -gt 0 ]]; then
     if [[ "$1" == --strict-bun-inputs-only ]]; then
         test_strict_bun_source_inputs
+        exit $?
+    elif [[ "$1" == --generated-bun-only ]]; then
+        test_strict_bun_source_inputs generated
         exit $?
     fi
 fi
