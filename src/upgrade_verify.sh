@@ -67,7 +67,7 @@ upgrade_verify_tool() (
 
     local binary_name
     binary_name=$(_upgrade_tool_binary_name "$tool_name")
-    local built=false build_planned=false output="" exit_code=null latest_version="" platform source_go_tags=null bash_source=null
+    local built=false build_planned=false output="" exit_code=null latest_version="" platform source_go_tags=null bash_source=null go_source=null
     platform="$(uname -s | tr '[:upper:]' '[:lower:]')/$(uname -m)"
 
     # Both public output modes report the same attempt. A check that never
@@ -79,7 +79,7 @@ upgrade_verify_tool() (
             --arg platform "$platform" --arg status "$verdict" --arg error "$error" \
             --arg expected "${version#v}" --arg latest "$latest_version" \
             --argjson dry_run "$dry_run" --argjson built "$built" \
-            --argjson plan "$build_planned" --argjson code "$exit_code" --argjson go_tags "$source_go_tags" --argjson bash_source "$bash_source" '
+            --argjson plan "$build_planned" --argjson code "$exit_code" --argjson go_tags "$source_go_tags" --argjson bash_source "$bash_source" --argjson go_source "$go_source" '
             {tool:$tool, binary:$binary, platform:$platform, status:$status,
              dry_run:$dry_run, built_from_source:$built, build_planned:$plan,
              found_asset:($status == "passed"), exit_code:$code,
@@ -87,6 +87,7 @@ upgrade_verify_tool() (
              latest_version:(if $latest == "" then null else $latest end), output:.}
              + (if $built and $go_tags != null then {go_tags:$go_tags} else {} end)
              + (if $built and $bash_source != null then {bash_source:$bash_source} else {} end)
+             + (if $built and $go_source != null then {go_source:$go_source} else {} end)
              + (if $error == "" then {} else {error:$error} end)'
     }
 
@@ -133,7 +134,8 @@ upgrade_verify_tool() (
             build_result=$(_upgrade_build_tool "$tool_name" "$repo_dir" "$binary_name" --report) || build_status=$?
             if ((build_status == 0)); then
                 bin_path=$(jq -er .path <<< "$build_result") &&
-                    bash_source=$(jq -c .bash_source <<< "$build_result") || build_status=6
+                    bash_source=$(jq -c .bash_source <<< "$build_result") &&
+                    go_source=$(jq -c .go_source <<< "$build_result") || build_status=6
             fi
 
             if [[ "$build_status" != 0 || -z "$bin_path" || ! -f "$bin_path" ||
@@ -203,6 +205,8 @@ upgrade_verify_tool() (
         # Resolve sibling commands as they would be resolved after installing
         # this family. Only the updater receives this private PATH.
         command=(env -u BASH_ENV -u ENV "PATH=$built_tmpdir:$PATH" "$BASH" --noprofile --norc -p -- "$bin_path" "${check_args[@]}")
+    elif [[ "$go_source" != null ]]; then
+        command=(env "PATH=$built_tmpdir:$PATH" "${command[@]}")
     fi
     output=$(run_with_timeout "$UPGRADE_VERIFY_TIMEOUT" "${command[@]}" 2>&1) || exit_code=$?
     latest_version=$(_upgrade_extract_latest_version "$output")
@@ -763,7 +767,7 @@ _upgrade_host_platform() {
 
 # Select the native source family, never a fallback release ABI. Helpers in
 # this list share the primary's installed directory and checkout subdirectory.
-_upgrade_bash_entries() {
+_upgrade_source_family() {
     jq -ce --arg platform "$1" --arg libc "$2" --arg primary "$3" '
         def name: type == "string" and length <= 255 and test("\\A[A-Za-z0-9][A-Za-z0-9._+-]*\\z") and
             (contains("..") | not) and (ascii_downcase | endswith(".sha256") | not);
@@ -777,9 +781,10 @@ _upgrade_bash_entries() {
         (if has("workspace_binaries_by_target") then .workspace_binaries_by_target else {} end) as $overrides |
         select(($primary | name) and ($base | family) and
             ((has("source_subdir") | not) or (.source_subdir | . == "." or path)) and
-            ((has("source_entry") | not) or (.source_entry | . == "" or path)) and
+            ((has("source_entry") | not) or (.source_entry | . == "" or path or (. == "." and $c.language == "go"))) and
             ((has("source_package") | not) or .source_package == "") and
-            ((has("source_features") or has("source_no_default_features") or has("source_go_tags")) | not) and
+            ((has("source_features") or has("source_no_default_features")) | not) and
+            ((has("source_go_tags") | not) or .language == "go") and
             ($overrides | type == "object" and all(to_entries[];
                 (.value | family) and (.key | split("@") as $parts |
                     ($parts[0] | test("\\A[a-z0-9]+/[a-z0-9_]+\\z")) and
@@ -791,10 +796,36 @@ _upgrade_bash_entries() {
             ([$triples[] | select($libc != "" and (split("-")[-1] | startswith($libc)))][0] // "")
          else ($triples[0] // "") end) as $triple |
         ($overrides[$platform + "@" + $triple] // $overrides[$platform] // $base) |
-        if length == 0 then [$primary] else . end |
+        if length == 0 then [$primary] else . end'
+}
+
+_upgrade_bash_entries() {
+    local config names
+    config=$(cat) || return 4
+    names=$(_upgrade_source_family "$@" <<< "$config") || return 4
+    jq -ce --argjson names "$names" --arg primary "$3" '. as $c | $names |
         map(. as $name | ($c.source_subdir // ".") as $dir |
             {name:$name,entry:((if $dir == "." then "" else $dir + "/" end) +
-                (if $name == $primary and ($c.source_entry // "") != "" then $c.source_entry else $name end))})'
+                (if $name == $primary and ($c.source_entry // "") != "" then $c.source_entry else $name end))})' <<< "$config"
+}
+
+# Candidate directories are checkout-relative. A primary with no explicit
+# source selector may use the module root when its conventional cmd/ is absent.
+_upgrade_go_providers() {
+    local platform="$1" libc="$2" primary="$3" config="$4" names settings
+    names=$(_upgrade_source_family "$platform" "$libc" "$primary" <<< "$config") || return 4
+    settings=$(_config_generated_go_packages_json "$primary" selected "$platform" <<< "$config") || return 4
+    jq -ce --arg primary "$primary" --argjson names "$names" --argjson settings "$settings" '
+        def below($base; $p): if $base == "." then $p elif $p == "." then $base else $base + "/" + $p end;
+        . as $c | (.source_subdir // ".") as $base |
+        [$names[] as $name |
+         ($settings.packages[$name] // (if $name == $primary then $settings.main else null end)) as $mapped |
+         (if $name == $primary and ($c.source_entry // "") != "" then [below($base; $c.source_entry)]
+          elif $mapped != null then [($mapped | ltrimstr("./") | if . == "" then "." else . end)]
+          else [below($base; "cmd/" + $name)] + (if $name == $primary then [$base] else [] end) end) as $paths |
+         if all($paths[]; $base == "." or . == $base or startswith($base + "/")) then {name:$name,paths:$paths}
+         else error("Go package outside source_subdir") end] as $providers |
+        {providers:$providers,settings:$settings}' <<< "$config"
 }
 
 _upgrade_build_bash_tool() (
@@ -831,6 +862,58 @@ _upgrade_build_bash_tool() (
     printf '%s\n' "$evidence"
 )
 
+_upgrade_build_go_family() (
+    local config="$1" tree="$2" subdir="$3" primary="$4" entry="$5" work="$6" limit="$7"
+    shift 7
+    local platform libc='' policy names settings selected i dir name output digest relative status=0
+    local -a commands=() entries=()
+    if ! declare -F _config_generated_go_packages_json >/dev/null; then
+        # shellcheck source=SCRIPTDIR/config.sh
+        source "$_DSR_UPGRADE_VERIFY_DIR/config.sh" || return 3
+    fi
+    config=$(jq -ce '.language = "go"' <<< "$config") || return 4
+    platform=$(_upgrade_host_platform) || return 4
+    if [[ "$platform" == linux/* ]] && jq -e '.workspace_binaries_by_target | type == "object"' <<< "$config" >/dev/null; then
+        # shellcheck source=SCRIPTDIR/toolchain_detect.sh
+        source "$_DSR_UPGRADE_VERIFY_DIR/toolchain_detect.sh" || return 3
+        libc=$(_tc_bootstrap_linux_libc 2>/dev/null) || status=$?
+        if ((status == 5 || status == 124 || status >= 129)); then return 5; fi
+        ((status == 0)) || libc=''
+    fi
+    policy=$(_upgrade_go_providers "$platform" "$libc" "$primary" "$config") || return $?
+    names=$(jq -er '.providers[].name' <<< "$policy") || return 4
+    settings=$(jq -ce '.settings' <<< "$policy") || return 4
+    mapfile -t commands <<< "$names"
+    selected=$(_isb_source_entries go "$tree" "$primary" "$entry" --go-packages "$settings" "$subdir" "${commands[@]}") || return $?
+    mapfile -t entries <<< "$selected"
+    [[ "${#commands[@]}" == "${#entries[@]}" ]] || return 4
+    mkdir "$work/.build" || return 1
+    # Check the entire family before compiling. Each go list must name one
+    # executable package under the same module/workspace and build tags.
+    for i in "${!commands[@]}"; do
+        dir=${entries[i]}
+        _isb_run "$limit" "$work/.build/list-$i.log" _upgrade_capture_stdout \
+            "$work/.build/package-$i" _isb_in_dir "$tree" go list "$@" -f '{{.Name}}' "./$dir/" || return $?
+        [[ "$(cat "$work/.build/package-$i")" == main ]] || { log_error "Go package is not executable: $dir"; return 6; }
+    done
+    for i in "${!commands[@]}"; do
+        name=${commands[i]}
+        dir=${entries[i]}
+        output="$work/$name"
+        _isb_run "$limit" "$work/.build/compile-$i.log" _isb_in_dir "$tree" go build "$@" -o "$output" "./$dir/" || return $?
+        [[ -f "$output" && ! -L "$output" && -s "$output" && -x "$output" ]] || return 6
+        digest=$(_isb_sha256 "$output") || return 6
+        relative="$dir"
+        if [[ "$subdir" != . ]]; then
+            relative="$subdir"
+            [[ "$dir" == . ]] || relative+="/$dir"
+        fi
+        jq -nc --arg name "$name" --arg entry "$relative" --arg sha "$digest" \
+            '{name:$name,entry:$entry,sha256:$sha}' >> "$work/.build/providers.jsonl" || return 1
+    done
+    jq -sc --arg libc "$libc" '{libc:$libc,entries:.}' "$work/.build/providers.jsonl"
+)
+
 # Build the configured primary updater from a local checkout. Share installer
 # recipe/path admission and command supervision, but retain local verification
 # semantics: Go/Rust inputs need not be committed or have a pre-existing lock.
@@ -850,8 +933,8 @@ _upgrade_build_tool() (
     local repo_dir="$2"
     local binary_name="${3:-$tool_name}"
     local source_dir configuration='{}' selection config_file root tree subdir entry package language
-    local cargo_arguments limit="${DSR_BUILD_TIMEOUT:-3600}" status=0 log_file selected package_name go_tags_json go_tags_text go_tag_list
-    local bash_evidence=null
+    local cargo_arguments limit="${DSR_BUILD_TIMEOUT:-3600}" status=0 log_file selected go_tags_json go_tags_text go_tag_list
+    local bash_evidence=null go_evidence=null
     local -a cargo_options=() go_tags=() go_options=()
     command -v jq >/dev/null && command -v ps >/dev/null || return 3
     [[ "$limit" =~ ^[1-9][0-9]{0,4}$ ]] || return 4
@@ -979,23 +1062,8 @@ _upgrade_build_tool() (
         # otherwise change the program being verified.
         export GOENV=off GOWORK="${go_work:-off}" GOFLAGS='' GO111MODULE=on
         export GOTOOLCHAIN=local GOOS='' GOARCH=''
-        selected=$(_isb_source_entries go "$tree" "$binary_name" "$entry" "$binary_name") || return $?
-        mkdir "$tmpdir/.build" || return 1
-        log_debug "Building Go project..."
-        _isb_run "$limit" "$tmpdir/.build/package.log" _upgrade_capture_stdout \
-            "$tmpdir/.build/package-name" _isb_in_dir "$tree" \
-            go list ${go_options[@]+"${go_options[@]}"} -f '{{.Name}}' "./$selected" || status=$?
-        if ((status == 0)); then
-            package_name=$(cat "$tmpdir/.build/package-name") || status=$?
-            if ((status == 0)) && [[ "$package_name" != main ]]; then
-                log_error "Configured Go source entry is not one executable: $selected"
-                status=6
-            fi
-        fi
-        if ((status == 0)); then
-            _isb_run "$limit" "$tmpdir/.build/compile.log" _isb_in_dir "$tree" \
-                go build ${go_options[@]+"${go_options[@]}"} -o "$bin_path" "./$selected" || status=$?
-        fi
+        go_evidence=$(_upgrade_build_go_family "$configuration" "$tree" "$subdir" "$binary_name" \
+            "$entry" "$tmpdir" "$limit" ${go_options[@]+"${go_options[@]}"}) || status=$?
         if ((status == 0)); then
             (set -C; printf '%s\n' "$go_tags_json" > "$tmpdir/.build/go-tags.json") || status=$?
         fi
@@ -1043,7 +1111,8 @@ _upgrade_build_tool() (
 
     if ((status == 0)) && [[ -f "$bin_path" && -s "$bin_path" && -x "$bin_path" && ! -L "$bin_path" ]]; then
         if [[ "${4:-}" == --report ]]; then
-            jq -nc --arg path "$bin_path" --argjson bash_source "$bash_evidence" '{path:$path,bash_source:$bash_source}' || return 1
+            jq -nc --arg path "$bin_path" --argjson bash_source "$bash_evidence" --argjson go_source "$go_evidence" \
+                '{path:$path,bash_source:$bash_source,go_source:$go_source}' || return 1
         else
             printf '%s\n' "$bin_path"
         fi
@@ -1061,5 +1130,5 @@ export -f upgrade_verify_tool upgrade_verify_all upgrade_verify_json
 export -f _upgrade_command_cancelled _upgrade_check_succeeded _upgrade_extract_latest_version _upgrade_check_args _upgrade_has_explicit_check_args
 export -f _upgrade_tool_binary_name _upgrade_find_repo_dir _upgrade_build_tool _upgrade_source_cargo_arguments
 export -f _upgrade_build_bun_tool
-export -f _upgrade_host_platform _upgrade_bash_entries _upgrade_build_bash_tool
+export -f _upgrade_host_platform _upgrade_source_family _upgrade_bash_entries _upgrade_build_bash_tool _upgrade_go_providers _upgrade_build_go_family
 fi

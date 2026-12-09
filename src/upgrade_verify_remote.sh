@@ -54,7 +54,10 @@ _upgrade_host_recipe() {
                              else ["upgrade","--check"] end)} |
         reduce (["language","source_subdir","source_entry","source_package",
                 "source_features","source_no_default_features","source_go_tags"] +
-                (if $source.language == "bash" then ["workspace_binaries","workspace_binaries_by_target","target_triples"] else [] end))[] as $field
+                (if $source.language == "bash" or ($source.language == "go" and ($platform | startswith("windows/") | not))
+                 then ["workspace_binaries","workspace_binaries_by_target","target_triples"] else [] end) +
+                (if $source.language == "go" and ($platform | startswith("windows/") | not)
+                 then ["main_package","workspace_binary_packages","targets"] else [] end))[] as $field
             (.; if $source | has($field) then .[$field] = $source[$field] else . end) |
         select((.binary_name | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9_.+-]*$") and
                     (test("[[:cntrl:]]") | not)) and
@@ -90,10 +93,7 @@ _upgrade_host_recipe() {
         return 4
     fi
     source_path=$(jq -r .local_path <<< "$selected") || return 4
-    if jq -e '.language == "bash"' <<< "$selected" >/dev/null; then
-        _upgrade_bash_entries "$platform" '' "$(jq -r .binary_name <<< "$selected")" \
-            <<< "$selected" >/dev/null || { log_error "Invalid Bash updater family for $tool"; return 4; }
-    fi
+    _upgrade_host_family_valid "$platform" "$selected" || { log_error "Invalid updater family for $tool"; return 4; }
     [[ "$build_requested" != true ]] || path_platform="$platform"
     if [[ -n "$source_path" ]] && ! _upgrade_host_source_path_valid "$source_path" "$path_platform"; then
         log_error "Upgrade source path must be absolute for $tool on $host ($path_platform)"
@@ -286,7 +286,7 @@ _upgrade_host_windows_program() {
 _upgrade_host_execute() (
     local host="$1" config="$2" request="$3" host_timeout="$4"
     local platform connection destination program result status=0 diagnostics work code remote_command
-    local bash_providers=null libc
+    local bash_providers=null go_providers=null libc recipe
     local -a runner=()
     platform=$(jq -r .platform <<< "$config") || return 4
     connection=$(jq -r .connection <<< "$config") || return 4
@@ -335,10 +335,16 @@ _upgrade_host_execute() (
             bash_providers=$(jq -c '.config' <<< "$request" |
                 _upgrade_bash_entries "$platform" "$libc" "$(jq -r '.config.binary_name' <<< "$request")") || bash_providers=null
     fi
+    if [[ "$platform" != windows/* ]] && jq -e '.config.language == "go"' <<< "$request" >/dev/null &&
+       jq -e '.built_from_source == true' <<< "$result" >/dev/null 2>&1; then
+        libc=$(jq -er '.go_source.libc | strings | select(IN("","gnu","musl"))' <<< "$result") &&
+            recipe=$(jq -ce .config <<< "$request") &&
+            go_providers=$(_upgrade_go_providers "$platform" "$libc" "$(jq -r .binary_name <<< "$recipe")" "$recipe") || go_providers=null
+    fi
     # Accept only the selected tool, platform and version, and require the
     # worker process status to agree with its receipt. A stale or malformed
     # stdout record cannot turn a transport failure into successful checking.
-    if ! result=$(jq -ces --argjson request "$request" --argjson code "$status" --argjson providers "$bash_providers" '
+    if ! result=$(jq -ces --argjson request "$request" --argjson code "$status" --argjson providers "$bash_providers" --argjson go "$go_providers" '
         select(length == 1) | .[0] |
         select(type == "object" and .tool == $request.tool and
             .binary == $request.config.binary_name and .verification_exit_code == $code and
@@ -353,6 +359,14 @@ _upgrade_host_execute() (
             ($request.version=="" or .latest_version == ($request.version | ltrimstr("v"))))) |
         select((.built_from_source != true or $request.config.language != "go") or
             .go_tags == ($request.config.source_go_tags // [])) |
+        select(.status != "passed" or $request.config.language != "go" or ($request.expected_platform | startswith("windows/")) or
+            (if .built_from_source == true then
+                $go != null and (.go_source.entries as $entries | ($entries | type) == "array" and
+                  ($entries|map(.name)) == ($go.providers|map(.name)) and
+                  all(range($entries|length); . as $i | $entries[$i].entry as $path |
+                    ($go.providers[$i].paths | index($path) != null) and
+                    ($entries[$i].sha256 | type == "string" and test("\\A[0-9a-f]{64}\\z"))))
+             else .built_from_source == false and ($request.build_from_source | not) end)) |
         select(.status != "passed" or $request.config.language != "bash" or
             ((.built_from_source | type == "boolean") and
              (if .built_from_source then
@@ -508,14 +522,23 @@ upgrade_verify_hosts() (
     return "$status"
 )
 
-_upgrade_bash_plan_valid() {
-    local policies request platform primary
-    policies=$(jq -c '.checks[].request | select(.config.language == "bash")') || return 4
+_upgrade_host_family_valid() {
+    local platform="$1" config="$2" language primary
+    language=$(jq -r '.language // ""' <<< "$config") || return 4
+    primary=$(jq -er .binary_name <<< "$config") || return 4
+    case "$language" in
+        bash) _upgrade_bash_entries "$platform" '' "$primary" <<< "$config" >/dev/null ;;
+        go) [[ "$platform" == windows/* ]] || _upgrade_go_providers "$platform" '' "$primary" "$config" >/dev/null ;;
+    esac
+}
+
+_upgrade_source_plan_valid() {
+    local policies request platform
+    policies=$(jq -c '.checks[].request | select(.config.language | IN("bash","go"))') || return 4
     [[ -n "$policies" ]] || return 0
     while IFS= read -r request; do
         platform=$(jq -er .expected_platform <<< "$request") || return 4
-        primary=$(jq -er .config.binary_name <<< "$request") || return 4
-        jq -c .config <<< "$request" | _upgrade_bash_entries "$platform" '' "$primary" >/dev/null || return 4
+        _upgrade_host_family_valid "$platform" "$(jq -ce .config <<< "$request")" || return 4
     done <<< "$policies"
 }
 
@@ -577,7 +600,7 @@ upgrade_verify_hosts_plan() (
                         (.source_go_tags | type == "array" and length <= 64 and length == (unique | length) and
                             all(.[]; type == "string" and length > 0 and length <= 128 and
                                 test("\\A[A-Za-z0-9_][A-Za-z0-9_.]*\\z")))))))))
-    ' <<< "$plan" 2>/dev/null) || ! _upgrade_bash_plan_valid <<< "$plan"; then
+    ' <<< "$plan" 2>/dev/null) || ! _upgrade_source_plan_valid <<< "$plan"; then
         log_error 'Invalid retained upgrade verification plan'
         if $structured; then
             jq -nc --argjson dry "$dry_run" '

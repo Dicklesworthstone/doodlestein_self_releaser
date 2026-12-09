@@ -1318,6 +1318,12 @@ _isb_prepare_toolchain() {
 _isb_source_entries() (
     local language="$1" tree="$2" binary="$3" entry="$4"
     shift 4
+    local settings='' subdir=. mapped
+    if [[ ${1:-} == --go-packages ]]; then
+        [[ "$language" == go && $# -ge 3 ]] || return 4
+        settings=$2; subdir=$3; shift 3
+        _isb_relative_path "$subdir" || return 4
+    fi
     local name source_name selected primary windows=false
     local -a entries=()
     case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) windows=true ;; esac
@@ -1332,6 +1338,23 @@ _isb_source_entries() (
         $windows && source_name="${source_name%.exe}"
         selected=''
         $primary && selected="$entry"
+        if [[ -n "$settings" && -z "$selected" ]]; then
+            mapped=$(jq -er --arg name "$source_name" --argjson primary "$primary" '
+                .packages[$name] // (if $primary then .main else null end) // ""
+                | select(type == "string")' <<< "$settings") || return 4
+            if [[ -n "$mapped" ]]; then
+                [[ "$mapped" == . || "$mapped" == ./* ]] || return 4
+                selected="${mapped#./}"
+                _isb_relative_path "$selected" && [[ "$selected" != *...* ]] || return 4
+                if [[ "$subdir" != . ]]; then
+                    case "$selected" in
+                        "$subdir") selected=. ;;
+                        "$subdir/"*) selected="${selected#"$subdir"/}" ;;
+                        *) _isb_log "Go package $mapped is outside source_subdir $subdir"; return 4 ;;
+                    esac
+                fi
+            fi
+        fi
         if [[ -z "$selected" ]]; then
             case "$language" in
                 bash) selected="$source_name" ;;
