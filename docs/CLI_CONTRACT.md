@@ -530,6 +530,13 @@ Ordinary selection failures return 4; ordinary response or snapshot serializatio
 failures return 8. The JSON response is prepared before the completed snapshot
 is replaced, so a failed final parser cannot leave a successful observation.
 
+With `--startup-failures`, `dsr check` also searches runs created during
+the last hour. `details.startup_failures` lists tagged runs whose latest
+observed result for that workflow, event and tag is GitHub's
+`startup_failure` conclusion. An active run for the same route withholds
+this result. A discovered startup failure produces exit 1 and leaves the
+queue counts unchanged.
+
 Each throttled row includes `queue_reason: "workflow_queue"` for a queued
 workflow with a complete empty job inventory, or `queue_reason: "job_queue"`
 for stalled job dispatch in either workflow status. The latter
@@ -818,7 +825,12 @@ next stage. A raised queue threshold applies immediately; a lower threshold
 does not broaden an already launched worker's authority. Terminal recovery
 requires the explicit `upstream_failure` reason and a fresh observation of
 `failure`, `timed_out` or `startup_failure`; queue admission cannot silently
-become terminal recovery. The journal and fallback result retain the original
+become terminal recovery. To recover a release that failed before any
+queue observation, use `dsr watch --auto-fallback --startup-failures`.
+The worker checks for the exact `startup_failure` conclusion on the
+original attempt before each execution boundary. Deferred work and retries
+for this admission require the same option. `--confirm-polls` controls
+consecutive queue observations. The journal and fallback result retain the original
 admission, and `details.watch_observation` records the latest successful check
 or null after a refusal. These checks precede publication handoff; GitHub does
 not provide an atomic lock tying workflow state to release publication.

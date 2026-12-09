@@ -59,6 +59,22 @@
       "items": { "type": "string" },
       "description": "Repositories with healthy queue times"
     },
+    "startup_failures": {
+      "type": "array",
+      "description": "Recent tagged startup failures discovered with --startup-failures",
+      "items": {
+        "type": "object",
+        "required": ["repo", "run_id", "head_branch", "status", "conclusion", "created_at"],
+        "properties": {
+          "repo": { "type": "string" },
+          "run_id": { "type": "integer", "minimum": 1 },
+          "head_branch": { "type": "string" },
+          "status": { "const": "completed" },
+          "conclusion": { "const": "startup_failure" },
+          "created_at": { "type": "string", "format": "date-time" }
+        }
+      }
+    },
     "skipped": {
       "type": "array",
       "items": {

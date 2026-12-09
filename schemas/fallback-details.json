@@ -181,7 +181,7 @@
         "workflow_path": { "$ref": "#/$defs/workflow_path" },
         "event": { "enum": ["push", "release", "workflow_dispatch"] },
         "workflow_event_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
-        "reason": { "enum": ["throttled", "upstream_failure"] },
+        "reason": { "enum": ["throttled", "upstream_failure", "startup_failure"] },
         "status": { "enum": ["queued", "in_progress", "completed"] },
         "conclusion": { "enum": [null, "failure", "timed_out", "startup_failure"] },
         "threshold_seconds": { "type": "integer", "minimum": 0, "maximum": 9999999 },
@@ -286,7 +286,7 @@
         "repo": { "type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" },
         "version": { "type": "string", "pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+([.+-][0-9A-Za-z.+-]*)?$" },
         "git_sha": { "type": "string", "pattern": "^(?!0{40}$)[0-9a-f]{40}$" },
-        "reason": { "enum": ["throttled", "upstream_failure"] },
+        "reason": { "enum": ["throttled", "upstream_failure", "startup_failure"] },
         "threshold_seconds": { "type": "integer", "minimum": 0, "maximum": 9999999 }
       },
       "if": { "properties": { "reason": { "const": "throttled" } } },

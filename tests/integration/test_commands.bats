@@ -255,14 +255,22 @@ _routing_dsr() {
 # perform selection, pagination, validation, timing and JSON assembly.
 _mock_active_inventory() {
     export ACTIVE_FIXTURE_CASE="$1" GH_MAX_RETRIES=1 GH_RETRY_DELAY=0
-    jq -n --arg mode "$1" --arg old "$(_minutes_ago 15)" --arg fresh "$(_minutes_ago 1)" '
+    jq -n --arg mode "$1" --arg old "$(_minutes_ago 15)" --arg fresh "$(_minutes_ago 1)" \
+        --arg sha "${DSR_WATCH_PINNED_SHA:-1111111111111111111111111111111111111111}" '
         def run($id; $status; $time):
             {id:$id,status:$status,created_at:$time,run_started_at:$time,run_attempt:1,
              name:"Release",workflow_id:17,path:".github/workflows/release.yml",
              head_branch:"v1.2.3",head_sha:"1111111111111111111111111111111111111111",event:"push",
              html_url:("https://github.com/Dicklesworthstone/ntm/actions/runs/"+($id|tostring))};
         [range(1;21) | run(.;"completed";$fresh)] as $completed |
-        if ($mode | startswith("partition")) then
+        if $mode == "startup" then
+            [run(12345;"completed";$fresh) | .head_sha = $sha | .conclusion="startup_failure"] +
+            [run(8;"completed";$fresh) | .head_branch="main" | .conclusion="startup_failure"] +
+            [run(7;"completed";"2000-01-01T00:00:00Z") | .head_branch="v0.1.0" | .conclusion="startup_failure"] +
+            [run(12;"completed";$fresh) | .head_branch="v3.0.0" | .conclusion="failure"] +
+            [run(13;"completed";$old) | .head_branch="v2.0.0" | .conclusion="startup_failure"] +
+            [run(14;"completed";$fresh) | .head_branch="v2.0.0" | .conclusion="success"]
+        elif ($mode | startswith("partition")) then
             # A fresh burst fills all ten searchable pages. Only the older
             # run needs a job observation, so the normal CLI can exercise
             # the real run reader without 1,000 unrelated job requests.
@@ -302,6 +310,13 @@ fi
 desired=""
 [[ "$endpoint" == *status=queued* ]] && desired=queued
 [[ "$endpoint" == *status=in_progress* ]] && desired=in_progress
+[[ "$endpoint" == *status=completed* ]] && desired=completed
+if [[ "$desired" == completed && "$ACTIVE_FIXTURE_CASE" == startup-list-interrupted ]]; then
+    kill -TERM "$$"
+elif [[ "$desired" == completed && "$ACTIVE_FIXTURE_CASE" == startup-list-error ]]; then
+    printf 'gh: Bad gateway (HTTP 502)\n' >&2
+    exit 1
+fi
 limit=20
 [[ "$endpoint" == *per_page=100* ]] && limit=100
 page=$(sed -nE 's/.*[?&]page=([0-9]+).*/\1/p' <<< "$endpoint")
@@ -348,6 +363,85 @@ SCRIPT
     echo "$output" | jq -e '.details.throttled | length == 1 and .[0].run_id == 555'
     grep -q 'actions/workflows/release.yml/runs?per_page=100&status=queued&page=1' "$TEST_TMPDIR/gh.calls"
     grep -q 'status=in_progress&page=1' "$TEST_TMPDIR/gh.calls"
+}
+
+@test "startup recovery discovers a recent tagged startup failure and publishes its pinned source once" {
+    _watch_isolated_pipeline_fixture
+    _mock_active_inventory startup
+    run _routing_dsr --json check --tool ntm
+    assert_equal 0 "$status"
+    ! grep -q 'status=completed' "$TEST_TMPDIR/gh.calls"
+    run _routing_dsr --json check --tool ntm --startup-failures
+    assert_equal 1 "$status"
+    jq -e '.details.throttled == [] and .details.healthy == [] and
+        [.details.startup_failures[].run_id] == [12345] and
+        .details.startup_failures[0].conclusion == "startup_failure"' <<< "$output"
+    grep -q 'status=completed.*created=' "$TEST_TMPDIR/gh.calls"
+    _watch_upstream_run_json completed startup_failure "$DSR_WATCH_PINNED_SHA" > "$TEST_TMPDIR/watch-upstream.json"
+    DSR_WATCH_FIXTURE_REAL_CHECK=1 run _routing_watch '{}' --tool ntm --startup-failures --auto-fallback
+    assert_equal 0 "$status"
+    _watch_completed 12345
+    local attempt
+    attempt=$(jq -er '.attempts["12345"].attempt_id' "$DSR_STATE_DIR/triggered.json")
+    jq -e --arg sha "$DSR_WATCH_PINNED_SHA" '.exit_code == 0 and
+        .details.phases.release == "success" and .details.expected_sha == $sha and
+        .details.watch_admission.reason == "startup_failure"' "$DSR_STATE_DIR/watch-attempts/$attempt/result.json"
+    DSR_WATCH_FIXTURE_REAL_CHECK=1 run _routing_watch '{}' --tool ntm --startup-failures --auto-fallback
+    assert_equal 0 "$status"
+    assert_equal 1 "$(wc -l < "$TEST_TMPDIR/release.calls" | tr -d ' ')"
+}
+
+@test "startup recovery withdraws when the original run now reports an ordinary build failure" {
+    _watch_isolated_pipeline_fixture
+    _mock_active_inventory startup
+    _watch_upstream_run_json completed failure "$DSR_WATCH_PINNED_SHA" > "$TEST_TMPDIR/watch-upstream.json"
+    DSR_WATCH_FIXTURE_REAL_CHECK=1 run _routing_watch '{}' --tool ntm --startup-failures --auto-fallback
+    assert_equal 0 "$status"
+    _watch_completed 12345
+    [[ ! -e "$TEST_TMPDIR/build-source" && ! -e "$TEST_TMPDIR/release.calls" ]]
+    [[ -s "$TEST_TMPDIR/watch-admission.calls" ]]
+}
+
+@test "startup recovery keeps a proven queue on lookup error and withdraws it on interruption" {
+    harness_create_config
+    _setup_repos_d
+    _mock_active_inventory startup-list-error
+    run _routing_dsr --json check --tool ntm --startup-failures
+    assert_equal 1 "$status"
+    jq -e '.details | [.throttled[].run_id] == [555] and .startup_failures == [] and
+        any(.skipped[]; .reason == "failed to inspect recent completed workflows")' <<< "$output"
+    _mock_active_inventory startup-list-interrupted
+    run _routing_dsr --json check --tool ntm --startup-failures
+    assert_equal 5 "$status"
+    jq -e '.details | .throttled == [] and .startup_failures == [] and .healthy == []' <<< "$output"
+}
+
+@test "startup recovery honors original pending scope and conclusion when a slot opens" {
+    harness_create_config
+    _watch_configure_ntm
+    local candidates
+    candidates=$(_watch_multiple_runs_json | jq '.details |= {
+        throttled:[],startup_failures:([.throttled[1],.throttled[0]] |
+            map(. + {status:"completed",conclusion:"startup_failure"}))}')
+    DSR_WATCH_FIXTURE_WAIT="$TEST_TMPDIR/finish-startup" run _routing_watch "$candidates" \
+        --startup-failures --auto-fallback --max-concurrent 1
+    local first_status=$status
+    touch "$TEST_TMPDIR/finish-startup"
+    _watch_completed 12346
+    assert_equal 0 "$first_status"
+    jq -e '.pending["12345"].startup_failure == true' "$DSR_STATE_DIR/triggered.json"
+    _mock_watch_upstream_run "$(_watch_upstream_run_json completed failure)"
+    run _routing_watch '{"details":{"throttled":[]}}' --auto-fallback
+    assert_equal 0 "$status"
+    [[ ! -e "$TEST_TMPDIR/watch-upstream.calls" ]]
+    run _routing_watch '{"details":{"throttled":[]}}' --startup-failures --auto-fallback
+    assert_equal 0 "$status"
+    jq -e '.pending["12345"] != null and .attempts["12345"] == null' "$DSR_STATE_DIR/triggered.json"
+    _mock_watch_upstream_run "$(_watch_upstream_run_json completed startup_failure)"
+    run _routing_watch '{"details":{"throttled":[]}}' --startup-failures --auto-fallback
+    assert_equal 0 "$status"
+    _watch_completed 12345
+    jq -e '.pending == {} and .attempts["12345"].watch_admission.reason == "startup_failure"' "$DSR_STATE_DIR/triggered.json"
 }
 
 @test "active scan: an older throttled run after the first hundred is detected" {

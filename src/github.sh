@@ -1412,15 +1412,20 @@ _gh_workflow_jq() {
 # completed runs cannot hide an older queue. GitHub limits filtered searches
 # to 1,000 results per search. Split a larger status inventory by creation
 # time, requiring complete, disjoint results before returning any records.
-# Usage: gh_workflow_active_runs <owner/repo> [--workflow <name>]
+# Usage: gh_workflow_active_runs <owner/repo> [--workflow <name>] [--recent-completed <now-epoch>]
 gh_workflow_active_runs() {
-    local repo="${1:-}" workflow=""
+    local repo="${1:-}" workflow="" recent_completed=""
     [[ $# -gt 0 ]] && shift
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --workflow|-w)
                 [[ $# -ge 2 && -n "$2" ]] || return 4
                 workflow="$2"
+                shift 2
+                ;;
+            --recent-completed)
+                [[ "${2:-}" =~ ^[1-9][0-9]{3,10}$ ]] || return 4
+                recent_completed="$2"
                 shift 2
                 ;;
             *) _gh_log_error "Unknown active-run option: $1"; return 4 ;;
@@ -1443,7 +1448,35 @@ gh_workflow_active_runs() {
         runs=$(printf '%s\n' "$runs" "$window_runs" | _gh_workflow_jq -sc '
             add | reduce .[] as $run ({}; .[$run.id | tostring] = $run) | [.[]]') || return $?
     done
-    _gh_workflow_jq -c '{total_count: length, workflow_runs: .}' <<< "$runs"
+    if [[ -z "$recent_completed" ]]; then
+        _gh_workflow_jq -c '{total_count: length, workflow_runs: .}' <<< "$runs"
+        return
+    fi
+    # The workflow-runs API accepts the completed status filter, but not a
+    # startup_failure conclusion filter. Bound discovery to newly created
+    # runs, and admit only the exact conclusion from the complete inventory.
+    local bounds lower upper completed_status=0
+    bounds=$(_gh_workflow_jq -nr --argjson now "$recent_completed" \
+        '[$now - 3600,$now] | map(todateiso8601) | @tsv') || return $?
+    IFS=$'\t' read -r lower upper <<< "$bounds"
+    window_requests=0
+    _gh_workflow_active_window "$endpoint" completed "$lower" "$upper" || completed_status=$?
+    if ((completed_status != 0)); then
+        ((completed_status != 5)) || return 5
+        _gh_workflow_jq -c '{total_count:length,workflow_runs:.,startup_failures:[],
+            startup_failure_error:"failed to inspect recent completed workflows"}' <<< "$runs"
+        return
+    fi
+    printf '%s\n' "$runs" "$window_runs" | _gh_workflow_jq -cs '
+        .[1] as $completed | INDEX($completed[]; .id | tostring) as $finished |
+        (.[0] | map(select(.id as $id | $finished[$id | tostring] == null))) as $active |
+        {total_count:($active|length),workflow_runs:$active,
+         startup_failures:(($active + $completed) |
+            group_by([.workflow_id,.event,.head_branch]) |
+            map(select(all(.[]; .status == "completed")) | max_by([.created_at,.id]) |
+                select(.conclusion == "startup_failure" and
+                    (.head_branch | type == "string" and test("^v[0-9]+\\.[0-9]+\\.[0-9]+([.+-][0-9A-Za-z.+-]*)?$"))) |
+                {id,run_attempt,workflow_id,path,head_branch,head_sha,event,status,conclusion,created_at,html_url}))}'
 }
 
 # Write one admitted array to the caller's window_runs. Direct calls share a
@@ -1475,6 +1508,8 @@ _gh_workflow_active_window() {
             (.workflow_runs | type == "array" and length <= 100) and
             .total_count >= (.workflow_runs | length) and
             all(.workflow_runs[]; type == "object" and .status == $status and
+                (if $status == "completed" then (.conclusion | type == "string" and length > 0)
+                 else true end) and
                 (.id | type == "number" and . > 0 and floor == . and . <= 9007199254740991) and
                 (.created_at | type == "string" and
                     (if $lower == "" and $upper == "" then true else

@@ -1583,7 +1583,11 @@ _check_save_snapshot() {
         (reduce .[] as $r ({}; .[$r.repo | ascii_downcase] += [$r]) | [.[]]) as $groups |
         {checked_at: $at, threshold_seconds: $threshold, repos_checked: [$groups[][0].repo],
          throttled: [$groups[] | select(any(.[]; .status == "throttled")) | .[0].repo],
-         skipped: [$groups[] | select(any(.[]; .status == "error" or ((.job_errors // []) | length > 0))) | .[0].repo]}') || return $?
+         skipped: [$groups[] | select(any(.[]; .status == "error" or .startup_failure_error != null or
+            ((.job_errors // []) | length > 0))) | .[0].repo]} +
+         (if any(.[]; has("startup_failures")) then
+            {startup_failures:[$groups[] | select(any(.[]; (.startup_failures | length) > 0)) | .[0].repo]}
+          else {} end)') || return $?
     mkdir -p "$dir" 2>/dev/null || return 0
     tmp=$(mktemp "$dir/.last.XXXXXXXX" 2>/dev/null) || return 0
     if printf '%s\n' "$snapshot" > "$tmp" &&
@@ -1597,7 +1601,7 @@ _check_save_snapshot() {
 cmd_check() {
     local repos=() tool_filters=()
     local threshold=""
-    local all_workflows=false
+    local all_workflows=false startup_failures=false
 
     # Parse arguments
     while [[ $# -gt 0 ]]; do
@@ -1621,12 +1625,13 @@ cmd_check() {
                 all_workflows=true
                 shift
                 ;;
+            --startup-failures) startup_failures=true; shift ;;
             --help|-h)
                 cat << 'EOF'
 dsr check - Detect throttled GitHub Actions runs
 
 USAGE:
-    dsr check [<repo>...] [--repos repo1,repo2] [--threshold <sec>] [--all]
+    dsr check [<repo>...] [--repos repo1,repo2] [--threshold <sec>] [--all] [--startup-failures]
 
 OPTIONS:
     -r, --repos <list>      Comma-separated repos or tool names (default: all configured)
@@ -1634,6 +1639,7 @@ OPTIONS:
     -t, --threshold <sec>   Queue time threshold in seconds
                             (default: threshold_seconds from config, else 600)
     -a, --all               Check every workflow, not only each tool's release workflow
+    --startup-failures      Also find tagged runs created in the last hour that failed at startup
     --json                  JSON output (global flag)
 
 A configured tool's `workflow` names its release workflow; only that
@@ -1646,8 +1652,8 @@ EXAMPLES:
     dsr check --all --json
 
 EXIT CODES:
-    0  - No throttling detected
-    1  - Throttling detected
+    0  - No actionable workflow detected
+    1  - Throttling or a requested startup failure detected
     3  - Dependency error (gh not authenticated)
     4  - Invalid arguments
     5  - Authentication or workflow inspection interrupted
@@ -1847,7 +1853,7 @@ EOF
         fi
         $all_workflows && workflow=""
         local result
-        result=$(_check_repo "$repo" "$threshold" "$now" "${workflow##*/}")
+        result=$(_check_repo "$repo" "$threshold" "$now" "${workflow##*/}" "$startup_failures")
         local status=$?
 
         local projection_status=0
@@ -1865,7 +1871,7 @@ EOF
                     elif $route.path == $path then $route.owners[.event // ""]
                     else null end;
                 .tool = null |
-                (.queued_runs[]?, .stuck_runs[]?) |= (. + {tool:owner})
+                (.queued_runs[]?, .stuck_runs[]?, .startup_failures[]?) |= (. + {tool:owner})
             end' 3<<< "$line" <<< "$result" 2>/dev/null) || projection_status=$?
         if ((projection_status != 0)); then
             # An unsupervised parser crash withdraws the complete poll just
@@ -1912,7 +1918,8 @@ EOF
             _check_abort_observation "$?" 8 "$threshold" "Could not assemble the repository observations"
             return $?
         }
-        check_details=$(jq -c --argjson threshold "$threshold" --argjson interrupted "$interrupted" '. as $repos |
+        check_details=$(jq -c --argjson threshold "$threshold" --argjson interrupted "$interrupted" \
+            --argjson startup "$startup_failures" '. as $repos |
                 (reduce .[] as $r ({}; .[$r.repo | ascii_downcase] += [$r]) | [.[]]) as $groups |
                 {threshold_seconds: $threshold,
                  repos_checked: [$groups[][0].repo],
@@ -1931,12 +1938,17 @@ EOF
                      with_entries(select(.value != null))] end),
                  healthy: (if $interrupted then [] else [$groups[] | select(all(.[]; .status == "ok")) | .[0].repo] end),
                  skipped: [$repos[] | . as $repo |
-                     if ((.job_errors // []) | length) > 0 then
+                     (if .startup_failure_error != null then {repo:.repo,reason:.startup_failure_error} else empty end),
+                     (if ((.job_errors // []) | length) > 0 then
                          .job_errors[] | {repo:$repo.repo,run_id:.run_id,reason:.reason}
-                     elif .status == "error" then
+                     elif .status == "error" and .startup_failure_error == null then
                          {repo:.repo,reason:(.error // "check failed")}
-                     else empty end],
-                 repos: $repos}' <<< "$results_json") || {
+                     else empty end)],
+                 repos: $repos} + (if $startup then {startup_failures:
+                    (if $interrupted then [] else [$repos[] as $r | $r.startup_failures[]? |
+                        {repo:$r.repo,tool:(.tool // $r.tool),run_id:.id,run_attempt,workflow_id,
+                         workflow_path:.path,head_branch,head_sha,event,status,conclusion,created_at,html_url}]
+                     end)} else {} end)' <<< "$results_json") || {
             _check_abort_observation "$?" 8 "$threshold" "Could not summarize the repository observations"
             return $?
         }
@@ -2034,6 +2046,7 @@ _check_repo() {
     local runs_json
     local -a run_args=("$repo")
     [[ -n "$workflow" ]] && run_args+=(--workflow "$workflow")
+    [[ "${5:-false}" != true ]] || run_args+=(--recent-completed "$now")
     runs_json=$(gh_workflow_active_runs "${run_args[@]}")
     local fetch_status=$?
 
@@ -2061,7 +2074,7 @@ _check_repo() {
     local result
     result=$(jq -ce --arg repo "$repo" --arg workflow "$workflow" \
             --argjson now "$now" --argjson threshold "$threshold" '
-        .workflow_runs | map(
+        . as $inventory | .workflow_runs | map(
             (.created_at | fromdateiso8601) as $created |
             (if .run_started_at != null
              then (.run_started_at | fromdateiso8601) else $created end) as $start |
@@ -2073,7 +2086,8 @@ _check_repo() {
              age_seconds: $age, queue_reason:"workflow_queue",run_started_at: .run_started_at}
         ) |
         {queued_runs: map(select(.status == "queued")),
-         stuck_runs: map(select(.status == "in_progress"))} |
+         stuck_runs: map(select(.status == "in_progress"))} +
+        ($inventory | with_entries(select(.key == "startup_failures" or .key == "startup_failure_error"))) |
         . + {repo: $repo, workflow: (if $workflow == "" then null else $workflow end),
              threshold_seconds: $threshold, queued_count: (.queued_runs | length),
              stuck_in_progress_count: (.stuck_runs | length),
@@ -2130,8 +2144,10 @@ _check_repo() {
         .oldest_queued_seconds = ([.queued_runs[].age_seconds] | max // 0) |
         .oldest_queued_minutes = ((.oldest_queued_seconds / 60) | floor) |
         .status = (if .queued_count > 0 or .stuck_in_progress_count > 0 then "throttled"
-                   elif (.job_errors | length) > 0 then "error" else "ok" end) |
-        if .status == "error" then . + {error:"failed to inspect workflow jobs"} else . end') || analysis_status=$?
+                   elif (.startup_failures | length) > 0 then "startup_failure"
+                   elif (.job_errors | length) > 0 or .startup_failure_error != null then "error" else "ok" end) |
+        if .status == "error" then . + {error:(.startup_failure_error // "failed to inspect workflow jobs")}
+        else . end') || analysis_status=$?
     if ((analysis_status != 0)); then
         _check_observation_failure "$analysis_status" "$repo" "$workflow" "failed to assemble workflow observations"
         return $?
@@ -2145,7 +2161,7 @@ _check_repo() {
     fi
     printf '%s\n' "$result"
     case "$result_status" in
-        throttled) return 1 ;;
+        throttled|startup_failure) return 1 ;;
         error) return 8 ;;
         *) return 0 ;;
     esac
@@ -2173,6 +2189,8 @@ _check_print_result() {
         echo "$result" | jq -r '.queued_runs[:3][] | "    → \(.html_url)"' 2>/dev/null | while read -r url; do
             log_info "$url"
         done
+    elif [[ "$status" == startup_failure ]]; then
+        log_warn "$repo: tagged workflow failed during startup"
     else
         log_ok "$repo: OK (no throttling detected)"
     fi
@@ -2339,8 +2357,9 @@ _watch_load_triggered() {
                     (.key | test("^[1-9][0-9]{0,15}$")) and
                     ($state.runs[.key] == null) and (($state.attempts // {})[.key] == null) and
                     (.value | type == "object" and
-                        ((keys - ["workflow_event","workflow_id","workflow_path","run_attempt","prerelease_requested","draft_requested","post_release_requested"]) ==
+                        ((keys - ["workflow_event","workflow_id","workflow_path","run_attempt","prerelease_requested","draft_requested","post_release_requested","startup_failure"]) ==
                             ["head_sha","isolate_source","queued_epoch","repo","tool","version"]) and
+                        ((has("startup_failure") | not) or .startup_failure == true) and
                         ((has("prerelease_requested") | not) or (.prerelease_requested | type == "boolean")) and
                         ((has("draft_requested") | not) or (.draft_requested | type == "boolean")) and
                         ((has("post_release_requested") | not) or (.post_release_requested | post_release_request)) and
@@ -2982,7 +3001,7 @@ _watch_validate_admission_json() {
                 (.event | IN("push","release","workflow_dispatch")) and
                 (.payload | type == "object") and
                 (.payload_sha256 | type == "string" and test("^[0-9a-f]{64}$"))) and
-            (.reason | IN("throttled","upstream_failure")) and
+            (.reason | IN("throttled","upstream_failure","startup_failure")) and
             (.threshold_seconds | type == "number" and floor == .) and
             (if .reason == "throttled"
              then .threshold_seconds >= 1 and .threshold_seconds <= 9999999
@@ -3049,9 +3068,10 @@ _watch_admit_upstream() {
         log_error "Upstream identity or attempt changed for run $run_id; automatic fallback withheld"
         return 4
     fi
-    if [[ "$reason" == upstream_failure ]]; then
-        if ! jq -e '.status == "completed" and
-            (.conclusion | IN("failure","timed_out","startup_failure"))' <<< "$observed" >/dev/null; then
+    if [[ "$reason" == upstream_failure || "$reason" == startup_failure ]]; then
+        if ! jq -e --arg reason "$reason" '.status == "completed" and
+            (if $reason == "startup_failure" then .conclusion == "startup_failure"
+             else (.conclusion | IN("failure","timed_out","startup_failure")) end)' <<< "$observed" >/dev/null; then
             log_warn "Upstream run $run_id is no longer a completed failure; automatic recovery withheld"
             return 2
         fi
@@ -3166,9 +3186,10 @@ _watch_configured_repo_matches() {
 _watch_terminal_retry_runs() {
     local state="$1" check_output="$2" now="$3" candidates candidate record
     local include_pending="${4:-true}"
-    local run_id tool repo observed conclusion pending observed_status completion_exit workflow_path
+    local run_id tool repo observed conclusion pending observed_status completion_exit workflow_path recovery_reason
     candidates=$(printf '%s\n' "$state" "$check_output" | jq -sc \
-        --argjson tools "${_WATCH_TOOLS_JSON:-[]}" --argjson now "$now" --argjson maximum "$_WATCH_MAX_ATTEMPTS" --argjson include_pending "$include_pending" '
+        --argjson tools "${_WATCH_TOOLS_JSON:-[]}" --argjson now "$now" --argjson maximum "$_WATCH_MAX_ATTEMPTS" \
+        --argjson startup "${_WATCH_STARTUP_FAILURES:-false}" --argjson include_pending "$include_pending" '
         . as $inputs | ($inputs[1].details.throttled | map(.run_id | tostring)) as $observed |
         [($inputs[0].attempts | to_entries[] | . as $entry |
           select(.value.status == "failed" and .value.attempt < $maximum and
@@ -3178,7 +3199,8 @@ _watch_terminal_retry_runs() {
          (($inputs[0].pending // {}) | to_entries | sort_by(.value.queued_epoch,.key)[] | . as $entry |
           select($include_pending and ($observed | index($entry.key) | not)) |
           {run_id:.key,record:.value,pending:true})] | .[] |
-          select(.record.tool as $name | $tools == [] or ($tools | index($name)) != null)') || return 4
+          select(.record.tool as $name | $tools == [] or ($tools | index($name)) != null) |
+          select($startup or (.record.startup_failure != true and .record.watch_admission.reason != "startup_failure"))') || return 4
     [[ -n "$candidates" ]] || return 0
     while IFS= read -r candidate; do
         run_id=$(jq -r .run_id <<< "$candidate") || return 4
@@ -3273,11 +3295,16 @@ _watch_terminal_retry_runs() {
             continue
         fi
         conclusion=$(jq -r .conclusion <<< "$observed") || return 4
-        jq -c --arg run "$run_id" --arg conclusion "$conclusion" \
+        recovery_reason=upstream_failure
+        if jq -e '.startup_failure == true or .watch_admission.reason == "startup_failure"' <<< "$record" >/dev/null; then
+            [[ "$conclusion" == startup_failure ]] || continue
+            recovery_reason=startup_failure
+        fi
+        jq -c --arg run "$run_id" --arg conclusion "$conclusion" --arg reason "$recovery_reason" \
             --slurpfile observed /dev/fd/3 '
             . as $record |
             {run_id:$run,tool:$record.tool,repo:$record.repo,head_branch:$record.version,
-             head_sha:$record.head_sha,retry_reason:"upstream_failure",upstream_conclusion:$conclusion,
+             head_sha:$record.head_sha,retry_reason:$reason,upstream_conclusion:$conclusion,
              run_attempt:$observed[0].run_attempt,workflow_id:$observed[0].workflow_id,
              workflow_path:$observed[0].path,event:$observed[0].event}' \
             <<< "$record" 3<<< "$observed" || return 4
@@ -3331,6 +3358,7 @@ _watch_iteration() {
     # can write; the child still performs real configuration/API discovery.
     local check_output check_exit iteration_exit=0
     local -a check_args=(--json check)
+    [[ "${_WATCH_STARTUP_FAILURES:-false}" != true ]] || check_args+=(--startup-failures)
     local scoped_tool
     for scoped_tool in ${_WATCH_TOOLS[@]+"${_WATCH_TOOLS[@]}"}; do
         check_args+=(--tool "$scoped_tool")
@@ -3427,6 +3455,19 @@ _watch_iteration() {
         fi
     fi
 
+    if [[ "${_WATCH_STARTUP_FAILURES:-false}" == true ]]; then
+        # A terminal conclusion needs no queue-age confirmation. Once it is
+        # retained, the journal controls retry budget, cooldown and identity.
+        local startup_candidates
+        startup_candidates=$(jq -c --slurpfile states /dev/fd/3 --argjson tools "$scope" '
+            .details.startup_failures[]? | select(.status == "completed" and .conclusion == "startup_failure") |
+            select(.tool as $name | $tools == [] or ($tools | index($name)) != null) |
+            (.run_id | tostring) as $id |
+            select($states[0].attempts[$id] == null and $states[0].pending[$id] == null) |
+            . + {retry_reason:"startup_failure",upstream_conclusion:.conclusion}
+        ' <<< "$check_output" 3<<< "$state") || return 8
+        [[ -z "$startup_candidates" ]] || throttled_runs="${throttled_runs:+$throttled_runs$'\n'}$startup_candidates"
+    fi
     if $auto_fallback; then
         local terminal_retries include_pending=true
         # Waiting candidates cannot launch while every slot is occupied.
@@ -3507,6 +3548,13 @@ _watch_iteration() {
             log_error "Observed identity changed for run $run_id; automatic fallback blocked"
             continue
         fi
+        if [[ "$bound_record" != null ]] &&
+           jq -e '.startup_failure == true or .watch_admission.reason == "startup_failure"' <<< "$bound_record" >/dev/null; then
+            # A retired CLI option or an active row cannot expand an earlier
+            # startup-only admission into a more general recovery.
+            [[ "${_WATCH_STARTUP_FAILURES:-false}" == true ]] &&
+                jq -e '.retry_reason | IN("startup_failure","upstream_resolved")' <<< "$run" >/dev/null || continue
+        fi
         if [[ "$bound_record" != null ]] && ! _watch_retained_workflow_matches "$bound_record" "$run"; then
             log_warn "Run $run_id lacks unchanged original workflow identity and attempt custody; automatic fallback withheld"
             continue
@@ -3553,12 +3601,12 @@ _watch_iteration() {
             fi
             continue
         fi
-        if [[ "$retry_reason" == upstream_failure ]]; then
+        if [[ "$retry_reason" == upstream_failure || "$retry_reason" == startup_failure ]]; then
             log_info "Fallback is eligible for recovery: upstream run $run_id ($repo) completed with $(jq -r .upstream_conclusion <<< "$run")"
         else
             log_warn "Throttled run detected: $run_id ($repo)"
         fi
-        if ! $dry_run && [[ "$retry_reason" != upstream_failure && "${DSR_NOTIFY_ENABLED:-false}" == "true" ]]; then
+        if ! $dry_run && [[ -z "$retry_reason" && "${DSR_NOTIFY_ENABLED:-false}" == "true" ]]; then
             _watch_notify_event "watch.throttled" "warn" \
                 "Throttle detected" \
                 "Repo $repo run $run_id exceeded threshold" \
@@ -3634,8 +3682,8 @@ _watch_iteration() {
         elif ! watch_admission=$(jq -c --slurpfile event /dev/fd/3 '
                 {run_id:(.run_id | tostring),run_attempt,workflow_id,workflow_path,repo,version:.head_branch,git_sha:.head_sha,
                  workflow_event:$event[0],
-                 reason:(if .retry_reason == "upstream_failure" then "upstream_failure" else "throttled" end),
-                 threshold_seconds:(if .retry_reason == "upstream_failure" then 0 else .threshold_seconds end)}
+                 reason:(.retry_reason // "throttled"),
+                 threshold_seconds:(if .retry_reason != null then 0 else .threshold_seconds end)}
             ' <<< "$run" 3<<< "$workflow_event"); then
             return 4
         elif ! _watch_validate_admission_json "$watch_admission" "$repo" "$ref" "$sha"; then
@@ -3650,11 +3698,12 @@ _watch_iteration() {
                     --arg version "$ref" --arg sha "$sha" --argjson now "$now" --slurpfile admission /dev/fd/3 \
                     --argjson prerelease "$_WATCH_PRERELEASE" --argjson draft "$_WATCH_DRAFT" \
                     --argjson post_release "$_WATCH_POST_RELEASE_REQUEST" '
-                    .pending[$id] = {tool:$tool,repo:$repo,version:$version,head_sha:$sha,
+                    .pending[$id] = ({tool:$tool,repo:$repo,version:$version,head_sha:$sha,
                         isolate_source:true,queued_epoch:$now,workflow_event:$admission[0].workflow_event,
                         workflow_id:$admission[0].workflow_id,workflow_path:$admission[0].workflow_path,
                         run_attempt:$admission[0].run_attempt,prerelease_requested:$prerelease,draft_requested:$draft,
-                        post_release_requested:$post_release}' \
+                        post_release_requested:$post_release} +
+                        (if $admission[0].reason == "startup_failure" then {startup_failure:true} else {} end))' \
                         <<< "$state" 3<<< "$watch_admission") || return 4
                 _watch_save_triggered "$state" || return 4
             fi
@@ -3816,7 +3865,7 @@ _watch_command() {
     fi
     # The global --dry-run (dsr -n watch) never starts a fallback either.
     local dry_run="${DRY_RUN:-false}"
-    local auto_fallback=false
+    local auto_fallback=false _WATCH_STARTUP_FAILURES=false
     local once_mode=false
     local notify_methods="none"
 
@@ -3837,6 +3886,7 @@ _watch_command() {
                 auto_fallback=true
                 shift
                 ;;
+            --startup-failures) _WATCH_STARTUP_FAILURES=true; shift ;;
             --prerelease)
                 _WATCH_PRERELEASE=true
                 shift
@@ -3928,6 +3978,7 @@ OPTIONS:
     --interval, -i <sec>   Poll interval in seconds (default: 60)
     --auto-fallback        Start `dsr fallback` for each throttled release run
     --confirm-polls <N>    Require 1-32 consecutive stalled polls (default: 1)
+    --startup-failures     Discover tagged runs created in the last hour that failed at startup
     --prerelease           Require prerelease publication for automatic fallbacks
     --tool <name>          Monitor and recover only this configured tool (repeatable)
     --draft                Keep verified automatic releases as drafts for review
