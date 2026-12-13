@@ -136,6 +136,42 @@ test_main_help_stream_separation() {
     harness_teardown
 }
 
+# bd-1tv.23: inspect the descriptor Bash hands to the real help text reader,
+# then test a fresh child shell. No need to exhaust the machine's pipe memory.
+test_heredoc_policy() {
+    ((TESTS_RUN++))
+    local os="$1" expected="$2" output
+    shift 2
+    if (( BASH_VERSINFO[0] < 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] < 1) )); then
+        skip "Bash before 5.1 already uses files for here-documents"
+        return
+    fi
+    harness_setup
+    if output=$(env -i PATH="$PATH" HOME="$TEST_TMPDIR" TMPDIR="$TEST_TMPDIR" OSTYPE="$os" "$@" \
+        "$BASH" -s -- "$DSR_CMD" "$expected" <<'PROBE'
+expected=$2
+cat() {
+    if (( $# == 0 )); then
+        [[ ${BASH_COMPAT-unset} == "$expected" ]] || exit 1
+        if [[ $OSTYPE == darwin* ]]; then
+            probe='import os, stat, sys; sys.exit(not stat.S_ISREG(os.fstat(0).st_mode))'
+            python3 -c "$probe" || exit 1
+            "$BASH" -c 'python3 -c "$1" <<< child' _ "$probe" || exit 1
+        fi
+        printf 'checked descriptor\n'
+    fi
+    command cat "$@"
+}
+source "$1" --help
+PROBE
+    ) && [[ $output == *"checked descriptor"* && $output == *"USAGE:"* ]]; then
+        pass "here-document policy on $os with ${1:-default compatibility}"
+    else
+        fail "here-document policy on $os with ${1:-default compatibility}"
+    fi
+    harness_teardown
+}
+
 # ============================================================================
 # Tests: Main Version
 # ============================================================================
@@ -423,6 +459,11 @@ test_main_help
 test_main_help_shows_usage
 test_main_help_shows_all_subcommands
 test_main_help_stream_separation
+test_heredoc_policy darwin24 50
+test_heredoc_policy darwin24 50 BASH_COMPAT=5.1
+test_heredoc_policy darwin24 4.4 BASH_COMPAT=4.4
+test_heredoc_policy linux-gnu unset
+test_heredoc_policy linux-gnu 51 BASH_COMPAT=51
 
 echo ""
 echo "Version Tests:"

@@ -30,6 +30,18 @@
 
 set -uo pipefail
 
+# Bash 5.1+ can write a here-document into a pipe before starting its
+# reader. On a busy Mac the pipe may not grow to the expected size, leaving
+# the dispatcher blocked on its own write (bd-1tv.23). Use temporary files
+# before loading any modules and in child shells. Keep older caller modes.
+if [[ ${OSTYPE:-} == darwin* ]] &&
+    (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+    case ${BASH_COMPAT:-} in
+        3[1-9]|3.[1-9]|4[0-9]|4.[0-9]|50|5.0) export BASH_COMPAT ;;
+        *) export BASH_COMPAT=50 ;;
+    esac
+fi
+
 # Version
 DSR_VERSION="0.2.3"
 
