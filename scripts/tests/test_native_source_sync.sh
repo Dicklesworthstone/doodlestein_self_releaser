@@ -769,6 +769,10 @@ for method, probe_status in (('rsync', '0'), ('tar', '1')):
     check(method + ' uses the admitted transport only',
           [event['phase'] for event in result['events']] ==
           (['probe', 'mkdir', 'rsync'] if method == 'rsync' else ['probe', 'tar']))
+    check(method + ' keeps a dedicated SSH connection with bounded liveness checks at every step',
+          bool(result['events']) and all(
+              {'ControlPath=none', 'ControlMaster=no', 'ServerAliveInterval=15',
+               'ServerAliveCountMax=4'}.issubset(event['argv']) for event in result['events']))
 
 for status in (130, 143, 255):
     result = run('unix-tar-refused-' + str(status), 'sync', DSR_SYNC_TEST_PROBE_STATUS='1',

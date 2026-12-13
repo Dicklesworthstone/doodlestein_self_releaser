@@ -2823,6 +2823,11 @@ _act_validate_contract_source_identity() {
 
 # Shared ownership also protects health probes and post-release verification.
 _act_run_with_timeout() {
+    # All supervised SSH commands and SCP uploads/downloads, including
+    # native launchers, strict snapshots and artifact collection.
+    case "${2:-}" in
+        ssh|scp) set -- "$1" "$2" "${_DSR_SSH_OPTIONS[@]}" "${@:3}" ;;
+    esac
     run_with_timeout "$@"
 }
 
@@ -6074,7 +6079,7 @@ _act_transfer_source_tar() (
             cd "$local_path" && COPYFILE_DISABLE=1 tar czf - "$@" .
         fi
     } |
-        ssh -T -o ConnectTimeout="$_ACT_SSH_TIMEOUT" -o BatchMode=yes \
+        ssh -T "${_DSR_SSH_OPTIONS[@]}" -o ConnectTimeout="$_ACT_SSH_TIMEOUT" -o BatchMode=yes \
             -o StrictHostKeyChecking=accept-new "$ssh_destination" "$remote_extract_cmd"
     _act_source_sync_pipeline_status "${PIPESTATUS[@]}"
 )
@@ -6272,7 +6277,9 @@ _act_sync_source() (
     if [[ "$rsync_probe_status" -eq 0 ]]; then
         local rsync_remote_path="$remote_path"
         local -a rsync_io_opts=()
-        local rsync_transport="ssh -T -o ConnectTimeout=$_ACT_SSH_TIMEOUT -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
+        local rsync_transport
+        printf -v rsync_transport ' %s' "${_DSR_SSH_OPTIONS[@]}"
+        rsync_transport="ssh -T$rsync_transport -o ConnectTimeout=$_ACT_SSH_TIMEOUT -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
         if _act_is_windows_host "$host"; then
             # Resolve the receiver's configured mount convention before
             # creating directories or transferring any source bytes.
@@ -6282,7 +6289,6 @@ _act_sync_source() (
             # when the transport is a multiplexed ControlMaster channel. Use
             # blocking I/O on a dedicated connection for Windows receivers.
             rsync_io_opts=(--blocking-io)
-            rsync_transport+=" -o ControlMaster=no -o ControlPath=none"
         fi
 
         # rsync does not create the destination's parent directories, so make
@@ -6500,7 +6506,6 @@ _act_strict_snapshot_exec() {
         output=$(_act_run_with_timeout "$_ACT_SYNC_TIMEOUT" ssh -T \
             -o ConnectTimeout="$_ACT_SSH_TIMEOUT" -o BatchMode=yes \
             -o StrictHostKeyChecking=yes -o UpdateHostKeys=no \
-            -o ControlMaster=no -o ControlPath=none \
             "$destination" 'exec "$SHELL" -s' <<< "$wrapped") || status=$?
     fi
     if [[ "$status" -ne 0 ]]; then

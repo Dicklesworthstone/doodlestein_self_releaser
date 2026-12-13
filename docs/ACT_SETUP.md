@@ -321,6 +321,19 @@ For ordinary release planning, run
 These dry-run command tests use byte-bound manifest fixtures and the production
 configuration, naming and inventory validators, without remote requests.
 
+## SSH connection loss during builds
+
+DSR opens dedicated SSH connections for remote builds, source transfers
+(including rsync, tar and SCP), artifact collection and verification. An
+existing multiplexed session could otherwise supply its own keepalive settings.
+After 15 seconds without traffic, OpenSSH probes the server and allows four
+unanswered probes. Expect a broken link to fail in roughly a minute. A quiet
+compiler can keep running while the server answers the probes.
+
+The connection timeout still governs the handshake. The build and sync
+deadlines still bound a stalled command on a responsive host. A lost connection
+does not confirm whether the remote command finished.
+
 ## Git-aware ordinary source synchronization
 
 For ordinary source directories inside a Git worktree, rsync exclusions come

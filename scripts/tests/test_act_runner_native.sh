@@ -2266,6 +2266,9 @@ check('native retry: earlier partial destinations retain their bytes and inode i
       all(row['destination'] not in held for row in records))
 check('ordinary transfers are noninteractive and cannot drain the caller input',
       len(records) == 3 and all(row['stdin_bytes'] == 0 and 'BatchMode=yes' in row['arguments'] for row in records))
+check('SCP checks server liveness for binaries, archive members and companions',
+      len(records) == 3 and all({'ControlPath=none', 'ControlMaster=no', 'ServerAliveInterval=15',
+                                 'ServerAliveCountMax=4'}.issubset(row['arguments']) for row in records))
 print(f'Native artifact transfer: {checks-failures} passed, {failures} failed', flush=True)
 sys.exit(1 if failures else 0)
 PY

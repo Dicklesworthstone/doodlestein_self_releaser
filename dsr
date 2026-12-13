@@ -1217,7 +1217,7 @@ EOF
                 ;;
             ssh)
                 if [[ -n "$timeout_cmd" ]]; then
-                    if "$timeout_cmd" "$check_timeout" ssh -o ConnectTimeout="$ssh_timeout" -o BatchMode=yes "$ssh_host" "echo ok" &>/dev/null 2>&1; then
+                    if "$timeout_cmd" "$check_timeout" ssh "${_DSR_SSH_OPTIONS[@]}" -o ConnectTimeout="$ssh_timeout" -o BatchMode=yes "$ssh_host" "echo ok" &>/dev/null 2>&1; then
                         _add_check "ssh-$host" "ok" ", \"ssh_host\": \"$(_json_escape "$ssh_host")\""
                         log_ok "  $host: reachable ($ssh_host)"
                     else
@@ -1227,7 +1227,7 @@ EOF
                         warnings=$((warnings + 1))
                     fi
                 else
-                    if ssh -o ConnectTimeout="$ssh_timeout" -o BatchMode=yes "$ssh_host" "echo ok" &>/dev/null 2>&1; then
+                    if ssh "${_DSR_SSH_OPTIONS[@]}" -o ConnectTimeout="$ssh_timeout" -o BatchMode=yes "$ssh_host" "echo ok" &>/dev/null 2>&1; then
                         _add_check "ssh-$host" "ok" ", \"ssh_host\": \"$(_json_escape "$ssh_host")\""
                         log_ok "  $host: reachable ($ssh_host)"
                     else

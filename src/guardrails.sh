@@ -21,6 +21,13 @@
 
 set -uo pipefail
 
+# A connection timeout only covers the handshake. Detect a half-open link
+# during a quiet compile or transfer, independently of the job deadline.
+# A pre-existing multiplexed connection would use its master's keepalive
+# policy instead. Keep these fixed tokens safe for rsync's remote shell too.
+# shellcheck disable=SC2034  # consumed by the remote callers
+_DSR_SSH_OPTIONS=(-o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o ControlMaster=no -o ControlPath=none)
+
 # Exit codes (from AGENTS.md) - only declare if not already set
 if [[ -z "${EXIT_SUCCESS:-}" ]]; then
     readonly EXIT_SUCCESS=0

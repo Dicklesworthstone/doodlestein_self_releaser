@@ -824,7 +824,7 @@ canary_run_macos() {
 
     # Preserve interruption and transport status from the connectivity probe.
     local output status=0
-    _canary_run_with_timeout 5 ssh -o ConnectTimeout=3 -o BatchMode=yes "$host" "echo ok" \
+    _canary_run_with_timeout 5 ssh "${_DSR_SSH_OPTIONS[@]}" -o ConnectTimeout=3 -o BatchMode=yes "$host" "echo ok" \
         &>/dev/null || status=$?
     if [[ $status -ne 0 ]]; then
         log_error "Cannot connect to $host"
@@ -872,10 +872,10 @@ SCRIPT
     ) || return 1
     remote_cmd="bash -c $(_canary_shell_escape "$remote_script")"
     if $local_source; then
-        output=$(_canary_run_with_timeout "$CANARY_TIMEOUT" ssh -o ConnectTimeout=3 -o BatchMode=yes \
+        output=$(_canary_run_with_timeout "$CANARY_TIMEOUT" ssh "${_DSR_SSH_OPTIONS[@]}" -o ConnectTimeout=3 -o BatchMode=yes \
             "$host" "$remote_cmd" < "$installer_source" 2>&1) || status=$?
     else
-        output=$(_canary_run_with_timeout "$CANARY_TIMEOUT" ssh -o ConnectTimeout=3 -o BatchMode=yes \
+        output=$(_canary_run_with_timeout "$CANARY_TIMEOUT" ssh "${_DSR_SSH_OPTIONS[@]}" -o ConnectTimeout=3 -o BatchMode=yes \
             "$host" "$remote_cmd" </dev/null 2>&1) || status=$?
     fi
 

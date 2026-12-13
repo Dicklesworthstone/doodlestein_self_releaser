@@ -329,7 +329,7 @@ _upgrade_host_execute() (
             _upgrade_host_error "$request" 3 'SSH is required for the configured host' dependency
             return 3
         fi
-        run_with_timeout "$host_timeout" ssh -T -o BatchMode=yes -o ConnectTimeout=10 \
+        run_with_timeout "$host_timeout" ssh -T "${_DSR_SSH_OPTIONS[@]}" -o BatchMode=yes -o ConnectTimeout=10 \
             "$destination" "$remote_command" \
             < "$program" > "$work/result.json" 2> "$work/diagnostics" || status=$?
     fi

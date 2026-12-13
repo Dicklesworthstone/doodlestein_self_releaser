@@ -156,11 +156,20 @@ test_argv_bound_counts_bytes_at_the_boundary() {
         [[ "$LC_ALL" == "$1" && ${#3} -eq 30000 ]]' _ "$utf8_locale" "$ACT_RUNNER_MODULE" "$euros"
 }
 
+ssh_keepalives_enabled() {
+    local option
+    for option in ServerAliveInterval=15 ServerAliveCountMax=4 ControlMaster=no ControlPath=none; do
+        awk -v option="$option" 'previous == "-o" && $0 == option {found++}
+            {previous=$0} END {exit found != 1}' "$DSR_TEST_SSH_DIR/ssh.args" || return 1
+    done
+}
+
 test_small_command_keeps_argv() {
     TEST_LOCAL_HOST=false
     new_ssh_capture || return
     _act_ssh_exec test-host 'printf small' 30 </dev/null
     check "Small command keeps ssh -n" grep -qx -- '-n' "$DSR_TEST_SSH_DIR/ssh.args"
+    check "Small commands detect half-open SSH connections" ssh_keepalives_enabled
     check "Small command is the final ssh argument" test "$(tail -1 "$DSR_TEST_SSH_DIR/ssh.args")" = 'printf small'
     check "Small command sends nothing on stdin" test ! -s "$DSR_TEST_SSH_DIR/ssh.stdin"
 }
@@ -241,6 +250,7 @@ test_large_program_reaches_ssh_only_on_stdin() {
     _act_ssh_exec test-host "$program" 30 </dev/null
     local args="$DSR_TEST_SSH_DIR/ssh.args"
     check "ssh was invoked for the large program" test -s "$args"
+    check "Streamed build programs detect half-open SSH connections" ssh_keepalives_enabled
     # shellcheck disable=SC2016 # the remote command is literal
     check "Remote command is the login shell reading stdin" test "$(tail -1 "$args")" = 'exec "$SHELL" -s'
     check "Large program disables pty allocation (ssh -T)" grep -qx -- '-T' "$args"
