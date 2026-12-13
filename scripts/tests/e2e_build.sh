@@ -1594,6 +1594,67 @@ test_build_raw_archives_honor_source_date_epoch() {
     done
 }
 
+test_build_output_isolation() {
+    ((TESTS_RUN++))
+    if [[ "$HAS_YQ" != true ]]; then
+        skip "yq required for build output isolation"
+        return 0
+    fi
+    harness_setup
+    local original="$TEST_TMPDIR/original" link="$TEST_TMPDIR/lane-tool-v1.2.3"
+    local output="$TEST_TMPDIR/output" outside="$TEST_TMPDIR/outside" problems=()
+    local manifest="$output/lane-tool-v1.2.3-manifest.json"
+    seed_raw_lane_fixture "$TEST_TMPDIR/repo"
+    mkdir "$original" && ln -s "$original" "$link" || return 1
+    printf 'retain\n' > "$original/lane-tool"
+    local path
+    for path in "$link" "$link///.//"; do
+        exec_run run_lane_build lane-tool --version 1.2.3 --output-dir "$path"
+        [[ "$(exec_status)" == 4 && -L "$link" && ! -e "$TEST_TMPDIR/compiler.calls" &&
+           ! -e "$original/.dsr-build-purpose.json" && "$(cat "$original/lane-tool")" == retain ]] ||
+            problems+=("linked output reached compilation or modified its referent")
+    done
+
+    # Hold the real worker after admission, then leave a linked destination
+    # in its output. Collection must leave the build pending and resumable.
+    local ready="$TEST_TMPDIR/ready" proceed="$TEST_TMPDIR/continue" pid attempt status=0
+    printf 'preserve\n' > "$outside"
+    LANE_WORKER_READY="$ready" LANE_WORKER_CONTINUE="$proceed" \
+        run_lane_build lane-tool --version 1.2.3 --output-dir "$output" \
+        > "$TEST_TMPDIR/build.out" 2> "$TEST_TMPDIR/build.log" &
+    pid=$!
+    for ((attempt=0; attempt<300; attempt++)); do
+        [[ ! -f "$ready" ]] || break
+        sleep 0.05
+    done
+    if [[ ! -f "$ready" ]] || ! ln -s "$outside" "$output/lane-tool"; then
+        problems+=("worker setup")
+    fi
+    printf 'continue\n' > "$proceed"
+    wait "$pid" || status=$?
+    [[ "$status" == 1 && -L "$output/lane-tool" && "$(cat "$outside")" == preserve ]] ||
+        problems+=("linked artifact was accepted or overwritten")
+    lane_publication_matches "$output" "$manifest" false || problems+=("linked artifact permits publication")
+
+    # A pending run may need to replace a damaged regular output. Verify
+    # replacement cannot truncate an unrelated name for the same inode.
+    mv "$output/lane-tool" "$TEST_TMPDIR/held-link" && ln "$outside" "$output/lane-tool" ||
+        problems+=("hard link setup")
+    exec_run run_lane_build lane-tool --version 1.2.3 --output-dir "$output" --resume
+    [[ "$(exec_status)" == 0 && "$(cat "$outside")" == preserve &&
+       ! "$output/lane-tool" -ef "$outside" && "$(wc -l < "$TEST_TMPDIR/compiler.calls")" -eq 1 ]] ||
+        problems+=("resume modified the other name or repeated compilation")
+    lane_publication_matches "$output" "$manifest" true || problems+=("recovered output not sealed")
+    if [[ ${#problems[@]} -eq 0 ]]; then
+        pass "build refuses linked output and recovers partial collection without modifying other files"
+    else
+        fail "build output isolation: ${problems[*]}"
+        tail -12 "$TEST_TMPDIR/build.log"
+        exec_stderr | tail -12
+    fi
+    harness_teardown
+}
+
 test_build_packaging_resume_preserves_outputs() {
     ((TESTS_RUN++))
     if [[ "$HAS_YQ" != true ]]; then
@@ -2821,6 +2882,12 @@ PY
     harness_teardown
 }
 
+if [[ "${1:-}" == --output-isolation-only ]]; then
+    test_build_output_isolation
+    [[ "$TESTS_PASSED" == 1 && "$TESTS_FAILED" == 0 ]]
+    exit $?
+fi
+
 if [[ "${1:-}" == --git-checkout-only ]]; then
     test_build_uses_selected_checkout
     printf '\nBuild checkout identity: %s passed, %s failed, %s skipped\n' "$TESTS_PASSED" "$TESTS_FAILED" "$TESTS_SKIPPED"
@@ -2947,6 +3014,7 @@ test_build_inflight_is_not_publishable
 test_build_raw_archives_preserve_nested_payloads
 test_build_raw_archive_requires_zip
 test_build_raw_archives_honor_source_date_epoch
+test_build_output_isolation
 test_build_packaging_resume_preserves_outputs
 test_build_resumes_completed_publication_checkpoints
 test_build_sealed_manifest_is_required_unchanged

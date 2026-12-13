@@ -4926,7 +4926,12 @@ EOF
         _act_is_uuid "$build_run_id" || return 4
         output_dir="$state_dir/diagnostics/${tool_name}-${tag}/$build_run_id"
     fi
-    [[ "$output_dir" != "/" ]] && output_dir="${output_dir%/}"
+    # A trailing slash or "/." makes -L inspect a directory link's target.
+    # Keep the leaf visible for both fresh builds and checkpoint comparison.
+    while [[ "$output_dir" != / && ( "$output_dir" == */ || "$output_dir" == */. ) ]]; do
+        output_dir="${output_dir%/.}"
+        output_dir="${output_dir%/}"
+    done
 
     # Get targets from args or config
     local target_list
@@ -5380,9 +5385,15 @@ EOF
         fi
     fi
 
+    # Check again after selecting a possibly implicit resume destination, under
+    # the build lock. Never write purpose markers through a redirected leaf.
+    if [[ -z "$output_dir" || "$output_dir" == */ || "$output_dir" == */. ||
+          "${output_dir##*/}" == .. || -L "$output_dir" ]]; then
+        log_error "Build output must name a real directory: $output_dir"
+        return 4
+    fi
     if $build_release_contract_enabled; then
         local output_parent
-        output_dir="${output_dir%/}"
         output_parent=$(dirname "$output_dir")
         if $resume; then
             if [[ -z "$output_dir" || ! -d "$output_dir" || -L "$output_dir" ]]; then
@@ -5409,12 +5420,18 @@ EOF
         # verified against frozen receipts), and the strict path above already
         # requires a fresh directory. --sync-only builds nothing, so it must
         # leave the existing outputs where a following release expects them.
-        if ! $resume && ! $sync_only && [[ -d "$output_dir" && ! -L "$output_dir" ]] && \
-           [[ -n "$(find "$output_dir" -mindepth 1 -print -quit 2>/dev/null)" ]]; then
+        local prior_output=""
+        if ! $resume && ! $sync_only && [[ -d "$output_dir" ]] &&
+           ! prior_output=$(find "$output_dir" -mindepth 1 -print -quit); then
+            log_error "Cannot verify that the build output directory is empty: $output_dir"
+            return 1
+        fi
+        if [[ -n "$prior_output" ]]; then
             if [[ "$(basename "$output_dir")" == "${tool_name}-${tag}" ]]; then
                 local stale_output_dir
                 stale_output_dir="${output_dir}.stale-$(date -u +%Y%m%dT%H%M%SZ)-$$"
-                if [[ -e "$stale_output_dir" ]] || ! mv "$output_dir" "$stale_output_dir"; then
+                if [[ -e "$stale_output_dir" || -L "$stale_output_dir" ]] ||
+                   ! mv -- "$output_dir" "$stale_output_dir"; then
                     log_error "Output directory $output_dir holds artifacts from a previous build and could not be quarantined"
                     return 1
                 fi
@@ -5426,7 +5443,7 @@ EOF
                 return 1
             fi
         fi
-        if ! mkdir -p "$output_dir"; then
+        if ! mkdir -p -- "$output_dir" || [[ ! -d "$output_dir" || -L "$output_dir" ]]; then
             log_error "Failed to create output directory: $output_dir"
             return 1
         fi
@@ -5960,7 +5977,7 @@ EOF
                     log_error "Strict release artifact destination already exists: $name"
                     collect_failed=true
                     return 1
-                elif [[ -f "$dest" ]]; then
+                elif [[ -f "$dest" && ! -L "$dest" ]]; then
                     if cmp -s "$dest" "$src" 2>/dev/null; then
                         log_info "Artifact already present: $name"
                         collected_names["$name"]="$src"
@@ -5981,6 +5998,12 @@ EOF
                 collect_failed=true
                 return 1
             fi
+        fi
+
+        if [[ -L "$dest" || ( -e "$dest" && ! -f "$dest" ) ]]; then
+            log_error "Refusing a linked or non-regular artifact destination: $name"
+            collect_failed=true
+            return 1
         fi
 
         # Companions keep their literal configured basename. Copy through a
@@ -6045,10 +6068,25 @@ EOF
                 collected_names["$name"]="$src"
                 return 0
             fi
-            log_warn "Overwriting existing artifact: $name"
+            if ! $resume; then
+                log_error "Unexpected conflicting artifact in fresh build output: $name"
+                collect_failed=true
+                return 1
+            fi
+            log_warn "Replacing partial artifact on resume: $name"
         fi
 
-        if cp "$src" "$dest"; then
+        # Partial outputs can have other hard links. Stage the worker bytes
+        # on the same filesystem and rename, never truncate a retained inode.
+        if (
+            local stage
+            stage=$(mktemp -d "$output_dir/.dsr-collect.XXXXXXXX") || exit 1
+            trap 'rm -f -- "$stage/payload"; rmdir -- "$stage"' EXIT
+            trap 'exit 5' HUP INT TERM
+            cp -- "$src" "$stage/payload" && cmp -s "$src" "$stage/payload" || exit 1
+            [[ ! -L "$dest" && ( ! -e "$dest" || ( "$resume" == true && -f "$dest" ) ) ]] || exit 1
+            mv -f -- "$stage/payload" "$dest" && [[ -f "$dest" && ! -L "$dest" ]]
+        ); then
             collected_names["$name"]="$src"
             collected_count=$((collected_count + 1))
             return 0
