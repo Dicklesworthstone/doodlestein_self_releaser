@@ -101,6 +101,14 @@ act_orchestrate_build() {
     done
     [[ -n "$run" ]] || return 4
     rows=$(cat "$CASE_ROOT/producer.json") || return 4
+    # Model an unrelated executable left in the output on resume. It is
+    # neither a worker result nor an admitted alias source.
+    if [[ -f "$CASE_ROOT/retained" ]]; then
+        cp "$CASE_ROOT/retained" "$CASE_ROOT/output/rolefixture" || return 4
+    fi
+    if [[ -f "$CASE_ROOT/link-name" ]]; then
+        ln -s "$CASE_ROOT/unrelated" "$CASE_ROOT/output/$(cat "$CASE_ROOT/link-name")" || return 4
+    fi
     while IFS= read -r key; do keys+=("$key"); done < <(jq -r '.[].task_key' <<< "$rows")
     run=$(DSR_RUN_ID="$run" build_state_create "$tool" "$version" "${keys[@]}") || return 4
     build_state_update_status "$tool" "$version" running "$run" || return 4
@@ -155,7 +163,7 @@ def contents(path, format):
         return {row.name: stream.extractfile(row).read() for row in stream.getmembers() if row.isfile()}
 
 def exercise(label, desired='tar.gz', primary_format=None, matrix=False, missing=False, corrupt=False,
-             includes=False, companion_role=None, alternate_primary=False, same_bytes=False):
+             includes=False, companion_role=None, alternate_primary=False, same_bytes=False, loose=False, linked=None):
     base = work / label
     (base / 'config/repos.d').mkdir(parents=True)
     producer = base / 'producer'
@@ -183,6 +191,18 @@ def exercise(label, desired='tar.gz', primary_format=None, matrix=False, missing
         config['target_triples'] = {target: triples}
     if includes:
         config['include_files'] = ['LICENSE']
+    if loose:
+        # With an interior format token the alias has no archive suffix,
+        # requesting the loose executable alongside a versioned archive.
+        config['install_script_compat'] = '${name}-${ext}-${os}-${arch}'
+        (base / 'retained').write_bytes(binaries[1])
+        (base / 'retained').chmod(0o755)
+    if linked:
+        suffix = target.replace('/', '-')
+        name = 'rolefixture-' + ('1.2.3-' if linked == 'versioned' else '') + suffix
+        (base / 'link-name').write_text(name)
+        (base / 'unrelated').write_bytes(binaries[1])
+        (base / 'unrelated').chmod(0o600)
     save(base / 'config/repos.d/rolefixture.yaml', config)
     rows, original_primaries = [], []
     for index, triple in enumerate(triples if matrix else ['']):
@@ -196,7 +216,7 @@ def exercise(label, desired='tar.gz', primary_format=None, matrix=False, missing
             if corrupt:
                 primary.write_bytes(b'not an archive\n')
             elif primary_format:
-                archive(primary, primary_format, [('rolefixture', data, 0o755)])
+                archive(primary, primary_format, [('rolefixture', data, 0o644 if loose == 'not-executable' else 0o755)])
             else:
                 primary.write_bytes(data)
                 primary.chmod(0o755)
@@ -223,7 +243,11 @@ def exercise(label, desired='tar.gz', primary_format=None, matrix=False, missing
     check(label + ': companion source bytes stay unchanged', companion.read_bytes()==companion_bytes)
     for path, original in original_primaries:
         check(label + ': primary source stays unchanged ' + path.parent.name, path.read_bytes()==original)
-    if missing or corrupt or companion_role:
+    if linked:
+        check(label + ': linked destination and unrelated bytes and mode are preserved',
+              (base/'output'/(base/'link-name').read_text()).is_symlink() and
+              (base/'unrelated').read_bytes()==binaries[1] and stat.S_IMODE((base/'unrelated').stat().st_mode)==0o600)
+    if missing or corrupt or companion_role or loose == 'not-executable' or linked:
         check(label + ': invalid primary ownership refuses the build', process.returncode!=0)
         check(label + ': failed packaging grants no publication authority', marker['publishable'] is False and state['status']!='completed' and
               not (base/'output/rolefixture-v1.2.3-manifest.json').exists())
@@ -244,9 +268,19 @@ def exercise(label, desired='tar.gz', primary_format=None, matrix=False, missing
         extension = '' if desired=='binary' else '.'+desired
         versioned = 'rolefixture-1.2.3-'+suffix+extension
         alias = 'rolefixture-'+suffix+extension
+        if loose:
+            alias = 'rolefixture-' + desired + '-' + suffix
         check(label + ': complete primary naming for ' + suffix, all(name in inventory and (base/'output'/name).is_file() for name in (versioned,alias)))
         actual = (base/'output'/versioned).read_bytes()
-        check(label + ': installer alias binds primary bytes for ' + suffix, (base/'output'/alias).read_bytes()==actual)
+        if loose:
+            check(label + ': installer alias is the executable in the selected primary',
+                  inventory[alias]['archive_format'] == 'binary' and inventory[alias]['target'] == target and
+                  (base/'output'/alias).read_bytes() == binaries[index] and
+                  run([base/'output'/alias]).stdout == b'rolefixture primary\n')
+            check(label + ': retained executable stays untouched and unlisted', 'rolefixture' not in inventory and
+                  (base/'output/rolefixture').read_bytes() == binaries[1])
+        else:
+            check(label + ': installer alias binds primary bytes for ' + suffix, (base/'output'/alias).read_bytes()==actual)
         if desired=='binary':
             check(label + ': raw primary remains the compiled executable', actual==binaries[index])
         else:
@@ -267,6 +301,11 @@ cases = [
     ('raw-with-zip-companion', dict(desired='zip')),
     ('convert-primary-with-gzip-companion', dict(primary_format='tar.xz',includes=True)),
     ('preserve-prebuilt-primary', dict(primary_format='tar.gz')),
+    ('loose-prebuilt-primary', dict(primary_format='tar.gz', loose=True)),
+    ('loose-converted-primary', dict(primary_format='tar.xz', loose=True)),
+    ('loose-refuse-nonexecutable', dict(primary_format='tar.gz', loose='not-executable')),
+    ('linked-versioned-binary', dict(desired='binary', linked='versioned')),
+    ('linked-binary-alias', dict(desired='binary', linked='alias')),
     ('raw-binary-primary', dict(desired='binary')),
     ('variant-primary-ownership', dict(matrix=True)),
     ('missing-primary', dict(missing=True)),

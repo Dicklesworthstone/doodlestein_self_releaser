@@ -6235,6 +6235,10 @@ EOF
         if [[ "$compat_name" == "$src_name" ]]; then
             return 0
         fi
+        if [[ -n "${7:-}" ]] && ! _build_is_archive_ext "$compat_name"; then
+            _build_emit_binary_alias "$src_path" "$compat_name" "$output_dir" "$target" "$target_triple" "$7"
+            return $?
+        fi
 
         local compat_path="$output_dir/$compat_name"
         if ! _act_is_safe_basename "$compat_name" || [[ -L "$compat_path" || ( -e "$compat_path" && ! -f "$compat_path" ) ]]; then
@@ -6270,34 +6274,44 @@ EOF
         esac
     }
 
-    _build_emit_binary_alias() {
-        local src_path="$1"
-        local compat_name="$2"
-        local output_dir="$3"
-        local target="$4"
-        local target_triple="${5:-}"
-
-        [[ -z "$src_path" || -z "$compat_name" ]] && return 0
-
-        local compat_path="$output_dir/$compat_name"
-        if [[ -f "$compat_path" ]]; then
-            if cmp -s "$compat_path" "$src_path" 2>/dev/null; then
-                log_info "Binary alias already present: $compat_name"
-                _build_manifest_add_entry "$compat_path" "$target" "binary" "$target_triple"
-                return $?
+    # A loose installer asset belongs to its selected primary. A bare
+    # executable in the output directory may be a companion, another
+    # platform's payload, or a file retained from an earlier attempt.
+    _build_copy_binary_asset() (
+        local src_path="$1" destination="$2" target="$3" member="$4"
+        local payload archive_format
+        if [[ -n "$member" ]]; then
+            _act_is_safe_basename "$member" || return 1
+            archive_format=$(packaging_format_for_name "${src_path##*/}") || return 1
+            payload=$(mktemp -d "${destination%/*}/.dsr-executable.XXXXXXXX") || return 1
+            trap 'rm -rf -- "$payload"' EXIT
+            trap 'exit 5' HUP INT TERM
+            packaging_extract_payload "$src_path" "$archive_format" "$payload" || return 1
+            src_path="$payload/$member"
+            if [[ "$target" == windows/* ]]; then
+                _act_validate_target_binary "$src_path" "$target" || return 1
+            else
+                [[ -x "$src_path" ]] || return 1
             fi
-            log_warn "Binary alias exists with different content: $compat_name"
+        fi
+        [[ -f "$src_path" && ! -L "$src_path" && -s "$src_path" && ! -L "$destination" ]] || return 1
+        if [[ ! -e "$destination" ]]; then
+            _act_collect_stream_exclusive "$destination" 755 _act_stream_local_file "$src_path" >/dev/null || return 1
+        fi
+        [[ -f "$destination" && ! -L "$destination" ]] && cmp -s "$src_path" "$destination"
+    )
+
+    _build_emit_binary_alias() {
+        local src_path="$1" compat_name="$2" output_dir="$3" target="$4"
+        local target_triple="${5:-}" member="${6:-}"
+        local compat_path="$output_dir/$compat_name"
+        if ! _act_is_safe_basename "$compat_name" ||
+           ! _build_copy_binary_asset "$src_path" "$compat_path" "$target" "$member"; then
+            log_error "Cannot create or verify binary asset $compat_name from $src_path${member:+::$member} for $target"
             return 1
         fi
-
-        if cp "$src_path" "$compat_path"; then
-            log_info "Created binary alias: $compat_name"
-            _build_manifest_add_entry "$compat_path" "$target" "binary" "$target_triple"
-            return 0
-        fi
-
-        log_warn "Failed to create binary alias: $compat_name"
-        return 1
+        log_info "Verified binary asset: $compat_name"
+        _build_manifest_add_entry "$compat_path" "$target" "binary" "$target_triple"
     }
 
     # A typed companion may have the same container format and target as the
@@ -6481,29 +6495,6 @@ EOF
             *".exe") echo "exe" ;;
             *) return 0 ;;
         esac
-    }
-
-    _build_find_binary() {
-        local output_dir="$1"
-        local binary_name="$2"
-        local os="$3"
-        local candidate=""
-
-        if [[ "$os" == "windows" ]]; then
-            if [[ -f "$output_dir/${binary_name}.exe" ]]; then
-                candidate="$output_dir/${binary_name}.exe"
-            elif [[ -f "$output_dir/$binary_name" ]]; then
-                candidate="$output_dir/$binary_name"
-            fi
-        else
-            if [[ -f "$output_dir/$binary_name" ]]; then
-                candidate="$output_dir/$binary_name"
-            elif [[ -f "$output_dir/${binary_name}.exe" ]]; then
-                candidate="$output_dir/${binary_name}.exe"
-            fi
-        fi
-
-        [[ -n "$candidate" ]] && printf '%s\n' "$candidate"
     }
 
     # Complete a build lane's same-format archive that already occupies the
@@ -6837,13 +6828,9 @@ EOF
 
         local archive_path="$output_dir/$versioned_name"
 
-        local binary_path=""
-        if [[ -n "$binary_override" && -f "$binary_override" ]]; then
-            binary_path="$binary_override"
-        elif [[ -z "$target_triple" ]]; then
-            binary_path=$(_build_find_binary "$output_dir" "$binary_name" "$os" 2>/dev/null || echo "")
-        fi
-        if [[ -z "$binary_path" || ! -f "$binary_path" ]]; then
+        local binary_path="$binary_override" raw_member="$binary_name"
+        [[ "$os" != windows || "$raw_member" == *.exe ]] || raw_member+=.exe
+        if [[ -z "$binary_path" || ! -f "$binary_path" || -L "$binary_path" ]]; then
             log_error "Binary not found for $tool $target ${target_triple:-}; cannot package the requested variant"
             collect_failed=true
             return 1
@@ -6897,9 +6884,8 @@ EOF
                         "$archive_path" "$normalized_format" "$compat_name" \
                         "$output_dir" "$repo_path" "$target_triple" "${missing_includes[@]}" || return 1
                 fi
-                if [[ "$compat_name" != "$versioned_name" ]] && _build_is_archive_ext "$compat_name"; then
-                    _build_emit_compat_alias "$archive_path" "$compat_name" "$output_dir" "$target" "$format" "$target_triple" || return 1
-                fi
+                _build_emit_compat_alias "$archive_path" "$compat_name" "$output_dir" "$target" \
+                    "$format" "$target_triple" "$raw_member" || return 1
                 return 0
             fi
             if [[ -f "$archive_path" ]]; then
@@ -6912,11 +6898,9 @@ EOF
             fi
             if packaging_repack_archive "$binary_path" "$input_format" "$archive_path" "$normalized_format" "${repack_includes[@]}"; then
                 log_info "Rebuilt $format archive independently from $(basename "$binary_path") payload: $versioned_name"
-                _build_manifest_add_entry "$archive_path" "$target" "$format" "$target_triple"
-                if [[ -n "$compat_name" && "$compat_name" != "$versioned_name" ]] && \
-                   _build_is_archive_ext "$compat_name"; then
-                    _build_emit_compat_alias "$archive_path" "$compat_name" "$output_dir" "$target" "$format" "$target_triple" || collect_failed=true
-                fi
+                _build_manifest_add_entry "$archive_path" "$target" "$format" "$target_triple" || return 1
+                _build_emit_compat_alias "$archive_path" "$compat_name" "$output_dir" "$target" \
+                    "$format" "$target_triple" "$raw_member" || return 1
             else
                 log_error "Failed to rebuild $format archive from $(basename "$binary_path"): $archive_path"
                 collect_failed=true
@@ -6926,25 +6910,13 @@ EOF
         fi
 
         if [[ "$format" == "binary" ]]; then
-            if [[ -f "$archive_path" ]]; then
-                log_warn "Overwriting existing binary asset: $archive_path"
-            fi
-            if [[ "$binary_path" -ef "$archive_path" ]] || cp "$binary_path" "$archive_path"; then
-                chmod +x "$archive_path" 2>/dev/null || true
-                _build_manifest_add_entry "$archive_path" "$target" "binary" "$target_triple"
-                if [[ -n "$compat_name" && "$compat_name" != "$versioned_name" ]]; then
-                    _build_emit_binary_alias "$binary_path" "$compat_name" "$output_dir" "$target" "$target_triple" || collect_failed=true
-                fi
-            else
-                log_error "Failed to create binary asset: $archive_path"
-                collect_failed=true
-                return 1
+            _build_emit_binary_alias "$binary_path" "$versioned_name" "$output_dir" "$target" "$target_triple" || return 1
+            if [[ -n "$compat_name" && "$compat_name" != "$versioned_name" ]]; then
+                _build_emit_binary_alias "$binary_path" "$compat_name" "$output_dir" "$target" "$target_triple" || return 1
             fi
             return 0
         fi
 
-        local raw_member="$binary_name"
-        [[ "$os" != windows || "$raw_member" == *.exe ]] || raw_member+=.exe
         if ! _build_package_named_binary "$format" "$archive_path" "$binary_path" \
             "$raw_member" "$repo_path" "${include_files[@]}"; then
             log_error "Failed to package the named executable and configured includes for $tool $target ${target_triple:-}"
@@ -7066,7 +7038,7 @@ EOF
             # The primary's actual container determines whether it needs
             # repacking. A later musl row for this platform cannot make a
             # GNU xz archive look like an already-built gzip archive.
-            local existing_path="" existing_format=""
+            local existing_path=""
             existing_path=$(_build_find_manifest_artifact "$manifest_file" "$output_dir" "$target" "$format" "$primary_triple" 2>/dev/null || true)
             if [[ -z "$existing_path" && ! -f "$manifest_file" && -n "$versioned_name" && -f "$output_dir/$versioned_name" ]]; then
                 existing_path="$output_dir/$versioned_name"
@@ -7076,41 +7048,13 @@ EOF
                 collect_failed=true
                 return 1
             fi
-            if [[ -n "$existing_path" ]]; then
-                existing_format=$(packaging_format_for_name "${existing_path##*/}")
+            if [[ -z "$existing_path" && ! -f "$manifest_file" && -z "$primary_triple" ]]; then
+                # Only legacy worker scalars are comma-delimited. A selected
+                # manifest path may itself reside under a directory with commas.
+                existing_path=$(jq -r --arg t "$target" '.targets[]? | select(.platform == $t) | .artifact_path // empty' <<< "$result_json" | head -1)
+                existing_path="${existing_path%%,*}"
             fi
-            if [[ -n "$existing_format" && "$existing_format" == "$format" ]]; then
-                _build_package_archive_for_target "$tool" "$version" "$target" \
-                    "$output_dir" "$repo_path" "$binary_name" "$existing_path" "$primary_triple" || return 1
-                # A legacy installer can additionally name a loose executable
-                # beside the prebuilt archive.
-                if [[ -n "$compat_name" ]] && ! _build_is_archive_ext "$compat_name"; then
-                    local binary_path
-                    binary_path=$(_build_find_binary "$output_dir" "$binary_name" "$os" 2>/dev/null || echo "")
-                    if [[ -n "$binary_path" ]]; then
-                        _build_emit_binary_alias "$binary_path" "$compat_name" "$output_dir" "$target" "$primary_triple" || collect_failed=true
-                    else
-                        log_warn "Binary not found for $tool $target to create compat alias"
-                    fi
-                fi
-                continue
-            fi
-
-            local binary_override=""
-            if [[ -n "$existing_path" ]]; then
-                binary_override="$existing_path"
-            elif [[ -n "$primary_triple" ]]; then
-                binary_override=$(_build_find_manifest_artifact "$manifest_file" "$output_dir" "$target" "$format" "$primary_triple" 2>/dev/null || true)
-            else
-                binary_override=$(echo "$result_json" | jq -r --arg t "$target" '.targets[]? | select(.platform == $t) | .artifact_path // empty' 2>/dev/null | head -1)
-            fi
-            if [[ -n "$binary_override" && "$binary_override" == *","* ]]; then
-                binary_override="${binary_override%%,*}"
-            fi
-            if [[ -z "$binary_override" || ! -f "$binary_override" ]]; then
-                binary_override=""
-            fi
-            _build_package_archive_for_target "$tool" "$version" "$target" "$output_dir" "$repo_path" "$binary_name" "$binary_override" "$primary_triple" || return 1
+            _build_package_archive_for_target "$tool" "$version" "$target" "$output_dir" "$repo_path" "$binary_name" "$existing_path" "$primary_triple" || return 1
         done
     }
 
