@@ -1624,6 +1624,14 @@ does not authorize source execution or compiler setup. The option does not force
 source compilation when a verified release is usable, and cannot be combined
 with source modes that require offline operation or signed release artifacts.
 
+For callers that source `src/toolchain_detect.sh`, `toolchain_ensure LANGUAGE`
+only checks availability and the minimum version. Go and Rustup probes disable
+implicit compiler downloads. The global `toolchain_install` function and
+`toolchain_ensure --install` option have been removed. To prepare a compiler
+for one source build, use the installer options above. The source build driver
+calls `toolchain_bootstrap` with the selected source tree and a new private
+directory after checking consent.
+
 Bootstrap supports Linux and macOS on amd64 and arm64. Source builds require
 Bash 4+, Git, jq, ps and SHA-256 tooling; compiler acquisition additionally needs
 curl, Go extraction needs tar, and Bun extraction needs unzip. System linkers and

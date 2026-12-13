@@ -34,8 +34,6 @@ setup() {
   TEMP_DIR=$(cd "$TEMP_DIR" && pwd -P) || return 1
   # Suppress colors for consistent test output
   export NO_COLOR=1
-  # Reset to non-interactive mode for predictable behavior
-  _TC_NON_INTERACTIVE=true
 }
 
 teardown() {
@@ -399,56 +397,54 @@ test_detect_all_contains_all_toolchains() {
 }
 
 # ============================================================================
-# Tests: Installation Safety
+# Tests: Detection never installs global toolchains
 # ============================================================================
 
-test_install_rust_refuses_overwrite() {
-  # If Rust is installed, installation should refuse to overwrite
-  if command -v rustc &>/dev/null; then
-    # Should return non-zero (refusal to overwrite)
-    ! _tc_install_rust 2>/dev/null
-  else
-    # Skip test if Rust not installed
-    return 0
-  fi
+test_no_global_installer_api() {
+  local name
+  for name in toolchain_install _tc_install_rust _tc_install_go _tc_install_bun; do
+    if declare -F "$name" >/dev/null; then
+      printf 'Unexpected global installer: %s\n' "$name"
+      return 1
+    fi
+  done
+  declare -F toolchain_bootstrap >/dev/null
 }
 
-test_install_go_refuses_overwrite() {
-  # If Go is installed, installation should refuse to overwrite
-  if command -v go &>/dev/null; then
-    ! _tc_install_go 2>/dev/null
-  else
-    return 0
-  fi
-}
+test_ensure_rejects_install_without_prompting() (
+  local tc status answer
+  curl() { echo attempted >> "$TEMP_DIR/download"; return 22; }
+  exec <<< $'yes\nyes\nuntouched'
+  for tc in rust go bun; do
+    status=0
+    toolchain_ensure "$tc" --install || status=$?
+    [[ $status == 4 && ! -e "$TEMP_DIR/download" ]] || return 1
+  done
+  IFS= read -r answer && [[ "$answer" == yes ]] || return 1
+  IFS= read -r answer && [[ "$answer" == yes ]] || return 1
+  IFS= read -r answer && [[ "$answer" == untouched ]]
+)
 
-test_install_bun_refuses_overwrite() {
-  # If Bun is installed, installation should refuse to overwrite
-  if command -v bun &>/dev/null; then
-    ! _tc_install_bun 2>/dev/null
-  else
-    return 0
-  fi
-}
-
-test_toolchain_install_refuses_existing() {
-  # Test the main install function refuses to overwrite
-  # Pick first available toolchain
-  local tc=""
-  command -v rustc &>/dev/null && tc="rust"
-  command -v go &>/dev/null && tc="go"
-  command -v bun &>/dev/null && tc="bun"
-
-  if [[ -n "$tc" ]]; then
-    ! toolchain_install "$tc" --yes 2>/dev/null
-  else
-    return 0  # No toolchains to test
-  fi
-}
-
-test_toolchain_install_unknown_returns_error() {
-  ! toolchain_install "unknown_toolchain" --yes 2>/dev/null
-}
+# Instrument both Go queries and the Rustup proxy. The caller may have opted
+# into implicit downloads for its own commands, but discovery must not do so.
+test_detection_disables_implicit_compiler_downloads() (
+  export RUSTUP_AUTO_INSTALL=1 GOTOOLCHAIN=auto
+  rustc() {
+    [[ "$RUSTUP_AUTO_INSTALL" == 0 && "$*" == --version ]] || return 1
+    printf 'rustc 1.80.0\n'
+  }
+  go() {
+    [[ "$GOTOOLCHAIN" == local ]] || return 1
+    case "$*" in
+      version) printf 'go version go1.23.1 linux/amd64\n' ;;
+      'env GOROOT') printf '/local/go\n' ;;
+      *) return 1 ;;
+    esac
+  }
+  toolchain_ensure rust || return 1
+  toolchain_detect_go | jq -e '.version == "1.23.1" and .goroot == "/local/go"' >/dev/null || return 1
+  [[ "$RUSTUP_AUTO_INSTALL" == 1 && "$GOTOOLCHAIN" == auto ]]
+)
 
 # ============================================================================
 # Tests: Ensure Logic
@@ -464,7 +460,7 @@ test_ensure_returns_ok_when_installed() {
     meets_minimum=$(echo "$result" | jq -r '.meets_minimum')
     if [[ "$installed" == "true" && "$meets_minimum" == "true" ]]; then
       toolchain_ensure "$tc" 2>/dev/null
-      return 0
+      return $?
     fi
   done
   # Skip if no suitable toolchain found
@@ -472,24 +468,9 @@ test_ensure_returns_ok_when_installed() {
 }
 
 test_ensure_returns_error_when_missing() {
-  # Create a mock missing toolchain scenario by testing unknown
-  ! toolchain_ensure "unknown_toolchain" 2>/dev/null
-}
-
-# ============================================================================
-# Tests: Non-Interactive Mode
-# ============================================================================
-
-test_prompt_fails_in_noninteractive() {
-  _TC_NON_INTERACTIVE=true
-  ! _tc_prompt "Test question?" 2>/dev/null
-}
-
-test_noninteractive_respects_env() {
-  export NON_INTERACTIVE=true
-  # Source again to pick up env
-  _TC_NON_INTERACTIVE="${NON_INTERACTIVE:-false}"
-  [[ "$_TC_NON_INTERACTIVE" == "true" ]]
+  local status=0
+  toolchain_ensure "unknown_toolchain" 2>/dev/null || status=$?
+  [[ $status == 4 ]]
 }
 
 # ============================================================================
@@ -520,20 +501,6 @@ test_min_versions_defined() {
   [[ -n "$TOOLCHAIN_GO_MIN_VERSION" ]]
   [[ -n "$TOOLCHAIN_BUN_MIN_VERSION" ]]
   [[ -n "$TOOLCHAIN_NODE_MIN_VERSION" ]]
-}
-
-test_install_urls_defined() {
-  [[ -n "$TOOLCHAIN_RUST_INSTALL_URL" ]]
-  [[ -n "$TOOLCHAIN_GO_DOWNLOAD_URL" ]]
-  [[ -n "$TOOLCHAIN_BUN_INSTALL_URL" ]]
-  [[ -n "$TOOLCHAIN_NODE_DOWNLOAD_URL" ]]
-}
-
-test_install_urls_https() {
-  [[ "$TOOLCHAIN_RUST_INSTALL_URL" == https://* ]]
-  [[ "$TOOLCHAIN_GO_DOWNLOAD_URL" == https://* ]]
-  [[ "$TOOLCHAIN_BUN_INSTALL_URL" == https://* ]]
-  [[ "$TOOLCHAIN_NODE_DOWNLOAD_URL" == https://* ]]
 }
 
 # ============================================================================
@@ -2049,22 +2016,15 @@ main() {
   run_test "detect_all_contains_all_toolchains" test_detect_all_contains_all_toolchains
 
   echo ""
-  echo "Installation Safety:"
-  run_test "install_rust_refuses_overwrite" test_install_rust_refuses_overwrite
-  run_test "install_go_refuses_overwrite" test_install_go_refuses_overwrite
-  run_test "install_bun_refuses_overwrite" test_install_bun_refuses_overwrite
-  run_test "toolchain_install_refuses_existing" test_toolchain_install_refuses_existing
-  run_test "toolchain_install_unknown_returns_error" test_toolchain_install_unknown_returns_error
+  echo "Read-only toolchain checks:"
+  run_test "readonly_no_global_installer_api" test_no_global_installer_api
+  run_test "readonly_ensure_rejects_install_without_prompting" test_ensure_rejects_install_without_prompting
+  run_test "readonly_detection_disables_implicit_compiler_downloads" test_detection_disables_implicit_compiler_downloads
 
   echo ""
   echo "Ensure Logic:"
   run_test "ensure_returns_ok_when_installed" test_ensure_returns_ok_when_installed
   run_test "ensure_returns_error_when_missing" test_ensure_returns_error_when_missing
-
-  echo ""
-  echo "Non-Interactive Mode:"
-  run_test "prompt_fails_in_noninteractive" test_prompt_fails_in_noninteractive
-  run_test "noninteractive_respects_env" test_noninteractive_respects_env
 
   echo ""
   echo "Logging Functions:"
@@ -2074,8 +2034,6 @@ main() {
   echo ""
   echo "Constants:"
   run_test "min_versions_defined" test_min_versions_defined
-  run_test "install_urls_defined" test_install_urls_defined
-  run_test "install_urls_https" test_install_urls_https
 
   echo ""
   echo "Isolated source-toolchain bootstrap:"
