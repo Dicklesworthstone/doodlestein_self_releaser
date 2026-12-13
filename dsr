@@ -6331,8 +6331,24 @@ EOF
         fi
         if [[ ! -e "$destination" ]]; then
             _act_collect_stream_exclusive "$destination" 755 _act_stream_local_file "$src_path" >/dev/null || return 1
+        elif [[ "$target" != windows/* && ! -x "$destination" ]]; then
+            # A worker may already use the versioned name, or a retry may
+            # encounter an identical non-executable alias. Repair only this
+            # directory entry. chmod on the original also changes other links.
+            [[ -f "$destination" ]] && cmp -s "$src_path" "$destination" || return 1
+            (
+                local stage
+                stage=$(mktemp -d "${destination%/*}/.dsr-mode.XXXXXXXX") || exit 1
+                trap 'rm -f -- "$stage/executable"; rmdir -- "$stage"' EXIT
+                trap 'exit 5' HUP INT TERM
+                _act_collect_stream_exclusive "$stage/executable" 755 _act_stream_local_file "$src_path" >/dev/null &&
+                    [[ -f "$destination" && ! -L "$destination" ]] &&
+                    cmp -s "$stage/executable" "$destination" &&
+                    mv -f -- "$stage/executable" "$destination"
+            ) || return 1
         fi
-        [[ -f "$destination" && ! -L "$destination" ]] && cmp -s "$src_path" "$destination"
+        [[ -f "$destination" && ! -L "$destination" && ( "$target" == windows/* || -x "$destination" ) ]] &&
+            cmp -s "$src_path" "$destination"
     )
 
     _build_emit_binary_alias() {

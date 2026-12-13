@@ -110,6 +110,9 @@ act_orchestrate_build() {
     if [[ -f "$CASE_ROOT/link-name" ]]; then
         ln -s "$CASE_ROOT/unrelated" "$CASE_ROOT/output/$(cat "$CASE_ROOT/link-name")" || return 4
     fi
+    if [[ -f "$CASE_ROOT/hardlink-name" ]]; then
+        ln "$CASE_ROOT/unrelated" "$CASE_ROOT/output/$(cat "$CASE_ROOT/hardlink-name")" || return 4
+    fi
     while IFS= read -r key; do keys+=("$key"); done < <(jq -r '.[].task_key' <<< "$rows")
     run=$(DSR_RUN_ID="$run" build_state_create "$tool" "$version" "${keys[@]}") || return 4
     build_state_update_status "$tool" "$version" running "$run" || return 4
@@ -173,7 +176,7 @@ def pe_header(machine):
 
 def exercise(label, desired='tar.gz', primary_format=None, matrix=False, missing=False, corrupt=False,
              includes=False, companion_role=None, alternate_primary=False, same_bytes=False, loose=False, linked=None,
-             windows_machine=None):
+             windows_machine=None, repair_mode=False):
     target = 'windows/amd64' if windows_machine else host_target
     member = 'rolefixture.exe' if windows_machine else 'rolefixture'
     payloads = [pe_header(windows_machine)] if windows_machine else binaries
@@ -218,12 +221,18 @@ def exercise(label, desired='tar.gz', primary_format=None, matrix=False, missing
         (base / 'link-name').write_text(name)
         (base / 'unrelated').write_bytes(binaries[1])
         (base / 'unrelated').chmod(0o600)
+    if repair_mode:
+        (base / 'hardlink-name').write_text('rolefixture-' + target.replace('/', '-'))
+        (base / 'unrelated').write_bytes(binaries[0])
+        (base / 'unrelated').chmod(0o600)
     save(base / 'config/repos.d/rolefixture.yaml', config)
     rows, original_primaries = [], []
     for index, triple in enumerate(triples if matrix else ['']):
         directory = producer / str(index)
         directory.mkdir()
         primary = directory / ('rolefixture-1.2.3-' + target.replace('/', '-') + '.' + primary_format if primary_format else member)
+        if repair_mode:
+            primary = directory / ('rolefixture-1.2.3-' + target.replace('/', '-'))
         if alternate_primary:
             primary = directory / ('producer.' + primary_format)
         data = payloads[index]
@@ -234,7 +243,7 @@ def exercise(label, desired='tar.gz', primary_format=None, matrix=False, missing
                 archive(primary, primary_format, [(member, data, 0o644 if windows_machine or loose == 'not-executable' else 0o755)])
             else:
                 primary.write_bytes(data)
-                primary.chmod(0o755)
+                primary.chmod(0o600 if repair_mode else 0o755)
             original_primaries.append((primary, primary.read_bytes()))
         row = dict(platform=target,method='native',host='fixture',status='success',
                    task_key=target + ('@'+triple if triple else ''),artifact_paths=[] if missing else [str(primary)],
@@ -308,6 +317,14 @@ def exercise(label, desired='tar.gz', primary_format=None, matrix=False, missing
             check(label + ': installer alias binds primary bytes for ' + suffix, (base/'output'/alias).read_bytes()==actual)
         if desired=='binary':
             check(label + ': raw primary remains the compiled executable', actual==binaries[index])
+            if repair_mode:
+                check(label + ': pre-named raw executable and retained alias are runnable',
+                      all(os.access(base/'output'/name, os.X_OK) and
+                          run([base/'output'/name]).stdout == b'rolefixture primary\n' for name in (versioned, alias)))
+                check(label + ': mode repair leaves the producer and unrelated link unchanged',
+                      stat.S_IMODE(original_primaries[0][0].stat().st_mode) == 0o600 and
+                      stat.S_IMODE((base/'unrelated').stat().st_mode) == 0o600 and
+                      not (base/'unrelated').samefile(base/'output'/alias))
         else:
             expected = {member:payloads[index]}
             if includes:
@@ -322,6 +339,7 @@ def exercise(label, desired='tar.gz', primary_format=None, matrix=False, missing
         (base/'output'/row['name']).stat().st_size==row['size_bytes'] for row in manifest['artifacts']))
 
 cases = [
+    ('repair-raw-executable-mode', dict(desired='binary', repair_mode=True)),
     ('windows-zip-executable', dict(desired='zip', primary_format='zip', windows_machine=0x8664)),
     ('windows-raw-to-zip', dict(desired='zip', windows_machine=0x8664, includes=True)),
     ('windows-wrong-architecture', dict(desired='zip', primary_format='zip', windows_machine=0xaa64)),
