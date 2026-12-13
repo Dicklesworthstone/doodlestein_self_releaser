@@ -721,6 +721,9 @@ log_test "dsr _build_package_archive_for_target regression (extracted)"
 EXTRACTED="$TEMP_DIR/extracted_build_package_archive_for_target.sh"
 awk '/^    _build_package_archive_for_target\(\) \{/{flag=1} flag{print} flag && /^    \}$/ && !/_build_package_archive_for_target/{exit}' \
     "$PROJECT_ROOT/dsr" > "$EXTRACTED"
+# Use the production format resolver in both raw and prebuilt scenarios.
+awk '/^    _build_target_archive_format\(\) \{/{flag=1} flag{print} flag && /^    \}$/{exit}' \
+    "$PROJECT_ROOT/dsr" >> "$EXTRACTED"
 # Its in-place completion helper for release-named lane archives (GH#29).
 awk '/^    _build_complete_lane_archive\(\) \{/{flag=1} flag{print} flag && /^    \}$/{exit}' \
     "$PROJECT_ROOT/dsr" >> "$EXTRACTED"

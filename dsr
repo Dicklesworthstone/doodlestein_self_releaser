@@ -6288,13 +6288,13 @@ EOF
             trap 'exit 5' HUP INT TERM
             packaging_extract_payload "$src_path" "$archive_format" "$payload" || return 1
             src_path="$payload/$member"
-            if [[ "$target" == windows/* ]]; then
-                _act_validate_target_binary "$src_path" "$target" || return 1
-            else
-                [[ -x "$src_path" ]] || return 1
-            fi
         fi
         [[ -f "$src_path" && ! -L "$src_path" && -s "$src_path" && ! -L "$destination" ]] || return 1
+        if [[ "$target" == windows/* ]]; then
+            _act_validate_target_binary "$src_path" "$target" || return 1
+        elif [[ -n "$member" && ! -x "$src_path" ]]; then
+            return 1
+        fi
         if [[ ! -e "$destination" ]]; then
             _act_collect_stream_exclusive "$destination" 755 _act_stream_local_file "$src_path" >/dev/null || return 1
         fi
@@ -6495,6 +6495,27 @@ EOF
             *".exe") echo "exe" ;;
             *) return 0 ;;
         esac
+    }
+
+    # Resolve the same container for primary selection and packaging. A
+    # Windows .exe installer consumes the raw executable alongside the
+    # versioned archive. It does not override that archive's format.
+    _build_target_archive_format() {
+        local tool="$1" target="$2" repo_path="$3" format compat_ext
+        format=$(_build_get_archive_format "$tool" "${target%/*}") || return 1
+        compat_ext=$(_build_detect_compat_ext "$tool" "$repo_path")
+        if [[ -z "$compat_ext" ]]; then
+            compat_ext=$(_build_detect_install_ext "$tool" "$repo_path")
+        fi
+        if [[ -n "$compat_ext" && "$format" != "binary" ]]; then
+            if [[ "$compat_ext" == "exe" ]]; then
+                [[ "$target" == windows/* ]] || format="none"
+            elif [[ "$format" != "$compat_ext" ]]; then
+                log_warn "Archive format for $tool $target ($format) differs from installer ($compat_ext); using $compat_ext"
+                format="$compat_ext"
+            fi
+        fi
+        printf '%s\n' "$format"
     }
 
     # Complete a build lane's same-format archive that already occupies the
@@ -6767,24 +6788,10 @@ EOF
         arch="${target#*/}"
 
         local format
-        format=$(_build_get_archive_format "$tool" "$os") || {
+        format=$(_build_target_archive_format "$tool" "$target" "$repo_path") || {
             collect_failed=true
             return 1
         }
-
-        local compat_ext
-        compat_ext=$(_build_detect_compat_ext "$tool" "$repo_path")
-        if [[ -z "$compat_ext" ]]; then
-            compat_ext=$(_build_detect_install_ext "$tool" "$repo_path")
-        fi
-        if [[ -n "$compat_ext" && "$format" != "binary" ]]; then
-            if [[ "$compat_ext" == "exe" ]]; then
-                format="none"
-            elif [[ "$format" != "$compat_ext" ]]; then
-                log_warn "Archive format for $tool $target ($format) differs from installer ($compat_ext); using $compat_ext"
-                format="$compat_ext"
-            fi
-        fi
 
         if [[ -z "$format" || "$format" == "none" ]]; then
             return 0
@@ -6827,6 +6834,11 @@ EOF
         fi
 
         local archive_path="$output_dir/$versioned_name"
+        if [[ "$format" != binary && "${versioned_name,,}" == *.exe ]]; then
+            log_error "Refusing to put $format archive bytes in $versioned_name. Use archive_format: binary for a versioned executable."
+            collect_failed=true
+            return 1
+        fi
 
         local binary_path="$binary_override" raw_member="$binary_name"
         [[ "$os" != windows || "$raw_member" == *.exe ]] || raw_member+=.exe
@@ -6994,23 +7006,10 @@ EOF
                     (map(select(endswith("-gnu"))) + .) | .[0] // ""
                 ' "$manifest_file") || return 1
             fi
-            format=$(_build_get_archive_format "$tool" "$os") || {
+            format=$(_build_target_archive_format "$tool" "$target" "$repo_path") || {
                 collect_failed=true
                 return 1
             }
-
-            local compat_ext
-            compat_ext=$(_build_detect_compat_ext "$tool" "$repo_path")
-            if [[ -z "$compat_ext" ]]; then
-                compat_ext=$(_build_detect_install_ext "$tool" "$repo_path")
-            fi
-            if [[ -n "$compat_ext" && "$format" != "binary" ]]; then
-                if [[ "$compat_ext" == "exe" ]]; then
-                    format="none"
-                elif [[ "$format" != "$compat_ext" ]]; then
-                    format="$compat_ext"
-                fi
-            fi
 
             local naming_ext="$format"
             if [[ "$format" == "binary" ]]; then

@@ -465,8 +465,28 @@ cass-darwin-arm64.tar.gz
 rch-linux-x86_64.tar.gz
 ```
 
-If the compat pattern has **no archive extension**, dsr treats it as a raw binary alias
-(e.g., `ntm_darwin_arm64`), copying the built binary instead of an archive.
+When the rendered installer name has **no archive extension**, an ordinary
+build creates a separate binary asset. For a prebuilt archive, dsr extracts
+the configured executable from the selected primary archive. Files left
+in the output directory cannot supply that executable.
+
+For example, this Windows recipe produces both a versioned ZIP and a raw
+installer download.
+
+```yaml
+targets: [windows/amd64]
+binary_name: example
+archive_format: {windows: zip}
+artifact_naming: '${name}-${version}-${os}-${arch}'
+install_script_compat: '${name}-${os}-${arch}.exe'
+```
+
+For tool `example` at version `1.2.3`, the manifest lists
+`example-1.2.3-windows-amd64.zip` and `example-windows-amd64.exe`
+with separate checksums. The latter must match the ZIP's `example.exe`
+and pass the Windows executable and architecture checks. To ship a
+versioned executable without an archive, use `archive_format: binary`
+with a raw executable from the build worker.
 
 ### Checksums
 

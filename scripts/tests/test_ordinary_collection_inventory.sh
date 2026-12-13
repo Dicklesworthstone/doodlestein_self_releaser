@@ -21,6 +21,7 @@ from pathlib import Path
 import platform
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -35,7 +36,7 @@ machine = platform.machine()
 if platform.system() != 'Linux' or machine not in ('x86_64', 'aarch64'):
     print('SKIP: host ELF companion-packaging fixture requires Linux AMD64 or ARM64')
     raise SystemExit(0)
-target = 'linux/' + ('amd64' if machine == 'x86_64' else 'arm64')
+host_target = 'linux/' + ('amd64' if machine == 'x86_64' else 'arm64')
 triple_arch = 'x86_64' if machine == 'x86_64' else 'aarch64'
 triples = [triple_arch + '-unknown-linux-' + libc for libc in ('gnu', 'musl')]
 work = Path(tempfile.mkdtemp(prefix='dsr-companion-packaging-'))
@@ -162,8 +163,20 @@ def contents(path, format):
     with tarfile.open(path) as stream:
         return {row.name: stream.extractfile(row).read() for row in stream.getmembers() if row.isfile()}
 
+def pe_header(machine):
+    # Exercise the platform and executable checks without a Windows toolchain.
+    image = bytearray(512)
+    image[:2] = b'MZ'
+    struct.pack_into('<I', image, 60, 128)
+    struct.pack_into('<4sHHIIIHHH', image, 128, b'PE\0\0', machine, 1, 0, 0, 0, 240, 0x22, 0x20b)
+    return bytes(image)
+
 def exercise(label, desired='tar.gz', primary_format=None, matrix=False, missing=False, corrupt=False,
-             includes=False, companion_role=None, alternate_primary=False, same_bytes=False, loose=False, linked=None):
+             includes=False, companion_role=None, alternate_primary=False, same_bytes=False, loose=False, linked=None,
+             windows_machine=None):
+    target = 'windows/amd64' if windows_machine else host_target
+    member = 'rolefixture.exe' if windows_machine else 'rolefixture'
+    payloads = [pe_header(windows_machine)] if windows_machine else binaries
     base = work / label
     (base / 'config/repos.d').mkdir(parents=True)
     producer = base / 'producer'
@@ -186,7 +199,9 @@ def exercise(label, desired='tar.gz', primary_format=None, matrix=False, missing
                   binary_name='rolefixture', build_cmd='cc main.c -o rolefixture', targets=[target], act_job_map={target: None},
                   artifact_naming='${name}-${version}-' + ('${target_triple}' if matrix else '${os}-${arch}'),
                   install_script_compat='${name}-' + ('${target_triple}' if matrix else '${os}-${arch}'),
-                  archive_format={'linux': desired}, workspace_additional_artifacts={target:[dict(name=companion.name,format=companion_format)]})
+                  archive_format={target.split('/')[0]: desired}, workspace_additional_artifacts={target:[dict(name=companion.name,format=companion_format)]})
+    if windows_machine:
+        config['install_script_compat'] = '${name}-${os}-${arch}.exe'
     if matrix:
         config['target_triples'] = {target: triples}
     if includes:
@@ -208,15 +223,15 @@ def exercise(label, desired='tar.gz', primary_format=None, matrix=False, missing
     for index, triple in enumerate(triples if matrix else ['']):
         directory = producer / str(index)
         directory.mkdir()
-        primary = directory / ('rolefixture-1.2.3-' + target.replace('/', '-') + '.' + primary_format if primary_format else 'rolefixture')
+        primary = directory / ('rolefixture-1.2.3-' + target.replace('/', '-') + '.' + primary_format if primary_format else member)
         if alternate_primary:
             primary = directory / ('producer.' + primary_format)
-        data = binaries[index]
+        data = payloads[index]
         if not missing:
             if corrupt:
                 primary.write_bytes(b'not an archive\n')
             elif primary_format:
-                archive(primary, primary_format, [('rolefixture', data, 0o644 if loose == 'not-executable' else 0o755)])
+                archive(primary, primary_format, [(member, data, 0o644 if windows_machine or loose == 'not-executable' else 0o755)])
             else:
                 primary.write_bytes(data)
                 primary.chmod(0o755)
@@ -247,13 +262,17 @@ def exercise(label, desired='tar.gz', primary_format=None, matrix=False, missing
         check(label + ': linked destination and unrelated bytes and mode are preserved',
               (base/'output'/(base/'link-name').read_text()).is_symlink() and
               (base/'unrelated').read_bytes()==binaries[1] and stat.S_IMODE((base/'unrelated').stat().st_mode)==0o600)
-    if missing or corrupt or companion_role or loose == 'not-executable' or linked:
+    if missing or corrupt or companion_role or loose == 'not-executable' or linked or windows_machine == 0xaa64:
         check(label + ': invalid primary ownership refuses the build', process.returncode!=0)
         check(label + ': failed packaging grants no publication authority', marker['publishable'] is False and state['status']!='completed' and
               not (base/'output/rolefixture-v1.2.3-manifest.json').exists())
         check(label + ': refusal preserves collected companion bytes', (base/'output'/companion.name).read_bytes()==companion_bytes)
         if companion_role:
             check(label + ': refusal identifies the reserved-name conflict', b'collides with a configured additional artifact' in process.stderr)
+        if windows_machine:
+            check(label + ': wrong architecture never becomes an installer executable',
+                  b'PE format/architecture does not match' in process.stderr and
+                  not (base/'output/rolefixture-windows-amd64.exe').exists())
         return
     check(label + ': build command succeeds', process.returncode==0)
     result = json.loads(process.stdout)
@@ -268,11 +287,17 @@ def exercise(label, desired='tar.gz', primary_format=None, matrix=False, missing
         extension = '' if desired=='binary' else '.'+desired
         versioned = 'rolefixture-1.2.3-'+suffix+extension
         alias = 'rolefixture-'+suffix+extension
+        if windows_machine:
+            alias = 'rolefixture-' + suffix + '.exe'
         if loose:
             alias = 'rolefixture-' + desired + '-' + suffix
         check(label + ': complete primary naming for ' + suffix, all(name in inventory and (base/'output'/name).is_file() for name in (versioned,alias)))
         actual = (base/'output'/versioned).read_bytes()
-        if loose:
+        if windows_machine:
+            check(label + ': ZIP and executable have separate identities and exact payloads',
+                  inventory[versioned]['archive_format'] == 'zip' and inventory[alias]['archive_format'] == 'binary' and
+                  inventory[alias]['target'] == target and (base/'output'/alias).read_bytes() == payloads[index])
+        elif loose:
             check(label + ': installer alias is the executable in the selected primary',
                   inventory[alias]['archive_format'] == 'binary' and inventory[alias]['target'] == target and
                   (base/'output'/alias).read_bytes() == binaries[index] and
@@ -284,7 +309,7 @@ def exercise(label, desired='tar.gz', primary_format=None, matrix=False, missing
         if desired=='binary':
             check(label + ': raw primary remains the compiled executable', actual==binaries[index])
         else:
-            expected = {'rolefixture':binaries[index]}
+            expected = {member:payloads[index]}
             if includes:
                 expected['LICENSE']=(source/'LICENSE').read_bytes()
             check(label + ': archive contains the exact primary payload for ' + suffix, contents(base/'output'/versioned,desired)==expected)
@@ -297,6 +322,9 @@ def exercise(label, desired='tar.gz', primary_format=None, matrix=False, missing
         (base/'output'/row['name']).stat().st_size==row['size_bytes'] for row in manifest['artifacts']))
 
 cases = [
+    ('windows-zip-executable', dict(desired='zip', primary_format='zip', windows_machine=0x8664)),
+    ('windows-raw-to-zip', dict(desired='zip', windows_machine=0x8664, includes=True)),
+    ('windows-wrong-architecture', dict(desired='zip', primary_format='zip', windows_machine=0xaa64)),
     ('raw-with-gzip-companion', {}),
     ('raw-with-zip-companion', dict(desired='zip')),
     ('convert-primary-with-gzip-companion', dict(primary_format='tar.xz',includes=True)),
