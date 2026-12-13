@@ -6220,6 +6220,40 @@ EOF
         extra_manifest_entries+=("$artifact_json")
     }
 
+    # Feed the packaged rows over stdin. Even a few hundred legal release
+    # names can push the serialized inventory past the per-argument limit.
+    # A rebuilt archive can change bytes, but it cannot acquire a different
+    # platform or variant. Keep the first occurrence's order and final bytes.
+    _build_merge_packaged_artifacts() {
+        local manifest="$1"
+        printf '%s\n' "${extra_manifest_entries[@]}" |
+            jq -ces --slurpfile source "$manifest" --argjson count "${#extra_manifest_entries[@]}" '
+                def same_owner($a; $b):
+                    $a.target == $b.target and
+                    (($a.target_triple // "") == "" or ($b.target_triple // "") == "" or
+                     $a.target_triple == $b.target_triple);
+                if length != $count or ($source | length) != 1 or
+                    ($source[0].artifacts | type) != "array"
+                then error("incomplete packaged artifact inventory") else . end |
+                reduce .[] as $e ({order:[], latest:{}};
+                    if .latest[$e.name] == null then .order += [$e.name]
+                    elif same_owner(.latest[$e.name]; $e) then .
+                    else error("conflicting packaged owners for \($e.name)") end |
+                    .latest[$e.name] = $e) |
+                .latest as $latest |
+                (INDEX($source[0].artifacts[]; .name)) as $present |
+                [.order[] | select($present[.] == null) | $latest[.]] as $added |
+                $source[0] |
+                ([.artifacts[] | . as $old | $latest[.name] |
+                    select(. != null and (.sha256 != $old.sha256 or .size_bytes != $old.size_bytes))] | length) as $refreshed |
+                {refreshed:$refreshed, added:($added | length), manifest:(
+                    .artifacts |= (map(. as $old | $latest[.name] as $new |
+                        if $new == null then .
+                        elif same_owner($old; $new) then . + ($new | {sha256, size_bytes})
+                        else error("packaging changed owner of \($old.name)") end) + $added)
+                )}'
+    }
+
     _build_emit_compat_alias() {
         local src_path="$1"
         local compat_name="$2"
@@ -7205,21 +7239,8 @@ EOF
         # Packaging can rebuild a collected archive in place (GH#29), so the
         # last packaged row for a name describes its final bytes: refresh the
         # digest and size of a row already in the manifest, append the rest.
-        local extra_json merge_result merged
-        extra_json=$(printf '%s\n' "${extra_manifest_entries[@]}" | jq -s '.')
-        if merge_result=$(jq -c --argjson extra "$extra_json" '
-            (reduce $extra[] as $e ({}; .[$e.name] = $e)) as $latest |
-            (reduce $extra[] as $e ([]; if any(.[]; . == $e.name) then . else . + [$e.name] end)) as $order |
-            ((.artifacts // []) | map(.name)) as $present |
-            ((.artifacts // []) | map(select($latest[.name] != null and
-                ($latest[.name].sha256 != .sha256 or $latest[.name].size_bytes != .size_bytes))) | length) as $refreshed |
-            ($order | map(select(. as $n | $present | any(.[]; . == $n) | not))) as $added |
-            {refreshed: $refreshed, added: ($added | length), manifest: (
-                .artifacts = (((.artifacts // []) | map(
-                    if $latest[.name] != null
-                    then . + {sha256: $latest[.name].sha256, size_bytes: $latest[.name].size_bytes}
-                    else . end)) + ($added | map($latest[.])))
-            )}' "$manifest_file") && \
+        local merge_result merged
+        if merge_result=$(_build_merge_packaged_artifacts "$manifest_file") && \
            merged=$(jq '.manifest' <<< "$merge_result") && \
            printf '%s\n' "$merged" > "$manifest_file"; then
             local refreshed_count added_count

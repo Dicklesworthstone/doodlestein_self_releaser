@@ -419,6 +419,11 @@ operation=$1; shift
 case "$operation" in
     receipts) _act_result_artifact_receipts "$(cat "$1")" > "$2" ;;
     manifest) act_generate_manifest "$(cat "$1")" "$2" ;;
+    merge)
+        source <(awk '/^    _build_merge_packaged_artifacts\(\)/ {copy=1}
+                       copy {print} copy && /^    }$/ {exit}' "$root/dsr") || exit 90
+        mapfile -t extra_manifest_entries < <(jq -c '.[]' "$2")
+        _build_merge_packaged_artifacts "$1" > "$3" ;;
     collected) _act_verify_collected_manifest "$@" ;;
     trailing-collected)
         jq() {
@@ -481,6 +486,29 @@ for count in (1, inventory_count):
         save(work / 'assembled-artifacts.json', assembled)
         check('the complete real artifact array exceeds the single-argument limit',
               len(json.dumps(assembled, indent=2).encode()) > 131072)
+
+# Model an archive completed in place plus newly packaged assets. Existing
+# rows keep their metadata and position, new rows retain first-seen order.
+initial = json.loads((work / 'manifest-1.json').read_bytes())
+partial = copy.deepcopy(initial)
+partial['artifacts'][0].update(sha256='0'*64, size_bytes=1)
+save(work / 'partial.json', partial)
+packaged = [dict(assembled[1], sha256='1'*64), assembled[0], *assembled[2:], assembled[1]]
+save(work / 'packaged.json', packaged)
+merged = work / 'merge.json'
+check('final packaging can merge the complete inventory above the argument limit',
+      invoke('merge', 'merge', work/'partial.json', work/'packaged.json', merged).returncode == 0)
+initial['artifacts'].extend(assembled[1:])
+check('completed archive and repeated package preserve exact metadata, final bytes and order',
+      json.loads(merged.read_bytes()) == dict(added=inventory_count-1, refreshed=1, manifest=initial))
+for label, changed in (
+    ('wrong-platform', [dict(assembled[0], target='linux/arm64')]),
+    ('wrong-variant', [assembled[1], dict(assembled[1], target_triple='x86_64-unknown-linux-musl')]),
+):
+    save(work / (label + '.json'), changed)
+    refused = invoke(label, 'merge', work/'partial.json', work/(label+'.json'), merged)
+    check('final packaging refuses conflicting ownership: ' + label,
+          refused.returncode != 0 and b'owner' in refused.stderr and not merged.read_bytes())
 
 manifest = work / ('manifest-%d.json' % inventory_count)
 # Observe the real output directory independently of the manifest being checked.
