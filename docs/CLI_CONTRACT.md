@@ -692,6 +692,11 @@ release. Their separate reports preserve failures, interruptions and recovery
 information without authorizing a publication retry. A successful publication
 with a failed optional step is still a completed watcher release; retry the
 affected step using the standalone command retained in its fallback report.
+When fallback reports downstream dispatch, a successful attempt retains its
+`dispatch.status`, `exit_code` and `outbox_file`. The complete delivery report
+stays in the attempt's `result.json`. An interrupted dispatch leaves requested
+hooks marked `skipped` with reason `dispatch_interrupted`. An outbox lock
+conflict or uncertain delivery alone does not justify skipping those hooks.
 
 When a never-started run's artifact path already exists, the watcher leaves
 that path untouched and can admit other runs in the same poll. A one-shot

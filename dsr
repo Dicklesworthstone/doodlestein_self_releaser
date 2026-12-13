@@ -2428,12 +2428,27 @@ _watch_fallback_result_evidence() (
     [[ "$before" =~ ^[0-9a-f]{64}$ ]] || return 4
     facts=$(jq -ces --argjson identity "$identity" --argjson observed "$observed_exit" \
         --arg platform_pattern "$(dsr_platform_pattern)" '
+        # A stopped downstream dispatch leaves a confirmed publication intact.
+        # Match the fallback coordinator: neither an outbox lock conflict (2)
+        # nor uncertain delivery (8) stops subsequent hooks.
+        def stopped_dispatch:
+            .dispatch.status == "failed" and
+            (.dispatch.exit_code | type == "number" and floor == . and
+                (IN(5,124,125) or (. >= 129 and . <= 255)));
         def post_release_reports:
             . as $details | $identity.post_release_requested as $request |
             if $request == null or $observed != 0 then true else
+                stopped_dispatch as $stopped |
+                (.dispatch == null or (.dispatch | type == "object" and
+                    (.exit_code | type == "number" and floor == . and . >= 0 and . <= 255) and
+                    (if .exit_code == 0 then (.status | IN("skipped","completed"))
+                     else .status == "failed" end) and
+                    (.outbox_file == null or (.outbox_file | type == "string" and length > 0)))) and
+                ($identity.draft_requested != true or ($stopped | not)) and
                 (if $request.update_formulas then
                     .formulas | type == "object" and .plan.tool == $identity.tool and
                     (if $identity.draft_requested then .status == "skipped" and .reason == "draft"
+                     elif $stopped then . == {status:"skipped",reason:"dispatch_interrupted",plan:.plan}
                      else
                         (.status | IN("completed","partial","failed","interrupted")) and
                         (.exit_code | type == "number" and floor == . and . >= 0 and . <= 255) and
@@ -2447,6 +2462,7 @@ _watch_fallback_result_evidence() (
                 (if $request.verify_upgrade then
                     .upgrade_verification | type == "object" and
                     (if $identity.draft_requested then .status == "skipped" and .reason == "draft"
+                     elif $stopped then . == {status:"skipped",reason:"dispatch_interrupted"}
                      elif $request.update_formulas and $details.formulas.status == "interrupted" then
                         .status == "skipped" and .reason == "formula_delivery_interrupted"
                      else
@@ -2553,7 +2569,9 @@ _watch_fallback_result_evidence() (
             (if ($identity | has("draft_requested")) and .phases.release == "success"
              then {release:(.release | {repo,tag,id,draft,prerelease})} else {} end) +
             (if ($identity | has("post_release_requested")) then
-                {formulas,upgrade_verification} | with_entries(select(.value != null))
+                {formulas,upgrade_verification} + (if $observed == 0 and .dispatch != null then
+                    {dispatch:(.dispatch | {status,exit_code,outbox_file})} else {} end) |
+                with_entries(select(.value != null))
              else {} end)
         else error("fallback result does not match the scheduled invocation and observed exit") end
     ' "$path" 2>/dev/null) || return 4
@@ -2677,7 +2695,7 @@ _watch_reconcile_attempts() {
                     result_status:(if $valid then "valid" else "invalid" end),
                     next_retry_at:(if $outcome == "failed" then $receipt.finished_epoch + $delay else null end)}
                     + (if $valid and $evidence.release != null then {release:$evidence.release} else {} end)
-                    + (if $valid then $evidence | {formulas,upgrade_verification} |
+                    + (if $valid then $evidence | {dispatch,formulas,upgrade_verification} |
                         with_entries(select(.value != null)) else {} end)
                     + (if $outcome == "blocked" then
                         {error:$error}

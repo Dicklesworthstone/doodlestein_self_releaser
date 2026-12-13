@@ -1616,6 +1616,11 @@ case "$1" in
             wrong-post-all) receipt=$(jq '.details.post_release_requested.upgrade_all_hosts |= not' <<< "$receipt") ;;
             missing-formulas) receipt=$(jq 'del(.details.formulas)' <<< "$receipt") ;;
             missing-upgrade) receipt=$(jq 'del(.details.upgrade_verification)' <<< "$receipt") ;;
+            unjustified-dispatch-skip) receipt=$(jq '.details |=
+                (.dispatch={status:"failed",exit_code:8} |
+                 .formulas={status:"skipped",reason:"dispatch_interrupted",plan:.formulas.plan} |
+                 .upgrade_verification={status:"skipped",reason:"dispatch_interrupted"})' <<< "$receipt") ;;
+            continued-after-dispatch-stop) receipt=$(jq '.details.dispatch={status:"failed",exit_code:5}' <<< "$receipt") ;;
             wrong-formula-release) receipt=$(jq '.details.formulas.release.id += 1' <<< "$receipt") ;;
             wrong-upgrade-version) receipt=$(jq '.details.upgrade_verification.expected_version = "9.9.9"' <<< "$receipt") ;;
             incomplete-upgrade) receipt=$(jq '.details.upgrade_verification |=
@@ -1912,9 +1917,11 @@ cmd_release() {
     for argument in "$@"; do
         case "$argument" in --prerelease) prerelease=true ;; --draft) draft=true ;; esac
     done
-    jq -nc --argjson prerelease "$prerelease" --argjson draft "$draft" '
+    jq -nc --argjson prerelease "$prerelease" --argjson draft "$draft" \
+        --argjson dispatch "${DSR_WATCH_FIXTURE_DISPATCH:-null}" '
         {command:"release",status:"success",exit_code:0,
-         details:{repo:"Dicklesworthstone/ntm",tag:"v1.2.3",release_id:9,draft:$draft,prerelease:$prerelease}}'
+         details:{repo:"Dicklesworthstone/ntm",tag:"v1.2.3",release_id:9,draft:$draft,prerelease:$prerelease}} |
+        if $dispatch == null then . else .details.dispatch = $dispatch end'
 }
 # Formula publication is the external boundary. Keep the real coordinator,
 # frozen plan, release binding and advisory delivery handling above it.
@@ -4520,6 +4527,36 @@ EOF
         .upgrade_verification.status == "failed" and .upgrade_verification.verification_exit_code == 1' \
         "$DSR_STATE_DIR/triggered.json"
     assert_equal 1 "$(wc -l < "$TEST_TMPDIR/fallback.starts" | tr -d ' ')"
+}
+
+@test "watch post-release retains an interrupted dispatch without running hooks or repeating publication" {
+    _watch_isolated_pipeline_fixture
+    yq -i '.formulas.managers = ["scoop"]' "$DSR_CONFIG_DIR/repos.d/ntm.yaml"
+    mock_command_script ntm 'printf "unexpected\n" >> "$TEST_TMPDIR/post-release.calls"; exit 99'
+    export DSR_WATCH_FIXTURE_DISPATCH='{"status":"failed","exit_code":5,"outbox_file":"retained.json","results":[]}'
+    local check_json
+    check_json=$(_watch_run_json "$DSR_WATCH_PINNED_SHA")
+    run _routing_watch "$check_json" --auto-fallback --update-formulas --verify-upgrade
+    assert_equal 0 "$status"
+    _watch_completed
+    run _routing_watch "$check_json" --auto-fallback --update-formulas --verify-upgrade
+    assert_equal 0 "$status"
+    jq -e '.attempts["12345"] | .status == "succeeded" and .attempt == 1 and
+        .release.id == 9 and .result_status == "valid" and .next_retry_at == null and
+        .dispatch == {status:"failed",exit_code:5,outbox_file:"retained.json"} and
+        .formulas.status == "skipped" and .formulas.reason == "dispatch_interrupted" and
+        .formulas.plan.managers == ["scoop"] and
+        .upgrade_verification == {status:"skipped",reason:"dispatch_interrupted"}' "$DSR_STATE_DIR/triggered.json"
+    [[ ! -e "$TEST_TMPDIR/post-release.calls" && ! -e "$TEST_TMPDIR/formulas.args" ]]
+    assert_equal 1 "$(wc -l < "$TEST_TMPDIR/release.calls" | tr -d ' ')"
+}
+
+@test "watch post-release refuses hook skips after an uncertain dispatch" {
+    _watch_refuse_completion_receipt unjustified-dispatch-skip 0 post
+}
+
+@test "watch post-release refuses completed hooks after an interrupted dispatch" {
+    _watch_refuse_completion_receipt continued-after-dispatch-stop 0 post
 }
 
 @test "watch post-release interrupted formula delivery retains the skipped updater without retrying publication" {
