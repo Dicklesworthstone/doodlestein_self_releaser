@@ -5388,7 +5388,8 @@ EOF
     # Check again after selecting a possibly implicit resume destination, under
     # the build lock. Never write purpose markers through a redirected leaf.
     if [[ -z "$output_dir" || "$output_dir" == */ || "$output_dir" == */. ||
-          "${output_dir##*/}" == .. || -L "$output_dir" ]]; then
+          "${output_dir##*/}" == .. || -L "$output_dir" || "$output_dir" -ef / ||
+          ( -e "$output_dir" && ! -d "$output_dir" ) ]]; then
         log_error "Build output must name a real directory: $output_dir"
         return 4
     fi
@@ -5450,7 +5451,20 @@ EOF
     fi
 
     local purpose_marker="$output_dir/.dsr-build-purpose.json"
+    local output_root_identity marker_identity
+    _build_check_reservation() {
+        # Compilation and packaging can take hours. A directory or pending
+        # marker recreated under the same name does not own this build.
+        if [[ ! -d "$output_dir" || -L "$output_dir" ||
+              ! -f "$purpose_marker" || -L "$purpose_marker" ||
+              "$(_act_file_identity "$output_dir")" != "$output_root_identity" ||
+              "$(_act_file_identity "$purpose_marker")" != "$marker_identity" ]]; then
+            log_error "Build output reservation changed during execution: $output_dir"
+            return 4
+        fi
+    }
     if ! $sync_only; then
+        output_root_identity=$(_act_file_identity "$output_dir") || return 4
         if $resume && [[ -e "$purpose_marker" || -L "$purpose_marker" ]]; then
             if [[ ! -f "$purpose_marker" || -L "$purpose_marker" ]] || \
                ! jq -es --arg run "$resume_run_id" --arg sha "$build_source_sha" --arg purpose "$build_purpose" '
@@ -5472,6 +5486,7 @@ EOF
             log_error "Could not persist non-publishable build output purpose"
             return 4
         fi
+        marker_identity=$(_act_file_identity "$purpose_marker") || return 4
         if $resume_completed; then
             # Recheck under the coordinator lock before reopening completion.
             # The orchestrator still verifies every retained target receipt.
@@ -5750,6 +5765,7 @@ EOF
     elif [[ -n "$resume_target_host_approval" ]]; then
         return 4
     fi
+    _build_check_reservation || return 4
     # shellcheck disable=SC2086
     full_output=$(act_orchestrate_build "$tool_name" "$version" \
         --run-id "$build_run_id" \
@@ -5825,6 +5841,7 @@ EOF
         log_debug "Parsed counts: total=$total success=$success failed=$failed"
     fi
 
+    _build_check_reservation || return 4
     # Packaging must use the same recipe as the retained worker outputs.
     _act_repo_config_matches "$tool_name" "$build_repo_config_sha256" || return 4
 
@@ -7187,6 +7204,7 @@ EOF
         all_targets_succeeded=true
     fi
     if $all_targets_succeeded; then
+        _build_check_reservation || return 4
         manifest_work_dir=$(umask 077; mktemp -d "$output_dir/.dsr-manifest.XXXXXXXX") || return 4
         if ! cp "$purpose_marker" "$manifest_work_dir/.dsr-build-purpose.json"; then
             log_error "Could not retain non-publishable manifest staging purpose"
@@ -7305,7 +7323,9 @@ EOF
         local sealed_marker="$manifest_work_dir/publishable.json" manifest_digest
         # Validate the identity again after every packaging rewrite, then
         # prepare both final documents before changing durable completion.
-        if ! jq -es --arg run "$build_run_id" --arg sha "$build_source_sha" --arg purpose "$build_purpose" '
+        if ! _build_check_reservation; then
+            final_exit=4
+        elif ! jq -es --arg run "$build_run_id" --arg sha "$build_source_sha" --arg purpose "$build_purpose" '
                 if length == 1 and (.[0] | type == "object" and
                     .run_id == $run and .source.git_sha == $sha and
                     .build_purpose == $purpose and .status == "success" and
@@ -7336,7 +7356,8 @@ EOF
            ! build_state_update_status "$tool_name" "$version" "completed" "$result_run_id"; then
             log_error "Could not persist completed build state"
             final_exit=4
-        elif [[ -L "$final_manifest_file" || ( -e "$final_manifest_file" && ! -f "$final_manifest_file" ) ]] || \
+        elif ! _build_check_reservation || \
+             [[ -L "$final_manifest_file" || ( -e "$final_manifest_file" && ! -f "$final_manifest_file" ) ]] || \
              ! mv -f "$sealed_manifest" "$final_manifest_file" || \
              ! mv -f "$sealed_marker" "$purpose_marker"; then
             log_error "Could not publish the completed build; output remains blocked for resume"

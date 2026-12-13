@@ -138,6 +138,16 @@ act_orchestrate_build() {
           build_purpose:"release",publishable:true,requested_targets:([$rows[].platform]|unique),
           summary:{total:($rows|length),success:($rows|length),failed:0},targets:$rows}') || return 4
     printf '%s\n' "$result" > "$CASE_ROOT/observed-producer.json" || return 4
+    # Preserve the exact pending receipt while swapping either the directory
+    # or the receipt itself. Content-only verification cannot detect this.
+    if [[ -f "$CASE_ROOT/replace-root" ]]; then
+        mv "$CASE_ROOT/output" "$CASE_ROOT/reserved" || return 4
+        mkdir "$CASE_ROOT/output" || return 4
+        ln "$CASE_ROOT/reserved/.dsr-build-purpose.json" "$CASE_ROOT/output/" || return 4
+    elif [[ -f "$CASE_ROOT/replace-marker" ]]; then
+        mv "$CASE_ROOT/output/.dsr-build-purpose.json" "$CASE_ROOT/original.json" || return 4
+        cp "$CASE_ROOT/original.json" "$CASE_ROOT/output/.dsr-build-purpose.json" || return 4
+    fi
     printf '%s\n' "$result"
 }
 config_load || exit 1
@@ -176,7 +186,7 @@ def pe_header(machine):
 
 def exercise(label, desired='tar.gz', primary_format=None, matrix=False, missing=False, corrupt=False,
              includes=False, companion_role=None, alternate_primary=False, same_bytes=False, loose=False, linked=None,
-             windows_machine=None, repair_mode=False):
+             windows_machine=None, repair_mode=False, replace=None):
     target = 'windows/amd64' if windows_machine else host_target
     member = 'rolefixture.exe' if windows_machine else 'rolefixture'
     payloads = [pe_header(windows_machine)] if windows_machine else binaries
@@ -225,6 +235,8 @@ def exercise(label, desired='tar.gz', primary_format=None, matrix=False, missing
         (base / 'hardlink-name').write_text('rolefixture-' + target.replace('/', '-'))
         (base / 'unrelated').write_bytes(binaries[0])
         (base / 'unrelated').chmod(0o600)
+    if replace:
+        (base / replace).touch()
     save(base / 'config/repos.d/rolefixture.yaml', config)
     rows, original_primaries = [], []
     for index, triple in enumerate(triples if matrix else ['']):
@@ -267,6 +279,14 @@ def exercise(label, desired='tar.gz', primary_format=None, matrix=False, missing
     check(label + ': companion source bytes stay unchanged', companion.read_bytes()==companion_bytes)
     for path, original in original_primaries:
         check(label + ': primary source stays unchanged ' + path.parent.name, path.read_bytes()==original)
+    if replace:
+        original = (base/'reserved/.dsr-build-purpose.json') if replace == 'replace-root' else (base/'original.json')
+        check(label + ': changed reservation refuses collection before publication',
+              process.returncode == 4 and b'Build output reservation changed' in process.stderr and
+              [entry.name for entry in (base/'output').iterdir()] == ['.dsr-build-purpose.json'] and
+              marker == json.loads(original.read_bytes()) and marker['publishable'] is False and
+              state['status'] != 'completed')
+        return
     if linked:
         check(label + ': linked destination and unrelated bytes and mode are preserved',
               (base/'output'/(base/'link-name').read_text()).is_symlink() and
@@ -339,6 +359,8 @@ def exercise(label, desired='tar.gz', primary_format=None, matrix=False, missing
         (base/'output'/row['name']).stat().st_size==row['size_bytes'] for row in manifest['artifacts']))
 
 cases = [
+    ('replaced-output-directory', dict(replace='replace-root')),
+    ('replaced-purpose-marker', dict(replace='replace-marker')),
     ('repair-raw-executable-mode', dict(desired='binary', repair_mode=True)),
     ('windows-zip-executable', dict(desired='zip', primary_format='zip', windows_machine=0x8664)),
     ('windows-raw-to-zip', dict(desired='zip', windows_machine=0x8664, includes=True)),
