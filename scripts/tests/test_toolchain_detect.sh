@@ -1021,12 +1021,20 @@ test_bootstrap_go_installed_broken() (
 )
 
 test_bootstrap_go_installed_no_consent() (
-  bootstrap_go_installed working || return 1
-  local prior_path="$PATH"
-  _ISB_INSTALL_TOOLCHAIN=false
-  bootstrap_go_admit
-  [[ "$BOOT_STATUS" == 0 && "$PATH" == "$prior_path" && ! -e "$BOOT_ROOT" &&
-     ! -e "$BOOT_CASE/requests" && ! -e "$BOOT_CASE/probe-calls" ]] && bootstrap_go_originals_unchanged
+  # The committed minimum still applies without bootstrap consent. Only a
+  # local version query is allowed, whether or not that compiler qualifies.
+  local version expected prior_path
+  for version in 1.21.9 1.22.0 1.23.1; do
+    bootstrap_go_installed working "$version" || return 1
+    prior_path="$PATH"
+    _ISB_INSTALL_TOOLCHAIN=false
+    expected=0
+    [[ "$version" != 1.21.9 ]] || expected=3
+    bootstrap_go_admit
+    [[ "$BOOT_STATUS" == "$expected" && "$PATH" == "$prior_path" && ! -e "$BOOT_ROOT" &&
+       ! -e "$BOOT_CASE/requests" && "$(cat "$BOOT_CASE/probe-calls")" == 'go version' ]] || return 1
+    bootstrap_go_originals_unchanged || return 1
+  done
 )
 
 test_bootstrap_go_installed_probe_terminal() (

@@ -1894,8 +1894,10 @@ kind = Path(sys.argv[0]).name
 if kind == 'scp':
     source, destination = sys.argv[-2:]
     if ':' in destination:
-        # The real Windows compiler launcher upload precedes collection.
-        Path(source).read_bytes()
+        # Both the compiler and its output observer now have staged scripts.
+        # Bind each simulated invocation to what SCP actually transferred.
+        script = Path(source).read_bytes()
+        (case / hashlib.sha256(script).hexdigest()).write_bytes(script)
         raise SystemExit(0)
     name = source.rsplit('/', 1)[-1]
 else:
@@ -1973,9 +1975,18 @@ _act_is_local_host() { return 1; }
 _act_get_ssh_destination() { printf 'fixture-windows\n'; }
 _act_windows_storage_config() { return 1; }
 _act_ssh_exec() {
-    local decoded
+    local decoded launcher
     decoded=$(_act_windows_command_script "$2") || return 94
     if [[ "$decoded" == *'Launcher digest mismatch'* ]]; then
+        [[ "$decoded" =~ [0-9a-f]{64} ]] || return 95
+        launcher="$DSR_COLLECTION_CASE/${BASH_REMATCH[0]}"
+        [[ -f "$launcher" ]] || return 96
+        if grep -Fq 'Get-GoSourceControls' "$launcher"; then
+            [[ -f "$DSR_COLLECTION_CASE/build-events" ]] || return 97
+            jq -nc --argjson n "$DSR_COLLECTION_OUTPUT_COUNT" \
+                '[range($n) | {directory:false,packages:""}]'
+            return
+        fi
         printf 'completed compiler\n' >> "$DSR_COLLECTION_CASE/build-events"
         printf 'controlled compiler completed\n'
     fi
@@ -2043,6 +2054,13 @@ def invoke(label, operation, mode='success', fault='payload.bin', family=False, 
         'local_path': str(source), 'binary_name': 'collect',
         'build_cmd': 'bun build --compile ./main.ts --outfile collect.exe',
         'host_paths': {'fixture': 'C:/fixture/source'}, 'targets': ['windows/amd64']}
+    if fault == 'collect':
+        # A literal Bun --outfile must never fall back to a different file.
+        # Use a conventional output recipe to exercise the bare-name retry.
+        recipe.update(language='python', build_cmd='python -m PyInstaller --onefile collect.py')
+    elif siblings:
+        for name in ('collect-worker', 'collect-last'):
+            recipe['build_cmd'] += ' && bun build --compile ./main.ts --outfile ' + name + '.exe'
     if family:
         recipe.update(workspace_binaries=['collect', 'collect-worker', 'collect-last'] if siblings else ['collect'],
             archive_format='zip',
@@ -2051,6 +2069,7 @@ def invoke(label, operation, mode='success', fault='payload.bin', family=False, 
     (config / 'repos.d/collect.yaml').write_text(json.dumps(recipe))
     target = Path(destination) if destination else case / 'payload.bin'
     env = dict(environment, DSR_COLLECTION_CASE=str(case), DSR_COLLECTION_MODE=mode,
+               DSR_COLLECTION_OUTPUT_COUNT='3' if siblings else '1',
                DSR_COLLECTION_FAULT=fault, DSR_COLLECTION_DESTINATION=str(target))
     outer = False
     with (case / 'stdout').open('wb') as output, (case / 'stderr').open('wb') as error:
