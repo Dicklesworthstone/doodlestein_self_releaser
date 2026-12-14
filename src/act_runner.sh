@@ -154,9 +154,17 @@ _act_collect_stream_exclusive() {
             umask 077
             exec 9> "$destination" || exit 4
 
+            # Verification can outlast the transfer itself. A digest printed
+            # before the reader took a signal cannot authorize this file, and
+            # treating the signal as validation failure would start more work.
+            _act_abort_receipt() {
+                _act_artifact_transfer_interrupted "$1" && exit "$1"
+                exit 4
+            }
+
             local fd_identity_before path_identity_before
-            fd_identity_before=$(_act_file_identity /dev/fd/9) || exit 4
-            path_identity_before=$(_act_file_identity "$destination") || exit 4
+            fd_identity_before=$(_act_file_identity /dev/fd/9) || _act_abort_receipt "$?"
+            path_identity_before=$(_act_file_identity "$destination") || _act_abort_receipt "$?"
             [[ "$fd_identity_before" == "$path_identity_before" ]] || exit 4
 
             # The producer never reads stdin.  Callers stream inside
@@ -174,26 +182,26 @@ _act_collect_stream_exclusive() {
                 fi
                 exit 7
             fi
-            chmod "$mode" /dev/fd/9 || exit 4
+            chmod "$mode" /dev/fd/9 || _act_abort_receipt "$?"
 
             local fd_identity_after path_identity_after sha_before size_before
-            fd_identity_after=$(_act_file_identity /dev/fd/9) || exit 4
-            path_identity_after=$(_act_file_identity "$destination") || exit 4
+            fd_identity_after=$(_act_file_identity /dev/fd/9) || _act_abort_receipt "$?"
+            path_identity_after=$(_act_file_identity "$destination") || _act_abort_receipt "$?"
             [[ "$fd_identity_before" == "$fd_identity_after" &&
                "$fd_identity_after" == "$path_identity_after" ]] || exit 4
-            sha_before=$(_act_sha256 "$destination") || exit 4
-            size_before=$(_act_file_size "$destination") || exit 4
+            sha_before=$(_act_sha256 "$destination") || _act_abort_receipt "$?"
+            size_before=$(_act_file_size "$destination") || _act_abort_receipt "$?"
             [[ "$sha_before" =~ ^[a-fA-F0-9]{64}$ && "$size_before" =~ ^[1-9][0-9]*$ ]] || exit 4
-            path_identity_after=$(_act_file_identity "$destination") || exit 4
+            path_identity_after=$(_act_file_identity "$destination") || _act_abort_receipt "$?"
             [[ "$fd_identity_after" == "$path_identity_after" ]] || exit 4
 
             exec 9>&-
 
             local path_identity_final sha_final size_final
             [[ -f "$destination" && ! -L "$destination" ]] || exit 4
-            path_identity_final=$(_act_file_identity "$destination") || exit 4
-            sha_final=$(_act_sha256 "$destination") || exit 4
-            size_final=$(_act_file_size "$destination") || exit 4
+            path_identity_final=$(_act_file_identity "$destination") || _act_abort_receipt "$?"
+            sha_final=$(_act_sha256 "$destination") || _act_abort_receipt "$?"
+            size_final=$(_act_file_size "$destination") || _act_abort_receipt "$?"
             [[ "$path_identity_final" == "$fd_identity_after" &&
                "$sha_final" == "$sha_before" && "$size_final" == "$size_before" ]] || exit 4
 

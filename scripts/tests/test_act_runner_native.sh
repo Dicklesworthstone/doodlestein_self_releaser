@@ -7,6 +7,7 @@
 # Covers: command construction, path handling, env vars, SCP, error handling.
 # --unix-native-env-only runs the generated Unix environment at the compiler
 # boundary; test_native_environment_literals.sh separately compiles real Rust.
+# --artifact-verification-only isolates cancellation during receipt hashing.
 
 set -uo pipefail
 
@@ -1823,6 +1824,66 @@ fi
 if [[ "${1:-}" == --go-chdir-only ]]; then
     test_go_native_output_selection chdir
     exit $?
+fi
+
+# A checksum can run for minutes after a successful transfer. Interrupt it
+# after it prints a correct digest, on either side of closing the held file.
+test_native_artifact_verification() {
+    python3 -I - "${DSR_TEST_ACT_RUNNER:-$SRC_DIR/act_runner.sh}" <<'PY'
+import hashlib, json, os, subprocess, sys, tempfile
+from pathlib import Path
+
+work = Path(tempfile.mkdtemp(prefix='dsr-collection-verification-'))
+print('Retained collection verification evidence: ' + str(work), flush=True)
+source = work / 'producer'
+source.write_bytes(bytes(range(256)) * 256)
+checksum = work / 'sha256sum'
+checksum.write_text(r'''#!/usr/bin/env python3
+import hashlib, os, signal, sys
+from pathlib import Path
+digest = hashlib.sha256(sys.stdin.buffer.read()).hexdigest()
+print(digest + '  -', flush=True)
+trace = Path(os.environ['TRACE'])
+with trace.open('a') as file:
+    file.write(digest + '\n')
+if len(trace.read_text().splitlines()) == int(os.environ['STOP_AT']):
+    outcome = os.environ['OUTCOME']
+    if outcome.startswith('SIG'):
+        number = getattr(signal, outcome)
+        signal.signal(number, signal.SIG_DFL)
+        os.kill(os.getpid(), number)
+    sys.exit(int(outcome))
+''')
+checksum.chmod(0o700)
+driver = r'''
+source "$1" || exit 91
+_act_collect_stream_exclusive "$2" 600 --transport-status _act_stream_local_file "$3"
+'''
+digest = hashlib.sha256(source.read_bytes()).hexdigest()
+count = 0
+for stop in (1, 2):
+    for outcome, expected in (('SIGINT', 130), ('SIGTERM', 143), ('73', 4), ('137', 4), ('0', 0)):
+        label = f'hash-{stop}-{outcome}'
+        dest, trace = work / label, work / (label + '.trace')
+        env = dict(os.environ, PATH=str(work) + os.pathsep + os.environ['PATH'],
+                   TRACE=str(trace), STOP_AT=str(stop), OUTCOME=outcome)
+        run = subprocess.run(['bash', '-c', driver, '_', sys.argv[1], dest, source],
+                             env=env, capture_output=True, timeout=10)
+        assert dest.read_bytes() == source.read_bytes(), label
+        assert trace.read_text().splitlines() == [digest] * (stop if expected else 2), label
+        assert run.returncode == expected, (label, run.returncode, expected, run.stderr)
+        if expected:
+            assert run.stdout == b'', label
+        else:
+            assert json.loads(run.stdout)['sha256'] == digest, label
+        count += 1
+print(f'Native artifact verification: {count} passed')
+PY
+}
+
+if [[ "${1:-}" == --artifact-verification-only || "${1:-}" == --artifact-cancellation-only ]]; then
+    test_native_artifact_verification || exit $?
+    [[ "$1" != --artifact-verification-only ]] || exit 0
 fi
 
 # Run real native collection and external SSH/SCP processes under the existing
