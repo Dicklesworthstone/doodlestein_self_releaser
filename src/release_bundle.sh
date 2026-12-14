@@ -240,10 +240,75 @@ _rb_verify_shard() {
     _rb_check_executable_assets "$dir/artifacts" "$dir/build-manifest.json" "$entry"
 }
 
+# DSR writes its final manifest before flipping the output receipt. A pinned
+# manifest can therefore look complete during an interrupted publication.
+# Inspect both producer locations since a build set can select them separately.
+# Marker-free CI exports and already copied shards have no producer dependency.
+_rb_source_publication() {
+    local manifest="$1" root="$2" copied="$3" directory="${1%/*}"
+    if [[ ! -e "$root/.dsr-build-purpose.json" && ! -L "$root/.dsr-build-purpose.json" &&
+          ! -e "$directory/.dsr-build-purpose.json" && ! -L "$directory/.dsr-build-purpose.json" ]]; then
+        return 0
+    fi
+    python3 -I - "$manifest" "$root" "$copied" <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+
+def unique(items):
+    result = dict(items)
+    if len(result) != len(items):
+        raise ValueError("duplicate JSON member")
+    return result
+
+def identity(info):
+    return info.st_dev, info.st_ino, info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+manifest, root, staged = map(Path, sys.argv[1:])
+try:
+    raw = staged.read_bytes()
+    selected = json.loads(raw, object_pairs_hook=unique)
+    pin = hashlib.sha256(raw).hexdigest()
+    found = False
+    for directory in dict.fromkeys([manifest.parent, root]):
+        path = directory / ".dsr-build-purpose.json"
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 1048576:
+            raise ValueError("invalid producer receipt file")
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            data = stream.read(1048577)
+            if (len(data) != info.st_size or identity(info) != identity(os.fstat(stream.fileno())) or
+                    identity(info) != identity(path.lstat())):
+                raise ValueError("producer receipt changed while reading")
+        marker = json.loads(data, object_pairs_hook=unique)
+        if not (type(marker["publication_schema"]) is int and marker["publication_schema"] == 1 and
+                marker["publication_status"] == "completed" and marker["build_purpose"] == "release" and
+                marker["publishable"] is True and marker["run_id"] == selected["run_id"] and
+                re.fullmatch(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}", marker["run_id"]) and
+                marker["git_sha"] == selected["source"]["git_sha"] and marker["manifest_sha256"] == pin and
+                directory == manifest.parent and marker["manifest_name"] == manifest.name):
+            raise ValueError("producer receipt does not seal the selected release manifest")
+        found = True
+        print(identity(info), hashlib.sha256(data).hexdigest())
+    if not found:
+        raise ValueError("producer receipt disappeared")
+except (OSError, ValueError, KeyError, TypeError) as error:
+    sys.exit("[release-bundle] Invalid build publication: " + str(error))
+PY
+}
+
 # No hardlinks to mutable build output. Validate copied bytes before the atomic
 # checkpoint rename; a lost acknowledgement is recovered by validating it again.
 _rb_import() {
     local entry="$1" plan="$2" dest="$3" work="$4" manifest root name stage
+    local publication current
     manifest=$(jq -r .manifest <<< "$entry") || return 1
     root=$(jq -r .artifacts_dir <<< "$entry") || return 1
     _rb_path "$manifest" && _rb_path "$root" || return 4
@@ -253,6 +318,7 @@ _rb_import() {
     mkdir "$stage/artifacts" || return 1
     cp -- "$manifest" "$stage/build-manifest.json" || return 1
     _rb_shard_manifest "$stage/build-manifest.json" "$entry" "$plan" "$work/proof.json" || return $?
+    publication=$(_rb_source_publication "$manifest" "$root" "$stage/build-manifest.json") || return 7
     jq -r '.artifacts[].name' "$stage/build-manifest.json" > "$work/selected" || return 1
     while IFS= read -r name; do
         [[ ! -L "$root/$name" ]] || return 7
@@ -263,7 +329,10 @@ _rb_import() {
         chmod a=rX,u+w "$stage/artifacts/$name" || return 1
     done < "$work/selected"
     _rb_verify_shard "$stage" "$entry" "$plan" "$work" || return $?
+    _rb_path "$manifest" && _rb_path "$root" || return 7
     [[ "$(_slsa_sha256 "$manifest")" == "$(jq -r .manifest_sha256 <<< "$entry")" ]] || return 7
+    current=$(_rb_source_publication "$manifest" "$root" "$stage/build-manifest.json") || return 7
+    [[ "$current" == "$publication" ]] || { _rb_log 'Build publication changed during import'; return 7; }
     chmod 400 "$stage/build-manifest.json" || return 1
     [[ ! -e "$dest" && ! -L "$dest" ]] || return 2
     mv -- "$stage" "$dest" || return 1

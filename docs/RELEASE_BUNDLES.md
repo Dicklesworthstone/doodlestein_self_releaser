@@ -55,6 +55,15 @@ an unavailable input can represent a build whose manifest identity is already
 known but whose files have not yet been transferred locally. A genuinely new
 or rebuilt manifest requires a new plan and output directory.
 
+For a native DSR output directory, wait until the build has published its
+completed `.dsr-build-purpose.json` receipt. Directory imports and build
+exports check the receipt beside the manifest and in the artifact directory.
+A receipt must seal the selected manifest name, digest, run and source commit.
+Pending, diagnostic, linked or changed receipts block import even if the
+manifest already reports success. Once an independent copy is verified and
+retained, retries can still run with the original producer offline. External
+CI inputs without a DSR marker retain their usual manifest and payload checks.
+
 ## Independently built native variants
 
 A GNU job and a musl job can now be collected independently even though both

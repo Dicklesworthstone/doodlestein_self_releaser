@@ -68,6 +68,64 @@ run_code 'dry run plans the entire target matrix' 0 collect "$WORK/plan.json" "$
 run_code 'CLI dry run has no persistent side effects' 0 bash "$ROOT/src/release_bundle.sh" --plan "$WORK/plan.json" --output-dir "$WORK/dry-cli" --dry-run
 assert 'dry output is a plan, never a verified release' jq -e '.status=="planned" and .publishable==false and .dry_run' "$WORK/result.json"
 assert 'dry run does not create its output directory' test ! -e "$WORK/dry-cli"
+
+# A real native build exposes a success-shaped manifest before its pending
+# purpose receipt is replaced. An operator can hash it during that interval.
+make_fixture "$WORK/marked"
+MARKED="$WORK/marked/darwin/artifacts"
+MARKER="$MARKED/.dsr-build-purpose.json"
+NATIVE_MANIFEST="$MARKED/tool-v1.2.3-manifest.json"
+jq '.run_id="87654321-abcd-4123-8def-0123456789ab"' "$WORK/marked/darwin/manifest.json" > "$NATIVE_MANIFEST"
+NATIVE_PIN=$(_slsa_sha256 "$NATIVE_MANIFEST")
+jq --arg path "$NATIVE_MANIFEST" --arg root "$MARKED" --arg pin "$NATIVE_PIN" '
+    .required_targets=["darwin/arm64"] |
+    .builds=[.builds[] | select(.id=="darwin") | .manifest=$path | .artifacts_dir=$root | .manifest_sha256=$pin]
+' "$WORK/plan.json" > "$WORK/marked-plan.json"
+jq -cn --arg sha "$SOURCE_SHA" --arg pin "$NATIVE_PIN" --arg name "${NATIVE_MANIFEST##*/}" '
+    {publication_schema:1,publication_status:"completed",publishable:true,build_purpose:"release",
+     run_id:"87654321-abcd-4123-8def-0123456789ab",git_sha:$sha,manifest_name:$name,manifest_sha256:$pin}
+' > "$WORK/sealed.json"
+jq '.publication_status="pending" | .publishable=false | del(.manifest_name,.manifest_sha256)' "$WORK/sealed.json" > "$MARKER"
+run_code 'pending native output cannot become a verified bundle' 7 collect "$WORK/marked-plan.json" "$WORK/marked-bundle"
+assert 'failed native publication cannot create a retained checkpoint' test ! -e "$WORK/marked-bundle/inputs/darwin"
+run_code 'export cannot launder an interrupted native build into an archive' 7 release_export_build \
+    --repo owner/tool --id darwin --manifest "$NATIVE_MANIFEST" --artifacts "$MARKED" --output "$WORK/pending.zip"
+assert 'pending export leaves no ZIP' test ! -e "$WORK/pending.zip"
+cp "$NATIVE_MANIFEST" "$WORK/marked/darwin/${NATIVE_MANIFEST##*/}"
+jq --arg path "$WORK/marked/darwin/${NATIVE_MANIFEST##*/}" '.builds[0].manifest=$path' \
+    "$WORK/marked-plan.json" > "$WORK/split-plan.json"
+run_code 'a separately selected manifest cannot bypass a pending payload directory' 7 \
+    collect "$WORK/split-plan.json" "$WORK/split-bundle"
+mv "$MARKER" "$WORK/marked/darwin/.dsr-build-purpose.json"
+run_code 'a separate payload directory cannot bypass a pending manifest' 7 \
+    collect "$WORK/split-plan.json" "$WORK/split-bundle"
+mv "$WORK/marked/darwin/.dsr-build-purpose.json" "$MARKER"
+for FILTER in '.manifest_name="other.json"' '.manifest_sha256=("b"*64)' '.git_sha=("b"*40)' \
+    '.run_id="87654321-abcd-4123-8def-0123456789ac"' '.build_purpose="diagnostic-native"'; do
+    jq "$FILTER" "$WORK/sealed.json" > "$MARKER"
+    run_code "misbound publication refused: $FILTER" 7 collect "$WORK/marked-plan.json" "$WORK/marked-bundle"
+done
+mv "$MARKER" "$WORK/unbound.json"
+ln -s "$WORK/sealed.json" "$MARKER"
+run_code 'linked publication receipt is refused' 7 collect "$WORK/marked-plan.json" "$WORK/marked-bundle"
+mv "$MARKER" "$WORK/linked-receipt"
+cp "$WORK/sealed.json" "$MARKER"
+changed_during_copy() (
+    cp() {
+        command cp "$@" || return 1
+        if [[ "${3:-}" == "$MARKED/tool-darwin" ]]; then
+            mv "$MARKER" "$WORK/withdrawn.json" || return 1
+        fi
+    }
+    collect "$WORK/marked-plan.json" "$WORK/marked-bundle"
+)
+run_code 'withdrawal during payload copy blocks admission' 7 changed_during_copy
+assert 'a withdrawn producer leaves no verified checkpoint' test ! -e "$WORK/marked-bundle/inputs/darwin"
+mv "$WORK/withdrawn.json" "$MARKER"
+run_code 'the same plan admits correctly sealed native bytes' 0 collect "$WORK/marked-plan.json" "$WORK/marked-bundle"
+mv "$WORK/marked" "$WORK/marked-offline"
+run_code 'acknowledged copies remain verifiable after the producer leaves' 0 collect "$WORK/marked-plan.json" "$WORK/marked-bundle"
+
 run_code 'three target manifests assemble successfully' 0 collect "$WORK/plan.json" "$WORK/bundle"
 BUNDLE="$WORK/bundle"
 assert 'one success receipt covers the complete matrix' jq -es 'length==1 and .[0].status=="verified" and .[0].publishable and (.[0].targets|length)==3' "$WORK/result.json"
