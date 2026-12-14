@@ -27,6 +27,15 @@ This metadata check does not download payloads or authenticate a signing key;
 use `--verify-checksums` for the complete byte audit or the signed-bundle
 verification command below for authenticated release verification.
 
+DSR indexes the selected manifest and the paginated release inventory by
+name. Expected assets retain manifest order and extras follow the remote
+inventory. After paging, DSR looks up the release by tag again and checks
+its ID and any embedded asset records against the selection. Recreating a
+release on the same Git commit invalidates the observation. Repair also
+retains each previously observed asset ID alongside new upload receipts,
+so deleting and replacing an asset with identical bytes requires a fresh
+verification.
+
 When the manifest declares `source.git_sha`, read-only verification resolves the
 actual remote tag, including annotated tags, to that exact commit. It checks
 again after reading the asset inventory and rechecks the frozen manifest before

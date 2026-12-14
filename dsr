@@ -15067,6 +15067,39 @@ cmd_release_dispatch() {
 # RELEASE VERIFY SUBCOMMAND
 # ============================================================================
 
+# Compare both inventories once, retaining manifest order for expected rows
+# and GitHub inventory order for extras. Names in either input are flat and
+# contain no control characters. Keep complete inventories off process argv.
+_release_compare_asset_inventory() {
+    jq -rs --slurpfile plan /dev/fd/3 --argjson strict "$3" '
+        def emit($kind): $kind + ":" + .name;
+        if length != 1 or ($plan | length) != 1 or (.[0]|type) != "array" or
+           ($plan[0]|type) != "array" or
+           any(.[0][]; (.name|type) != "string" or (.name|test("[\\x00-\\x1f\\x7f]")))
+        then error("invalid asset inventory") else .[0] end |
+        INDEX(.name) as $remote |
+        ($plan[0] | INDEX(.name)) as $required |
+        (.[] | emit("actual")),
+        ($plan[0][] | $remote[.name] as $asset |
+            if $asset == null then emit("missing")
+            elif $strict then
+                if .size_bytes != $asset.size then emit("size")
+                elif ("sha256:" + .sha256) != $asset.digest then emit("digest")
+                else emit("present") end
+            else
+                (.size_bytes != null and .size_bytes != $asset.size) as $wrong_size |
+                (.sha256 == null or ($asset.digest // "") == "") as $unknown_digest |
+                (($unknown_digest | not) and ("sha256:" + .sha256) != $asset.digest) as $wrong_digest |
+                (if .size_bytes == null then emit("unknown-size")
+                 elif $wrong_size then emit("size") else empty end),
+                (if $unknown_digest then emit("unknown-digest")
+                 elif $wrong_digest then emit("digest") else empty end),
+                (if $wrong_size or $wrong_digest then empty else emit("present") end)
+            end),
+        (.[] | select($required[.name] == null) | emit("extra"))
+    ' 3<<< "$2" <<< "$1"
+}
+
 cmd_release_verify() {
     # Repair may borrow an acquiring caller's build leases. Keep owned cleanup and
     # signal handlers private so the caller retains its descriptors and traps.
@@ -15615,13 +15648,9 @@ EOF
             return 4
         fi
         ordinary_names=$(jq -r '.[].name' <<< "$ordinary_rows") || return 4
-        local ordinary_size ordinary_sha
-        while IFS=$'\t' read -r name ordinary_size ordinary_sha; do
-            [[ -n "$name" ]] || continue
-            expected_assets+=("$name")
-            [[ "$ordinary_size" == - ]] || expected_asset_sizes["$name"]="$ordinary_size"
-            [[ "$ordinary_sha" == - ]] || expected_asset_shas["$name"]="$ordinary_sha"
-        done < <(jq -r '.[] | [.name,(.size_bytes // "-" | tostring),(.sha256 // "-")] | @tsv' <<< "$ordinary_rows")
+        while IFS= read -r name; do
+            [[ -z "$name" ]] || expected_assets+=("$name")
+        done <<< "$ordinary_names"
     else
         log_warn "No manifest found - cannot verify completeness"
     fi
@@ -15675,78 +15704,28 @@ EOF
     local verified_checksums=()
     local -a ordinary_repair_errors=()
 
-    # Get list of actual asset names from release
-    local actual_assets=()
-    while IFS= read -r name; do
-        [[ -n "$name" ]] && actual_assets+=("$name")
-    done < <(echo "$assets_json" | jq -r '.[].name')
-
-    # Check for missing assets (in manifest but not in release)
-    if $manifest_exists; then
-        for expected in "${expected_assets[@]}"; do
-            local found=false
-            for actual in "${actual_assets[@]}"; do
-                if [[ "$expected" == "$actual" ]]; then
-                    found=true
-                    if $release_contract_enabled; then
-                        local remote_size="" remote_digest=""
-                        remote_size=$(jq -r --arg name "$actual" '.[] | select(.name == $name) | .size // empty' \
-                            <<< "$assets_json")
-                        remote_digest=$(jq -r --arg name "$actual" '.[] | select(.name == $name) | .digest // empty' \
-                            <<< "$assets_json")
-                        if [[ "$remote_size" != "${expected_asset_sizes[$expected]}" ]]; then
-                            size_mismatches+=("$expected")
-                        elif [[ "$remote_digest" != "sha256:${expected_asset_shas[$expected]}" ]]; then
-                            digest_mismatches+=("$expected")
-                        else
-                            present_assets+=("$expected")
-                        fi
-                    else
-                        local ordinary_matches=true ordinary_remote_size ordinary_remote_digest
-                        ordinary_remote_size=$(jq -r --arg name "$actual" '.[] | select(.name == $name) | .size' \
-                            <<< "$assets_json") || return 7
-                        ordinary_remote_digest=$(jq -r --arg name "$actual" '.[] | select(.name == $name) | .digest // ""' \
-                            <<< "$assets_json") || return 7
-                        if [[ -z "${expected_asset_sizes[$expected]:-}" ]]; then
-                            size_unverified+=("$expected")
-                        elif [[ "$ordinary_remote_size" != "${expected_asset_sizes[$expected]}" ]]; then
-                            size_mismatches+=("$expected")
-                            ordinary_matches=false
-                        fi
-                        if [[ -z "${expected_asset_shas[$expected]:-}" || -z "$ordinary_remote_digest" ]]; then
-                            digest_unverified+=("$expected")
-                        elif [[ "$ordinary_remote_digest" != "sha256:${expected_asset_shas[$expected]}" ]]; then
-                            digest_mismatches+=("$expected")
-                            ordinary_matches=false
-                        fi
-                        if $ordinary_matches; then present_assets+=("$expected")
-                        else strict_remote_records_valid=false; fi
-                    fi
-                    break
-                fi
-            done
-            if ! $found; then
-                missing_assets+=("$expected")
-            fi
-        done
-    fi
-
-    # Check for extra assets (in release but not in manifest)
-    if $manifest_exists; then
-        for actual in "${actual_assets[@]}"; do
-            local found=false
-            for expected in "${expected_assets[@]}"; do
-                if [[ "$expected" == "$actual" ]]; then
-                    found=true
-                    break
-                fi
-            done
-            if ! $found; then
-                extra_assets+=("$actual")
-            fi
-        done
-    else
-        # Without manifest, all assets are "present"
+    local actual_assets=() classified category record
+    local inventory_plan="${ordinary_rows:-[]}"
+    if $release_contract_enabled; then inventory_plan="$strict_expected_assets_json"; fi
+    classified=$(_release_compare_asset_inventory "$assets_json" "$inventory_plan" "$release_contract_enabled") || return 7
+    while IFS= read -r record; do
+        [[ -n "$record" ]] || continue
+        category="${record%%:*}"
+        name="${record#*:}"
+        case "$category" in
+            actual) actual_assets+=("$name") ;;
+            present) present_assets+=("$name") ;;
+            missing) missing_assets+=("$name") ;;
+            extra) extra_assets+=("$name") ;;
+            size) size_mismatches+=("$name"); strict_remote_records_valid=false ;;
+            digest) digest_mismatches+=("$name"); strict_remote_records_valid=false ;;
+            unknown-size) size_unverified+=("$name") ;;
+            unknown-digest) digest_unverified+=("$name") ;;
+            *) return 7 ;;
+        esac
+    done <<< "$classified"
+    if ! $manifest_exists; then
+        extra_assets=()
         present_assets=("${actual_assets[@]}")
     fi
 
@@ -16235,11 +16214,14 @@ EOF
                     ordinary_repair_errors+=("Could not read a complete, unambiguous remote asset inventory after repair")
                 else
                     local repair_evidence repair_final_id
-                    repair_evidence=$(jq -r --slurpfile selected /dev/fd/3 '
+                    # Use the names admitted with the frozen local bytes.
+                    # The earlier discovery rows cannot narrow this proof.
+                    repair_evidence=$(jq -er --rawfile selected /dev/fd/3 '
                         INDEX(.name) as $seen |
-                        $selected[0][] | .name as $name | $seen[$name] as $asset |
+                        ($selected | split("\n")[] | select(length > 0) | split("\t")[0]) as $name |
+                        $seen[$name] as $asset |
                         $name + "\t" + (($asset.id // "-")|tostring) + "\t" + ($asset|tojson)
-                    ' 3<<< "$ordinary_rows" <<< "$repair_inventory") || return 7
+                    ' 3<<< "$repair_rows" <<< "$repair_inventory") || return 7
                     while IFS=$'\t' read -r expected repair_final_id repair_asset; do
                         if [[ "$repair_asset" == null ]]; then
                             missing_assets+=("$expected")

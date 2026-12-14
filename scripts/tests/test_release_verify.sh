@@ -3265,6 +3265,34 @@ test_verify_ordinary_metadata_manifest_changed() {
 test_verify_ordinary_metadata_source_interrupted() {
     _verify_ordinary_metadata_case interrupted_source 5 '.exit_code == 5 and .details.interruption.exit_code == 130'
 }
+test_verify_large_asset_comparison() {
+    ((TESTS_RUN++))
+    # Use the production comparison with inputs larger than one Linux
+    # argument. No network or per-asset processes are needed for this join.
+    if (
+        source <(sed -n '/^_release_compare_asset_inventory() {/,/^}/p' "$DSR_CMD") || exit 1
+        plan=$(jq -nc '[range(0;1200)|{name:("tool-"+tostring),size_bytes:.,sha256:("f"*64)}]') || exit 1
+        assets=$(jq -c '[.[]|{name,size:.size_bytes,digest:("sha256:"+.sha256)}] | reverse' <<< "$plan") || exit 1
+        ((${#plan} > 131072 && ${#assets} > 131072)) || exit 1
+        rows=$(_release_compare_asset_inventory "$assets" "$plan" true) || exit 1
+        jq -Rse 'split("\n") | map(select(length>0)) ==
+            ([range(1199;-1;-1)|"actual:tool-"+tostring]+[range(1200)|"present:tool-"+tostring])' \
+            <<< "$rows" >/dev/null || exit 1
+        assets=$(jq -c '.[0].size += 1 | .[0].digest = "bad" | del(.[1].digest) |
+            del(.[2]) | . + [{name:"extra:proof"}]' <<< "$assets") || exit 1
+        legacy=$(jq -c 'del(.[1198].size_bytes)' <<< "$plan") || exit 1
+        rows=$(_release_compare_asset_inventory "$assets" "$legacy" false) || exit 1
+        jq -Rse 'split("\n") | map(select(length>0 and (startswith("actual:")|not))) ==
+            ([range(1197)|"present:tool-"+tostring] +
+             ["missing:tool-1197","unknown-size:tool-1198","unknown-digest:tool-1198",
+              "present:tool-1198","size:tool-1199","digest:tool-1199","extra:extra:proof"])' \
+             <<< "$rows" >/dev/null || exit 1
+        if _release_compare_asset_inventory "$assets []" "$plan" true >/dev/null 2>&1; then exit 1; fi
+        if _release_compare_asset_inventory "$assets" "$plan []" false >/dev/null 2>&1; then exit 1; fi
+    ); then pass "strict and ordinary inventory comparison retains 1,200 selected names and late conflicts"
+    else fail "large release inventory order, coverage, or conflict reporting"; fi
+}
+
 test_verify_ordinary_release_replaced() {
     _verify_ordinary_metadata_case release_replaced 1 '.details.verification.remote_records_valid == false and
         (.details.verification.errors | length) > 0 and .details.release_id == 12345'
@@ -4483,6 +4511,7 @@ test_verify_ordinary_metadata_missing_source
 test_verify_ordinary_metadata_source_changed
 test_verify_ordinary_metadata_manifest_changed
 test_verify_ordinary_metadata_source_interrupted
+test_verify_large_asset_comparison
 test_verify_ordinary_release_replaced
 test_verify_ordinary_release_recheck_interrupted
 test_verify_fix_rejects_late_release_replacement
