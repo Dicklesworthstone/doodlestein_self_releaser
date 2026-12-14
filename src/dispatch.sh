@@ -135,7 +135,7 @@ _dp_read_public_release() {
 # proxy may echo request credentials or a sensitive client_payload back to us.
 _dp_http() (
     set +x
-    local repo="$1" body="$2" dir="$3" token
+    local repo="$1" body="$2" dir="$3" token status=0
     token=$(_dp_get_token) || return $?
     printf 'header = "Authorization: Bearer %s"\n' "$token" |
         run_with_timeout "${DISPATCH_TIMEOUT:-30}" \
@@ -148,7 +148,14 @@ _dp_http() (
             --data-binary "@$body" --output "$dir/response" \
             --dump-header "$dir/headers" --write-out '%{http_code}' \
             "https://api.github.com/repos/$repo/dispatches" \
-            > "$dir/code" 2> "$dir/transport-error"
+            > "$dir/code" 2> "$dir/transport-error" || status=$?
+    # Reserve 3 and 5 for the lookup above, which proves curl never ran.
+    # Curl can return either code without producing a write-out status.
+    # Once it has started, keep an unacknowledged POST uncertain.
+    case "$status" in
+        3|5) return 8 ;;
+        *) return "$status" ;;
+    esac
 )
 
 _dp_header() {
@@ -229,18 +236,15 @@ _dp_deliver() (
         fi
         attempt=$((attempt + 1))
         _dp_http "$repo" "$work/body" "$work" || rc=$?
+        if (( rc == 3 || rc == 5 )); then
+            attempt=$((attempt - 1))
+            outcome=blocked; code="$rc"; break
+        fi
         if _dp_transport_stopped "$rc"; then stopped="$rc"; fi
         if ! http=$(cat "$work/code"); then
             outcome=uncertain; code=8
             ((stopped == 0)) || code=5
             break
-        fi
-        # Credential refusal (3) or cancellation (5) before curl is known
-        # unsent. Curl's own 3/5 errors emit a write-out status, including 000;
-        # never confuse those actual transport attempts with this boundary.
-        if (( rc == 3 || rc == 5 )) && [[ -z "$http" ]]; then
-            attempt=$((attempt - 1))
-            outcome=blocked; code="$rc"; break
         fi
         [[ "$http" =~ ^[0-9]{3}$ ]] || http=''
         if (( rc != 0 )); then

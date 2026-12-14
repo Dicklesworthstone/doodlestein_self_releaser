@@ -39,6 +39,7 @@ if [[ "$repo" == owner/b ]]; then
         reject) code=422 ;;
         uncertain) code=000; rc=28 ;;
         auth-like-transport) code=000; rc=3 ;;
+        no-write-out) code=''; rc="${DP_STOP_STATUS:-3}" ;;
         interrupted) code="${DP_STOP_HTTP:-204}"; rc="${DP_STOP_STATUS:-130}" ;;
         cooldown) code=429; extra=$'Retry-After: 86400\r\n' ;;
         unknown-cooldown) code=429; extra=$'Retry-After: Wed, 21 Oct 2030 07:28:00 GMT\r\n' ;;
@@ -331,6 +332,30 @@ for stopped in 5 28; do
     check "raw curl $stopped cannot manufacture cancellation evidence" jq -e \
         '[.deliveries[].history[-1].outcome]==["accepted","uncertain","accepted"] and
          (.deliveries[1].history[-1].receipt | .exit_code==8 and (has("interruption")|not))' "$STATE"
+done
+
+# A transport may consume the body and exit without a write-out status.
+# Its exit code can overlap an authentication error or helper cancellation.
+for stopped in 3 5; do
+    new_case "no-write-out-$stopped"
+    export DP_MODE=no-write-out DP_STOP_STATUS="$stopped"
+    capture release --repos owner/b,owner/c
+    check "curl $stopped without write-out retains uncertainty and delivers the pending peer" \
+        test "$status,$(count)" = 8,2
+    STATE=$(state_path)
+    check "curl $stopped without write-out preserves one real POST attempt" jq -e '
+        [.deliveries[].history[-1].outcome]==["uncertain","accepted"] and
+        (.deliveries[0].history[-1].receipt | .attempts==1 and .http_status==null and
+            .exit_code==8 and (has("interruption")|not))' "$STATE"
+    cp "$CASE/owner_b.json" "$CASE/lost-request.json"
+    unset DP_MODE DP_STOP_STATUS
+    capture release --repos owner/b,owner/c
+    check "curl $stopped without write-out prevents blind retry" test "$status,$(count)" = 8,2
+    capture release --repos owner/b,owner/c --retry-uncertain
+    check "curl $stopped without write-out recovers with explicit consent" test "$status,$(count)" = 0,3
+    check "curl $stopped consented retry preserves request bytes" cmp -s "$CASE/owner_b.json" "$CASE/lost-request.json"
+    check "curl $stopped consented retry preserves the accepted peer" jq -e '
+        .deliveries[0].history[1].resend_uncertain and (.deliveries[1].history|length)==1' "$STATE"
 done
 
 # A receipt encoder can emit bytes and still fail. Once the transport has
