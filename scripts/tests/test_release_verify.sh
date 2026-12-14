@@ -2893,13 +2893,15 @@ create_ordinary_verify_repair_mock() {
     }
     _ordinary_repair_release_json() {
         jq -nc --arg tag "$(cat "$ORDINARY_REPAIR_ROOT/tag")" \
+            --argjson replaced "$([[ -e "$ORDINARY_REPAIR_ROOT/replaced" ]] && echo true || echo false)" \
             --arg upload_repo "$(cat "$ORDINARY_REPAIR_ROOT/upload-repo")" \
             --argjson draft "$([[ "$ORDINARY_REPAIR_MODE" == source_absent_draft ]] && echo true || echo false)" \
             --slurpfile assets "$ORDINARY_REPAIR_ROOT/assets.json" '
             {id:12345,tag_name:$tag,draft:$draft,prerelease:false,target_commitish:"main",
              html_url:"https://github.com/testuser/test-tool/releases/tag/v1.0.0",
              upload_url:("https://uploads.github.com/repos/" + $upload_repo + "/releases/12345/assets{?name,label}"),
-             assets:$assets[0][:100]}'
+             assets:$assets[0][:100]} |
+            if $replaced then .id = 12346 | .upload_url |= sub("12345";"12346") else . end'
     }
     gh() {
         [[ "${GH_TOKEN:-}" == release-fixture-token && "${GH_HOST:-}" == github.com ]] || return 9
@@ -2994,6 +2996,16 @@ create_ordinary_verify_repair_mock() {
                         fi
                         if [[ "$ORDINARY_REPAIR_MODE" == verify_source_after_inventory ]]; then
                             cp "$ORDINARY_REPAIR_ROOT/next-source-sha" "$ORDINARY_REPAIR_ROOT/source-sha" || return 9
+                        fi
+                        # A release can be deleted and recreated on the same
+                        # Git ref, with exactly the same asset names and bytes.
+                        if [[ "$ORDINARY_REPAIR_MODE" == release_replaced ||
+                              ( "$ORDINARY_REPAIR_MODE" == release_replaced_after_upload && -s "$ORDINARY_REPAIR_ROOT/uploads" ) ]]; then
+                            : > "$ORDINARY_REPAIR_ROOT/replaced"
+                        fi
+                        if [[ "$ORDINARY_REPAIR_MODE" == existing_asset_replaced && -s "$ORDINARY_REPAIR_ROOT/uploads" ]]; then
+                            jq '.[0].id = 901' "$ORDINARY_REPAIR_ROOT/assets.json" > "$ORDINARY_REPAIR_ROOT/assets.next" || return 9
+                            mv "$ORDINARY_REPAIR_ROOT/assets.next" "$ORDINARY_REPAIR_ROOT/assets.json" || return 9
                         fi
                         if [[ "$ORDINARY_REPAIR_MODE" == inventory_coherence && "$inventory_gets" -eq 4 ]]; then
                             # A later complete response contradicts an earlier
@@ -3146,6 +3158,10 @@ _verify_ordinary_metadata_case() {
             printf '%s\n' "$observed_sha" > "$ORDINARY_REPAIR_ROOT/next-source-sha"
             ;;
         manifest_changed) ORDINARY_REPAIR_MODE=source_manifest_after_discovery ;;
+        release_replaced) ORDINARY_REPAIR_MODE=release_replaced ;;
+        interrupted_recheck)
+            export ORDINARY_REPAIR_STOP_CASE=tag ORDINARY_REPAIR_STOP_AFTER=2 ORDINARY_REPAIR_STOP_STATUS=130
+            ;;
         interrupted_source)
             export ORDINARY_REPAIR_STOP_CASE=source ORDINARY_REPAIR_STOP_AFTER=1 ORDINARY_REPAIR_STOP_STATUS=130
             ;;
@@ -3185,7 +3201,7 @@ _verify_ordinary_metadata_case() {
             problems+=("metadata-only verification downloaded a payload")
         fi
     fi
-    if [[ "$mode" == interrupted_source ]]; then
+    if [[ "$mode" == interrupted_source || "$mode" == interrupted_recheck ]]; then
         [[ "$(wc -l < "$ORDINARY_REPAIR_ROOT/network")" == "$(cat "$ORDINARY_REPAIR_ROOT/stopped-count")" ]] ||
             problems+=("network continued after cancellation")
     fi
@@ -3248,6 +3264,13 @@ test_verify_ordinary_metadata_manifest_changed() {
 }
 test_verify_ordinary_metadata_source_interrupted() {
     _verify_ordinary_metadata_case interrupted_source 5 '.exit_code == 5 and .details.interruption.exit_code == 130'
+}
+test_verify_ordinary_release_replaced() {
+    _verify_ordinary_metadata_case release_replaced 1 '.details.verification.remote_records_valid == false and
+        (.details.verification.errors | length) > 0 and .details.release_id == 12345'
+}
+test_verify_ordinary_release_recheck_interrupted() {
+    _verify_ordinary_metadata_case interrupted_recheck 5 '.exit_code == 5 and .details.interruption.exit_code == 130'
 }
 test_verify_ordinary_metadata_fix_refuses_mismatch() {
     _verify_ordinary_metadata_case missing_and_mismatched 1 '.details.assets.digest_mismatches == ["test-tool-linux-amd64"] and
@@ -3831,7 +3854,7 @@ _verify_ordinary_repair_case() {
                 (.details.repair.errors | length) > 0 and
                 .details.verification.remote_records_valid == false'
             ;;
-        tag_after_upload)
+        tag_after_upload|release_replaced_after_upload|existing_asset_replaced)
             report_filter='.status == "incomplete" and
                 (.details.repair.errors | length) > 0 and
                 .details.verification.remote_records_valid == false'
@@ -3978,6 +4001,14 @@ test_verify_paginated_ordinary_inventory() {
 test_verify_fix_attempts_upload() {
     _verify_ordinary_repair_case lost_ack 0 \
         "ordinary repair reconciles a lost acknowledgement through the ID-bound inventory"
+}
+test_verify_fix_rejects_late_release_replacement() {
+    _verify_ordinary_repair_case release_replaced_after_upload 1 \
+        "a replacement release cannot inherit a successful repair during the final inventory"
+}
+test_verify_fix_rejects_retained_asset_replacement() {
+    _verify_ordinary_repair_case existing_asset_replaced 1 \
+        "repair preserves the IDs of previously verified assets as well as new uploads"
 }
 
 test_verify_fix_uses_selected_github_identity() {
@@ -4452,6 +4483,10 @@ test_verify_ordinary_metadata_missing_source
 test_verify_ordinary_metadata_source_changed
 test_verify_ordinary_metadata_manifest_changed
 test_verify_ordinary_metadata_source_interrupted
+test_verify_ordinary_release_replaced
+test_verify_ordinary_release_recheck_interrupted
+test_verify_fix_rejects_late_release_replacement
+test_verify_fix_rejects_retained_asset_replacement
 test_verify_ordinary_metadata_fix_refuses_mismatch
 test_verify_ordinary_metadata_preview_refuses_mismatch
 test_verify_paginated_ordinary_inventory

@@ -15627,6 +15627,29 @@ EOF
     fi
 
     if ! $release_contract_enabled; then
+        local ordinary_discovery="$assets_json"
+        # The Git tag may still point at the same commit after somebody
+        # deletes the release and creates a different one under that tag.
+        # Bind the closing lookup to the original release and to the page
+        # evidence. The embedded array is only a subset of the inventory.
+        _release_ordinary_recheck_selection() {
+            local snapshot="$1" closing rc
+            if closing=$(gh_api "repos/$repo/releases/tags/$tag" --no-cache); then :; else
+                rc=$?
+                if _gh_operation_interrupted "$rc"; then return "$rc"; fi
+                return 1
+            fi
+            jq -es --slurpfile original /dev/fd/3 --slurpfile inventory /dev/fd/4 '
+                def identity: {id,tag_name,draft,prerelease,target_commitish,upload_url};
+                def record: {id,name,state,size,digest};
+                ($inventory[0] | INDEX(.id|tostring)) as $rows |
+                length == 1 and ($original|length) == 1 and ($inventory|length) == 1 and
+                (.[0] | identity) == ($original[0] | identity) and
+                (.[0].assets // [] |
+                    type == "array" and length == (map(.id)|unique|length) and
+                    all(.[]; . as $a | ($rows[($a.id|tostring)] | record) == ($a|record)))
+            ' 3<<< "$release_json" 4<<< "$snapshot" <<< "$closing" >/dev/null
+        }
         # An unfinished upload cannot satisfy a required name or be repaired
         # by issuing a duplicate POST. Unrelated unfinished rows do not hide
         # complete payloads and do not count as available downloads.
@@ -16149,18 +16172,26 @@ EOF
                [[ -z "$repair_manifest_sha" ]] ||
                ! _gh_require_upload_inventory ||
                ! signing_validate_release_inventory "$manifest_file" "$artifacts_dir" "$repair_manifest_sha" ||
-               ! repair_rows=$(jq -er '.artifacts[] | [.name,.sha256,(.size_bytes | tostring)] | @tsv' "$manifest_file") ||
+               ! repair_rows=$(jq -er --slurpfile existing /dev/fd/3 '
+                    ($existing[0] | INDEX(.name)) as $seen |
+                    .artifacts[] | [.name,.sha256,(.size_bytes | tostring),
+                        ($seen[.name].id // "-")] | @tsv
+                ' 3<<< "$assets_json" "$manifest_file") ||
                [[ "$(_gh_asset_sha256 "$manifest_file")" != "$repair_manifest_sha" ]]; then
                 ordinary_repair_errors+=("Could not bind repair to the selected release and complete local manifest")
             else
-                local repair_name repair_sha repair_size
+                local repair_name repair_sha repair_size repair_observed_id
+                # Carry existing asset identities through the upload window.
+                # A matching name and digest cannot attest to the original
+                # object after a concurrent delete and re-upload.
                 # Final completeness follows the validated frozen manifest,
                 # including names absent from the earlier discovery response.
                 expected_assets=()
-                while IFS=$'\t' read -r repair_name repair_sha repair_size; do
+                while IFS=$'\t' read -r repair_name repair_sha repair_size repair_observed_id; do
                     expected_assets+=("$repair_name")
                     repair_shas["$repair_name"]="$repair_sha"
                     repair_sizes["$repair_name"]="$repair_size"
+                    [[ "$repair_observed_id" == - ]] || repair_remote_ids["$repair_name"]="$repair_observed_id"
                 done <<< "$repair_rows"
 
                 for missing in ${assets_to_fix[@]+"${assets_to_fix[@]}"}; do
@@ -16203,14 +16234,17 @@ EOF
                     if _release_contract_report_interruption "$repair_status" release-verify verification "$repo" "$tag"; then return 5; fi
                     ordinary_repair_errors+=("Could not read a complete, unambiguous remote asset inventory after repair")
                 else
-                    for expected in "${expected_assets[@]}"; do
-                        if ! repair_asset=$(jq -c --arg name "$expected" \
-                                '[.[] | select(.name == $name)] | .[0] // null' <<< "$repair_inventory"); then
-                            ordinary_repair_errors+=("Could not read final asset evidence for: $expected")
-                        elif [[ "$repair_asset" == null ]]; then
+                    local repair_evidence repair_final_id
+                    repair_evidence=$(jq -r --slurpfile selected /dev/fd/3 '
+                        INDEX(.name) as $seen |
+                        $selected[0][] | .name as $name | $seen[$name] as $asset |
+                        $name + "\t" + (($asset.id // "-")|tostring) + "\t" + ($asset|tojson)
+                    ' 3<<< "$ordinary_rows" <<< "$repair_inventory") || return 7
+                    while IFS=$'\t' read -r expected repair_final_id repair_asset; do
+                        if [[ "$repair_asset" == null ]]; then
                             missing_assets+=("$expected")
                         elif [[ -n "${repair_remote_ids[$expected]:-}" &&
-                                "$(jq -r '.id' <<< "$repair_asset")" != "${repair_remote_ids[$expected]}" ]]; then
+                                "$repair_final_id" != "${repair_remote_ids[$expected]}" ]]; then
                             ordinary_repair_errors+=("Repaired asset was replaced: $expected")
                         elif _release_ordinary_repair_verify_asset "$expected" "$repair_asset"; then
                             present_assets+=("$expected")
@@ -16218,7 +16252,11 @@ EOF
                             if _release_contract_report_interruption "$?" release-verify verification "$repo" "$tag"; then return 5; fi
                             ordinary_repair_errors+=("Remote asset differs from the selected manifest: $expected")
                         fi
-                    done
+                    done <<< "$repair_evidence"
+                    if _release_ordinary_recheck_selection "$repair_inventory"; then :; else
+                        if _release_contract_report_interruption "$?" release-verify verification "$repo" "$tag"; then return 5; fi
+                        ordinary_repair_errors+=("Release selection or embedded asset identity changed during final verification")
+                    fi
                 fi
                 if ! signing_validate_release_inventory "$manifest_file" "$artifacts_dir" "$repair_manifest_sha"; then
                     ordinary_repair_errors+=("Selected manifest or artifact bytes changed after repair")
@@ -16245,13 +16283,17 @@ EOF
         fi
     fi
 
-    if ! $release_contract_enabled && $ordinary_read_only && $manifest_exists; then
+    if ! $release_contract_enabled && $ordinary_read_only; then
+        if _release_ordinary_recheck_selection "$ordinary_discovery"; then :; else
+            if _release_contract_report_interruption "$?" release-verify verification "$repo" "$tag"; then return 5; fi
+            ordinary_verification_errors+=("Release selection or embedded asset identity changed during inventory verification")
+        fi
         # Asset pagination may outlive the initial source observation. A tag
         # that moved during the read must not leave a successful source claim.
         if [[ "$ordinary_source_status" == verified ]]; then
             _release_ordinary_verify_source || return $?
         fi
-        if [[ "$(_gh_asset_sha256 "$manifest_file")" != "$ordinary_repair_manifest_sha" ]]; then
+        if $manifest_exists && [[ "$(_gh_asset_sha256 "$manifest_file")" != "$ordinary_repair_manifest_sha" ]]; then
             ordinary_verification_errors+=("Selected manifest changed during release verification")
         fi
         local ordinary_error
