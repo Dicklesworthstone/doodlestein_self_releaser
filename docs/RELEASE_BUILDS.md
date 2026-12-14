@@ -466,11 +466,19 @@ resume revalidates and consumes the frozen copy. Required source checkouts and
 remote hosts remain subject to the native builder's own availability checks.
 
 A failure before any native checkpoint exists gets a new isolated session.
-An already-observed checkpoint that disappears is an error. Native `completed`
-or `cancelled` state cannot be resumed by DSR. A bare completed checkpoint is
-not automatically adopted as a successful coordinator job. Successful resume
-must bind its final manifest to the same native run UUID and a completed native
-checkpoint before ordinary bundle admission.
+An already-observed checkpoint that disappears is an error. Native `cancelled`
+state is terminal. A bare completed checkpoint cannot authorize import.
+
+DSR can stop between recording `completed` and publishing the final manifest
+and its purpose receipt. Repeating the same plan with `resume: true` can now
+finish either interrupted publication step. The coordinator requires the
+failed supervisor receipt, unchanged invocation, logs and checkpoint, and
+the exact pending `.dsr-build-purpose.json` observed for that run and commit.
+It passes the original UUID to a new supervised DSR invocation so DSR can
+revalidate its source and retained targets. Only a successful invocation
+with a completed publication receipt binding the same run, commit, manifest
+name and SHA-256 can finish the job. Missing, changed or unrelated receipts
+block recovery. Earlier failed attempts keep their original exit evidence.
 
 For resume-enabled native jobs, the coordinator can also recover a failed or
 interrupted **artifact import after successful compilation**. This requires its
@@ -505,8 +513,9 @@ actual timed driver process. The supervisor retains the coordinator lock while
 the command runs, observes its real wait status, stops and reaps remaining local
 descendants, then writes an exclusive, fsynced `driver-exit.json` in that attempt.
 The receipt binds the original argv, plan/job/attempt identity, command and input
-documents, stdout and stderr bytes, selected manifest, and the native checkpoint
-when exact native resume is enabled. Its `wait_status` always records the actual
+documents, stdout and stderr bytes, selected manifest, native publication marker
+when present, and the native checkpoint when exact native resume is enabled.
+Its `wait_status` always records the actual
 driver outcome; JSON claiming success cannot replace a nonzero or signal exit.
 
 The supervisor enforces each job's timeout with its own monotonic clock,

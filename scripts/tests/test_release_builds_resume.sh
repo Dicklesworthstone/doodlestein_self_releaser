@@ -101,7 +101,12 @@ if resume:
     assert state['run_id'] == identity and state['targets'] == targets
     assert state['git_sha'] == spec['source'] and state['context']['output_dir'] == str(output)
     assert state['context']['config_root'] == str(cfg)
-    assert state['status'] not in ('completed', 'cancelled')
+    assert state['status'] != 'cancelled'
+    if state['status'] == 'completed':
+        pending = json.loads((output / '.dsr-build-purpose.json').read_text())
+        assert pending == {'publication_schema':1, 'publication_status':'pending', 'build_purpose':'release',
+                           'publishable':False, 'run_id':identity, 'git_sha':spec['source']}
+        event('reopen-publication')
     # Stand in for DSR's existing target-receipt checks, never silently repair.
     for item in state['target_statuses'].values():
         if item['status'] == 'success':
@@ -156,6 +161,24 @@ if mode == 'wrong-manifest-run': value['run_id'] = str(uuid.uuid4())
 if mode == 'wrong-state-run': state['run_id'] = str(uuid.uuid4())
 manifest.write_text(json.dumps(value))
 state['status'] = 'completed'; save()
+marker = output / '.dsr-build-purpose.json'
+if mode.startswith('publication-') or marker.exists():
+    purpose = {'publication_schema':1, 'publication_status':'pending', 'build_purpose':'release',
+               'publishable':False, 'run_id':identity, 'git_sha':spec['source']}
+    if mode == 'publication-wrong-run':
+        purpose['run_id'] = str(uuid.uuid4())
+    if mode in ('publication-stopped', 'publication-wrong-run', 'publication-before-manifest'):
+        marker.write_text(json.dumps(purpose))
+        if mode == 'publication-before-manifest':
+            manifest.rename(output / 'private-manifest.json')
+        os.kill(os.getpid(), signal.SIGTERM)
+    if mode != 'publication-false-success':
+        purpose.update(publication_status='completed', publishable=True, manifest_name=manifest.name,
+                       manifest_sha256='0'*64 if mode == 'publication-wrong-pin' else digest(manifest))
+    if mode == 'publication-remove':
+        marker.rename(output / 'lost-receipt.json')
+    else:
+        marker.write_text(json.dumps(purpose))
 if mode == 'import-corrupt':
     # The command is successful, but the actual collector must refuse the
     # damaged payload. Recovery must retain its manifest pin, not compile anew.
@@ -244,6 +267,54 @@ fi
         mutate()
         invoke(case, 1)
         check(message, events(case) == before and not (case / 'run/completed/native').exists())
+
+    # The command persists completed state, then publishes the manifest and
+    # finally its purpose receipt. Neither crash window authorizes import.
+    for mode in ('publication-before-manifest', 'publication-stopped'):
+        case = fixture(mode, mode=mode)
+        result = invoke(case, 1)
+        failed = session(case) / 'driver-exit.json'
+        original = failed.read_bytes()
+        identity = read(checkpoint(case))['run_id']
+        check(mode + ': no publication follows the interrupted driver',
+              not result['publishable'] and read(failed)['exit_code'] == 143 and
+              not (case / 'run/completed/native').exists())
+        (case / 'control').write_text('good')
+        result = invoke(case)
+        history = read(case / 'run/state.json')['jobs']['native']['attempts']
+        check(mode + ': exact run resumes publication without recompiling either target',
+              result['publishable'] and read(checkpoint(case))['run_id'] == identity and
+              [(a['status'], a['exit_code']) for a in history] == [('failed',143),('completed',0)] and
+              history[1]['native']['resume_run_id'] == identity and failed.read_bytes() == original and
+              sum(e['event']=='reopen-publication' for e in events(case)) == 1 and
+              sum(e['event']=='reuse' for e in events(case)) == 2 and
+              sum(e['event']=='compile' for e in events(case)) == 2)
+
+    for mode in ('publication-false-success', 'publication-wrong-pin'):
+        case = fixture(mode, mode=mode)
+        result = invoke(case, 1)
+        check(mode + ': zero exit cannot admit unsealed or misbound native bytes',
+              not result['publishable'] and read(session(case)/'driver-exit.json')['exit_code'] == 0 and
+              not (case / 'run/completed/native').exists())
+
+    case = fixture('publication-wrong-run', mode='publication-wrong-run')
+    invoke(case, 1)
+    no_launch(case, lambda:None, 'another run cannot reopen completed native state')
+    case = fixture('publication-marker-drift', mode='publication-stopped')
+    invoke(case, 1)
+    marker = session(case) / 'output/.dsr-build-purpose.json'
+    no_launch(case, lambda:marker.write_text(marker.read_text()+'\n'),
+              'pending receipt byte drift blocks a new invocation')
+    case = fixture('publication-remove', mode='publication-stopped')
+    invoke(case, 1)
+    (case / 'control').write_text('publication-remove')
+    result = invoke(case, 1)
+    check('a reopened driver cannot discard the required publication receipt',
+          not result['publishable'] and read(session(case,2)/'driver-exit.json')['exit_code'] == 0 and
+          not (case / 'run/completed/native').exists())
+    if os.environ.get('DSR_BUILD_PUBLICATION_ONLY') == '1':
+        print(f'Native publication recovery: {passes} passed, 0 failed', flush=True)
+        sys.exit(0)
 
     # Kill the real coordinator before it can observe the native command's
     # terminal status. Its child still owns the coordinator lock and finishes

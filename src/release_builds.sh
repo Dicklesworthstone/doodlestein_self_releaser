@@ -692,6 +692,26 @@ def native_checkpoint(job, session):
     require(digest(state_file) == pin, "native checkpoint changed while reading")
     return state_file, pin, checkpoint
 
+def native_publication(session):
+    return observe_file(session / "output/.dsr-build-purpose.json", optional=True, contents=True, limit=1048576)
+
+def verify_native_publication(session, identity, manifest=None, pin=None):
+    evidence, data = native_publication(session)
+    require(evidence is not None, "native publication receipt is missing")
+    marker = json.loads(data, object_pairs_hook=pairs)
+    require(isinstance(marker, dict) and type(marker.get("publication_schema")) is int and
+            marker["publication_schema"] == 1 and marker.get("build_purpose") == "release" and
+            marker.get("git_sha") == plan["source_sha"] and run_uuid(identity) and marker.get("run_id") == identity,
+            "native publication receipt differs from the selected release run")
+    if manifest is None:
+        require(marker.get("publication_status") == "pending" and marker.get("publishable") is False,
+                "completed native run has no pending publication")
+    else:
+        require(marker.get("publication_status") == "completed" and marker.get("publishable") is True and
+                marker.get("manifest_name") == manifest.name and marker.get("manifest_sha256") == pin,
+                "native publication receipt does not seal the selected manifest")
+    return evidence
+
 def native_session(job, record, attempt):
     if not job.get("resume", False):
         return attempt, None, None
@@ -714,9 +734,23 @@ def native_session(job, record, attempt):
     state_file, pin, checkpoint = observed
     identity = checkpoint["run_id"]
     require(prior["native"]["run_id"] in (None, identity), "retained native run identity changed")
-    require(checkpoint["status"] not in ("completed", "cancelled"),
+    require(checkpoint["status"] != "cancelled",
             "native run is terminal and cannot be resumed; retained output requires inspection")
     plain(session / "output", "dir")
+    if checkpoint["status"] == "completed":
+        # DSR persists completion before publishing its manifest and marker.
+        # Only a failed, observed execution with the same pending receipt may
+        # ask DSR to recheck its retained targets and finish publication.
+        require(prior.get("supervised") is True and prior.get("driver_exit_sha256") and
+                prior["native"]["run_id"] == identity and load(previous / "native-after.json") == checkpoint,
+                "completed native run lacks an observed interrupted publication")
+        manifest = session / "output" / (plan["tool"] + "-" + plan["tag"] + "-manifest.json")
+        completion, _ = driver_completion(job, previous, session,
+                                          native_command(job, session, prior["native"]["resume_run_id"]),
+                                          manifest, item=prior)
+        require(completion["exit_code"] != 0 and
+                completion.get("native_publication") == verify_native_publication(session, identity),
+                "completed native run lacks a bound pending publication")
     write(attempt / "native-before.json", checkpoint)
     require(digest(state_file) == pin, "native checkpoint changed before resume")
     print("[release-builds] Resuming " + job["id"] + " native run " + identity, file=sys.stderr)
@@ -904,6 +938,8 @@ def supervise_driver(job, attempt, session, command, manifest, environment, bind
                    "stderr": file_observation(attempt / "stderr.log"),
                    "manifest": file_observation(manifest, optional=True),
                    "native_checkpoint": driver_checkpoint(job, session)}
+        if job["driver"] == "dsr":
+            receipt["native_publication"] = native_publication(session)[0]
         if deadline_at is not None:
             # A driver may handle TERM and exit zero; retain that real wait
             # status without admitting an execution that exceeded its budget.
@@ -936,8 +972,9 @@ def supervise_driver(job, attempt, session, command, manifest, environment, bind
         print("[release-builds] Driver supervision failed: " + str(exc), file=sys.stderr, flush=True)
         return getattr(exc, "code", 7)
 
-def driver_completion(job, attempt, session, command, manifest, retained_manifest=None):
-    item = state["jobs"][job["id"]]["attempts"][-1]
+def driver_completion(job, attempt, session, command, manifest, retained_manifest=None, item=None):
+    if item is None:
+        item = state["jobs"][job["id"]]["attempts"][-1]
     evidence, data = observe_file(attempt / "driver-exit.json", contents=True, limit=1048576)
     if "driver_exit_sha256" in item:
         require(item["driver_exit_sha256"] == evidence["sha256"], "observed driver exit receipt changed")
@@ -945,8 +982,9 @@ def driver_completion(job, attempt, session, command, manifest, retained_manifes
         item["driver_exit_sha256"] = evidence["sha256"]
         save_state()
     receipt = json.loads(data, object_pairs_hook=pairs)
-    require(isinstance(receipt, dict) and set(receipt) - {"supervisor_signal", "deadline_exceeded"} ==
+    require(isinstance(receipt, dict) and set(receipt) - {"supervisor_signal", "deadline_exceeded", "native_publication"} ==
             {"schema_version", "kind", "identity", "wait_status", "exit_code", "stdout", "stderr", "manifest", "native_checkpoint"} and
+            ("native_publication" not in receipt or job["driver"] == "dsr") and
             ("supervisor_signal" not in receipt or
              (type(receipt["supervisor_signal"]) is int and receipt["supervisor_signal"] in (1, 2, 15))) and
             ("deadline_exceeded" not in receipt or receipt["deadline_exceeded"] is True) and
@@ -973,6 +1011,9 @@ def driver_completion(job, attempt, session, command, manifest, retained_manifes
             "driver evidence changed after its observed exit")
     if job["driver"] == "dsr":
         native_config(job, session)
+        if "native_publication" in receipt:
+            require(receipt["native_publication"] == native_publication(session)[0],
+                    "native publication receipt changed after the observed exit")
     require(file_observation(attempt / "driver-exit.json") == evidence, "driver exit receipt changed during admission")
     return receipt, evidence
 
@@ -1246,6 +1287,7 @@ def imported_completion_guard(job, entry, retained_manifest=None):
 def finish_observed_job(job, attempt, session, manifest, artifacts, completion, admission_dir=None, completion_guard=None):
     code = completion["exit_code"]
     record = state["jobs"][job["id"]]
+    reopening = False
     if job["driver"] == "dsr" and job.get("resume", False):
         native = record["attempts"][-1]["native"]
         native_config(job, session)
@@ -1266,6 +1308,11 @@ def finish_observed_job(job, attempt, session, manifest, artifacts, completion, 
             require(observed is not None and checkpoint["status"] == "completed" and
                     isinstance(native_manifest, dict) and native_manifest.get("run_id") == native["run_id"],
                     "native success does not bind its completed run")
+            if native["resume_run_id"] is not None:
+                before = load(attempt / "native-before.json")
+                require(isinstance(before, dict) and before.get("run_id") == native["run_id"],
+                        "invalid native checkpoint observation before resume")
+                reopening = before.get("status") == "completed"
     require(code == 0, "builder exited " + str(code), code)
     response = load(attempt / "stdout.json")
     require(isinstance(response, dict) and type(response.get("exit_code")) is int,
@@ -1284,6 +1331,10 @@ def finish_observed_job(job, attempt, session, manifest, artifacts, completion, 
             require(digest(attempt / "siblings.json") == job["siblings"]["sha256"], "sibling plan changed")
     require(completion["manifest"] is not None and
             file_observation(manifest) == completion["manifest"], "observed compiler manifest changed")
+    if job["driver"] == "dsr" and (reopening or native_publication(session)[0] is not None):
+        value = native_manifest if job.get("resume", False) else load(manifest)
+        require(isinstance(value, dict), "invalid native release manifest")
+        verify_native_publication(session, value.get("run_id"), manifest, completion["manifest"]["sha256"])
     # Never repin whatever manifest happens to be present during recovery.
     accept(job, attempt, selected(job, manifest, artifacts, completion["manifest"]["sha256"]),
            admission_dir, completion_guard)
