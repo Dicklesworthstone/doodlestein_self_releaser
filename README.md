@@ -1958,6 +1958,12 @@ options accept comma-separated selections and imply verification. These steps
 are opt-in; they do not enable automatic fallback on their own, and draft
 releases skip them.
 
+Release and fallback validate the selected updater recipe before starting work
+and retain its binary, literal arguments and source settings through publication.
+This also applies to the default local check, which does not need `hosts.yaml`.
+An invalid recipe stops the pipeline before builds or uploads, and changing a
+recipe during publication cannot change which updater the final check runs.
+
 The watcher retains the requested delivery and verification policy with pending
 runs and started attempts. Restart with the same policy to recover retained
 work; a changed selection withholds the run without consuming another attempt.

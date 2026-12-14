@@ -38,6 +38,8 @@ HELPERS_FILE="${DSR_TEST_HELPERS_FILE:-$COMMAND_FILE}"
 # shellcheck source=/dev/null
 source <(awk '/^(_release_file_size|_release_sha256|_release_require_publishable_artifacts|_release_sbom_policy|_check_configured_repos|_check_waiting_jobs|_watch_workflow_file|_watch_configured_repo_matches|_watch_validate_admission_json|_watch_admit_upstream|_release_post_actions_request)\(\) \{/{copy=1} copy{print} copy && /^\}/{copy=0}' "$HELPERS_FILE")
 # shellcheck source=/dev/null
+source <(awk '/^_release_upgrade_[a-z_]+\(\) \{/{copy=1} copy{print} copy && /^\}/{copy=0}' "$HELPERS_FILE")
+# shellcheck source=/dev/null
 source <(awk '/^cmd_fallback\(\) \{/{copy=1} copy{print} copy && /^\}/{exit}' "$COMMAND_FILE")
 TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/dsr-fallback-tests.XXXXXXXX") || exit 1
 printf 'Fixtures: %s\n' "$TEST_ROOT"
@@ -202,6 +204,10 @@ cmd_release() {
     if [[ "${UPGRADE_MUTATE_HOSTS:-false}" == true ]]; then
         printf '%s\n' '{"hosts":{"replacement":{"platform":"windows/arm64","connection":"ssh","ssh_host":"unselected-host"}}}' \
             > "$DSR_HOSTS_FILE"
+    fi
+    if [[ "${UPGRADE_MUTATE_RECIPE:-false}" == true ]]; then
+        printf 'language: go\nbinary_name: tool\nupgrade_check_args: [unselected, "--different-action"]\n' \
+            > "$ACT_REPOS_DIR/tool.yaml" || return 4
     fi
     local selected_prerelease=false selected_draft=false argument
     for argument in "$@"; do
@@ -386,7 +392,7 @@ setup() {
     BUILD_FROM_PINNED_CHILD=''
     OTHER_SHA="" REMOTE_TAG_MODE=valid RELEASE_RESULT_MODE=requested
     WATCH_ADMISSION_TRANSITION="" WATCH_HTTP_DRIFT="" WATCH_HTTP_RC=0
-    UPGRADE_MUTATE_HOSTS=false
+    UPGRADE_MUTATE_HOSTS=false UPGRADE_MUTATE_RECIPE=false
     RUN=11111111-1111-4111-8111-111111111111 SOURCE_SHA=0000000000000000000000000000000000000000
     TARGETS='linux/amd64 darwin/arm64'
     OUT="$CASE/artifacts"
@@ -625,15 +631,67 @@ test_upgrade_verification_local() {
     local mode="$1"
     setup "upgrade-local-$mode"
     upgrade_verification_fixture "$mode" || return 1
+    if [[ "$mode" == frozen ]]; then
+        UPGRADE_MUTATE_RECIPE=true
+        # Default local verification has no hosts.yaml dependency, including
+        # when the caller edits the tool recipe during publication.
+        mv "$DSR_HOSTS_FILE" "$CASE/original-hosts.yaml" || return 1
+    fi
     run_fallback --verify-upgrade
     [[ "$RC" == 0 && ! -e "$CASE/lock" ]] && one_result &&
         [[ $(grep -c '^UPGRADE ' "$CALLS") == 1 ]] &&
         ! grep '^RELEASE ' "$CALLS" | grep -q -- --verify-upgrade || return 1
     case "$mode" in
-        passed|large) jq -e '.details.upgrade_verification | .status == "passed" and .verification_exit_code == 0 and .expected_version == "1.2.3"' "$CASE/stdout" >/dev/null ;;
+        passed|large|frozen) jq -e '.details.upgrade_verification | .mode == null and .status == "passed" and .verification_exit_code == 0 and .expected_version == "1.2.3"' "$CASE/stdout" >/dev/null || return 1
+            [[ "$mode" != frozen ]] || {
+                grep -q '^UPGRADE probe --latest$' "$CALLS" &&
+                    grep -q 'unselected' "$ACT_REPOS_DIR/tool.yaml" && [[ ! -e "$DSR_HOSTS_FILE" ]]
+            } ;;
         interrupted) jq -e '.details.upgrade_verification | .status == "interrupted" and .verification_exit_code == 5' "$CASE/stdout" >/dev/null ;;
         *) jq -e '.details.upgrade_verification | .status == "failed" and .verification_exit_code == 1' "$CASE/stdout" >/dev/null ;;
     esac
+}
+
+test_upgrade_verification_local_invalid() {
+    local mode="$1"
+    setup "upgrade-local-invalid-$mode"
+    upgrade_verification_fixture || return 1
+    case "$mode" in
+        scalar) printf 'upgrade_check_args: broken\n' > "$ACT_REPOS_DIR/tool.yaml" ;;
+        empty) printf 'upgrade_check_args: []\n' > "$ACT_REPOS_DIR/tool.yaml" ;;
+        multiline) printf 'upgrade_check_args: ["probe\\nmutated"]\n' > "$ACT_REPOS_DIR/tool.yaml" ;;
+        timeout) UPGRADE_VERIFY_TIMEOUT=0 ;;
+    esac
+    run_fallback --verify-upgrade
+    [[ "$RC" == 4 && ! -e "$DSR_STATE_DIR" && ! -e "$OUT" ]] &&
+        ! grep -qv '^NOTIFY fallback.failed$' "$CALLS" &&
+        one_result && jq -e '.details.phase == "config" and
+            .details.upgrade_verification.phase == "admission"' "$CASE/stdout" >/dev/null
+}
+
+test_upgrade_verification_local_watcher() {
+    local mode="$1" identity evidence
+    watch_admission_fixture "upgrade-local-$mode" || return 1
+    yq -P '.' "$ACT_REPOS_DIR/tool.yaml" > "$CASE/tool-recipe.yaml" &&
+        mv "$CASE/tool-recipe.yaml" "$ACT_REPOS_DIR/tool.yaml" || return 1
+    upgrade_verification_fixture "$mode" || return 1
+    export DSR_CONFIG_DIR="$CASE" DSR_RUN_ID=watch-12345-1
+    run_fallback --verify-upgrade --expected-sha "$SOURCE_SHA" --watch-admission "$WATCH_ADMISSION"
+    [[ "$RC" == 0 && ! -e "$CASE/lock" ]] && one_result || return 1
+    # Admit the actual fallback result against the watcher's selected invocation.
+    # A failed or interrupted optional updater must not trigger another release.
+    # shellcheck source=/dev/null
+    source <(awk '/^_watch_fallback_result_evidence\(\) \(/{copy=1} copy{print} copy && /^\)$/{exit}' "$HELPERS_FILE")
+    identity=$(jq -nc --arg sha "$SOURCE_SHA" --arg output "$OUT" --argjson admission "$WATCH_ADMISSION" '
+        {tool:"tool",repo:"owner/tool",version:"v1.2.3",expected_sha:$sha,
+         output_dir:$output,run_id:"watch-12345-1",watch_admission:$admission,
+         build_only:false,parallel_jobs:1,prerelease_requested:false,draft_requested:false,
+         post_release_requested:{update_formulas:false,verify_upgrade:true,
+             upgrade_all_hosts:false,upgrade_hosts:[],upgrade_platforms:[]}}') || return 1
+    evidence=$(_watch_fallback_result_evidence "$CASE/stdout" "$identity" 0) || return 1
+    jq -e --arg status "$mode" '.publication_complete and
+        .upgrade_verification.status == $status and .upgrade_verification.mode == null' \
+        <<< "$evidence" >/dev/null
 }
 
 test_upgrade_verification_hosts() {
@@ -2906,7 +2964,9 @@ test_isolated_source_plan_and_arguments() {
 
 for mode in fresh resume frozen rejected interrupted; do run_test test_formulas_delivery "$mode"; done
 for mode in disabled draft plan build-failed release-failed build-only invalid dispatch-interrupted; do run_test test_formulas_delivery_skipped "$mode"; done
-for mode in passed failed interrupted wrong-version large; do run_test test_upgrade_verification_local "$mode"; done
+for mode in passed failed interrupted wrong-version large frozen; do run_test test_upgrade_verification_local "$mode"; done
+for mode in scalar empty multiline timeout; do run_test test_upgrade_verification_local_invalid "$mode"; done
+for mode in passed failed interrupted; do run_test test_upgrade_verification_local_watcher "$mode"; done
 for mode in passed platform all frozen resume interrupted; do run_test test_upgrade_verification_hosts "$mode"; done
 for mode in draft plan build-failed release-failed; do run_test test_upgrade_verification_skipped "$mode"; done
 run_test test_upgrade_verification_invalid --verify-upgrade-host absent

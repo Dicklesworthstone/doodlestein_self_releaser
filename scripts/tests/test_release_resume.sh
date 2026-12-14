@@ -24,6 +24,7 @@ source "${DISPATCH_TEST_MODULE:-$PROJECT_ROOT/src/dispatch.sh}"
 # Formula delivery exercises the real renderer, Git clones/commits/pushes and
 # publication binding. Only GitHub HTTP and the clone URL are local fixtures.
 source "$PROJECT_ROOT/src/release_formulas.sh"
+source "$PROJECT_ROOT/src/upgrade_verify_remote.sh"
 # Load the real command without dispatching the CLI or contacting build hosts.
 # shellcheck source=/dev/null
 source <(awk '/^cmd_release\(\) \{/{copy=1} copy{print} copy && /^\}/{exit}' "${DSR_TEST_COMMAND_FILE:-$PROJECT_ROOT/dsr}")
@@ -37,6 +38,8 @@ source <(awk '/^_release_prepare_ordinary_sbom\(\) \(/{copy=1} copy{print} copy 
 source <(awk '/^_release_sbom_policy\(\) \{/{copy=1} copy{print} copy && /^\}/{exit}' "${DSR_TEST_HELPERS_FILE:-$PROJECT_ROOT/dsr}")
 # shellcheck source=/dev/null
 source <(awk '/^(_release_file_size|_release_contract_report_interruption)\(\) \{/{copy=1} copy{print} copy && /^\}/{copy=0}' "${DSR_TEST_COMMAND_FILE:-$PROJECT_ROOT/dsr}")
+# shellcheck source=/dev/null
+source <(awk '/^_release_upgrade_[a-z_]+\(\) \{/{copy=1} copy{print} copy && /^\}/{copy=0}' "${DSR_TEST_HELPERS_FILE:-$PROJECT_ROOT/dsr}")
 # shellcheck source=/dev/null
 source <(awk '/^_dispatch_[a-z_]+\(\) \{/{copy=1} copy{print} copy && /^\}/{copy=0}' "${DSR_TEST_COMMAND_FILE:-$PROJECT_ROOT/dsr}")
 # shellcheck source=/dev/null
@@ -112,12 +115,17 @@ gh_resolve_tag_sha() {
         printf '%040d\n' 1
     fi
 }
-upgrade_verify_tool() {
+upgrade_verify_release_report() {
     printf 'UPGRADE\n' >> "$CALLS"
-    if [[ "${4:-}" == --json ]]; then
-        jq -nc --arg tool "$1" --arg version "${3#v}" \
-            '{tool:$tool,status:"passed",expected_version:$version,latest_version:$version,exit_code:0,output:""}'
-    fi
+    jq -nc --arg tool "$1" --arg version "${2#v}" --slurpfile plan /dev/fd/3 '
+        {mode:"hosts",status:"passed",verification_exit_code:0,dry_run:false,
+         checks:[$plan[0].checks[] | {tool:$tool,binary:.request.config.binary_name,
+             host,connection:.host_config.connection,expected_platform:.host_config.platform,
+             platform:.host_config.platform,observed_hostname:"fixture",status:"passed",
+             expected_version:$version,latest_version:$version,found_asset:true,dry_run:false,
+             verification_exit_code:0,exit_code:0,output:""}],
+         summary:{passed:($plan[0].checks|length),planned:0,failed:0,skipped:0,interrupted:0}}
+    ' 3<<< "$3"
 }
 artifact_naming_generate_dual_for_tool() {
     local arch="$4"
@@ -1322,8 +1330,8 @@ test_failed_resume_lookup_never_creates() {
 release_upgrade_receipt_case() {
     local mode="$1" expected_rc=0
     setup "release_upgrade_$mode" || return 1
-    # shellcheck source=../../src/upgrade_verify.sh
-    source "$PROJECT_ROOT/src/upgrade_verify.sh" || return 1
+    # shellcheck source=../../src/upgrade_verify_remote.sh
+    source "$PROJECT_ROOT/src/upgrade_verify_remote.sh" || return 1
     mkdir "$CASE/bin" || return 1
     printf '%s\n' 'upgrade_check_args: ["probe", "--latest"]' >> "$ACT_REPOS_DIR/tool.yaml"
     export UPGRADE_TEST_MODE="$mode" UPGRADE_TEST_CALLS="$CASE/updater-calls"
@@ -1350,7 +1358,7 @@ UPDATER
         dry-run) DRY_RUN=true ;;
         human) JSON_MODE=false ;;
         invalid)
-            upgrade_verify_tool() {
+            upgrade_verify_release_report() {
                 printf 'adapter\n' >> "$UPGRADE_TEST_CALLS"
                 printf '%s\n' '{"status":"passed"}' '{"status":"passed"}'
             } ;;
@@ -1562,6 +1570,46 @@ test_release_upgrade_hosts_human() { release_upgrade_hosts_case human; }
 test_release_upgrade_hosts_draft() { release_upgrade_hosts_case draft; }
 test_release_upgrade_hosts_dry_run() { release_upgrade_hosts_case dry-run; }
 test_release_upgrade_hosts_upload_failure() { release_upgrade_hosts_case upload-failed; }
+
+test_release_upgrade_local_frozen() {
+    release_upgrade_hosts_setup local-frozen || return 1
+    # A local request neither needs nor consults a configured host route.
+    mv "$DSR_HOSTS_FILE" "$CASE/original-hosts.yaml" || return 1
+    export UPGRADE_HOST_DRIFT_ON_PUBLISH=true
+    cat > "$CASE/upgrade-bin/changed-after-publication" <<'UPDATER'
+#!/usr/bin/env bash
+printf 'unselected updater\n' >> "$UPGRADE_HOST_TEST_CALLS"
+printf 'Latest version: 1.2.3\n'
+UPDATER
+    chmod 700 "$CASE/upgrade-bin/changed-after-publication" || return 1
+    run_release --no-dispatch --verify-upgrade
+    [[ "$STATUS" == 0 && "$(cat "$UPGRADE_HOST_TEST_CALLS")" == local &&
+       ! -e "$UPGRADE_HOST_SSH_CALLS" ]] &&
+        grep -q '^PUBLISH$' "$CALLS" &&
+        grep -q changed-after-publication "$ACT_REPOS_DIR/tool.yaml" &&
+        jq -e '.details.upgrade_verification | .mode == null and .binary == "tool" and
+            .status == "passed" and .verification_exit_code == 0 and
+            .expected_version == "1.2.3" and .latest_version == "1.2.3"' "$CASE/stdout" >/dev/null
+}
+
+test_release_upgrade_local_invalid_plan() {
+    local mode
+    for mode in scalar empty multiline timeout; do
+        (
+            release_upgrade_hosts_setup "local-invalid-$mode" || exit 1
+            case "$mode" in
+                scalar) printf 'upgrade_check_args: broken\n' > "$ACT_REPOS_DIR/tool.yaml" ;;
+                empty) printf 'upgrade_check_args: []\n' > "$ACT_REPOS_DIR/tool.yaml" ;;
+                multiline) printf 'upgrade_check_args: ["probe\\nmutated"]\n' > "$ACT_REPOS_DIR/tool.yaml" ;;
+                timeout) UPGRADE_VERIFY_TIMEOUT=0 ;;
+            esac
+            run_release --no-dispatch --verify-upgrade
+            [[ "$STATUS" == 4 && ! -s "$CALLS" && ! -e "$UPGRADE_HOST_TEST_CALLS" &&
+                ! -e "$UPGRADE_HOST_SSH_CALLS" && ! -e "$DSR_STATE_DIR/builds" ]] &&
+                jq -e '.details.stage == "upgrade_verification" and .exit_code == 4' "$CASE/stdout" >/dev/null
+        ) || return 1
+    done
+}
 
 test_release_upgrade_hosts_invalid_selection() {
     local mode
@@ -5006,6 +5054,7 @@ for test in test_release_formulas_publish_and_resume test_release_formulas_failu
     test_release_upgrade_receipt_interrupted test_release_upgrade_receipt_large \
     test_release_upgrade_receipt_draft test_release_upgrade_receipt_upload_failure \
     test_release_upgrade_receipt_dry_run test_release_upgrade_receipt_human test_release_upgrade_receipt_invalid \
+    test_release_upgrade_local_frozen test_release_upgrade_local_invalid_plan \
     test_release_upgrade_hosts_passed test_release_upgrade_hosts_all test_release_upgrade_hosts_platform \
     test_release_upgrade_hosts_frozen test_release_upgrade_hosts_wrong_version test_release_upgrade_hosts_unavailable \
     test_release_upgrade_hosts_interrupted test_release_upgrade_hosts_transport_interrupted \

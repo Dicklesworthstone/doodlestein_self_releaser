@@ -10408,7 +10408,7 @@ EOF
     fi
     if $verify_upgrade; then
         _dsr_require upgrade_verify_remote || return 3
-        upgrade_host_plan=$(_release_finalize_upgrade_plan "$tool" "$version" "$verify_upgrade_hosts" \
+        upgrade_host_plan=$(_release_upgrade_plan "$tool" "$version" "$verify_upgrade_hosts" \
             ${upgrade_host_args[@]+"${upgrade_host_args[@]}"}) || return $?
         # Validate the frozen plan before a release can become public. The
         # default local check uses the same worker without host configuration.
@@ -10538,7 +10538,7 @@ EOF
 # uses the shared matrix planner; the default observes this machine directly
 # and does not require hosts.yaml or an SSH connection. The empty recipe host
 # deliberately selects local_path instead of any host-specific source override.
-_release_finalize_upgrade_plan() {
+_release_upgrade_plan() {
     local tool="$1" version="$2" selected_hosts="$3"
     shift 3
     if [[ "$selected_hosts" == true ]]; then
@@ -10561,6 +10561,37 @@ _release_finalize_upgrade_plan() {
          request:{tool:$tool,version:$version,expected_platform:$platform,config:$recipe,
              build_from_source:false,discover:false,explicit_check_args:$explicit,
              build_timeout:$build,check_timeout:$check}}]}'
+}
+
+# Run the admitted recipe through the same bounded worker for both local and
+# selected-host checks. The default local command retains its single-result
+# output shape so watcher completion can admit the original request unchanged.
+_release_upgrade_report() {
+    local tool="$1" version="$2" selected_hosts="$3" plan="$4" report checked status=0
+    report=$(upgrade_verify_release_report "$tool" "$version" "$plan") || status=$?
+    if [[ "$selected_hosts" == true ]]; then
+        printf '%s\n' "$report" || return 4
+        return "$status"
+    fi
+    if ! checked=$(jq -ces --arg tool "$tool" --arg version "${version#v}" --argjson code "$status" '
+        select(length == 1) | .[0] |
+        select(type == "object" and .mode == "hosts" and .dry_run == false and
+            (.checks | type == "array" and length == 1)) |
+        .checks[0] |
+        select(.host == "local" and .connection == "local" and .tool == $tool and
+            .expected_version == $version and
+            (if $code == 0 then .status == "passed"
+             elif $code == 5 then .status == "interrupted"
+             else .status == "failed" or .status == "error" end)) |
+        del(.host,.connection,.expected_platform) + {verification_exit_code:$code}
+    ' <<< "$report"); then
+        jq -nc --argjson code "$status" \
+            '{status:"error",verification_exit_code:$code,error:"Invalid local upgrade verification report"}' || return 4
+        ((status != 0)) || status=1
+        return "$status"
+    fi
+    printf '%s\n' "$checked" || return 4
+    return "$status"
 }
 
 # The owned publication worker supplied this completion directly, including
@@ -11836,13 +11867,17 @@ EOF
     # Select every updater host and its literal recipe before any publication
     # work. Keep the prepared matrix in memory: a long upload must not silently
     # adopt changed host routing or tool arguments when checks finally start.
-    if $verify_upgrade_hosts; then
+    if $verify_upgrade; then
         local upgrade_admission_status=0
         _dsr_require upgrade_verify_remote || return 3
-        upgrade_host_plan=$(upgrade_verify_hosts "$tool_name" "${upgrade_host_args[@]}" \
-            --version "$version" --prepare-plan) || upgrade_admission_status=$?
+        upgrade_host_plan=$(_release_upgrade_plan "$tool_name" "$version" "$verify_upgrade_hosts" \
+            ${upgrade_host_args[@]+"${upgrade_host_args[@]}"}) || upgrade_admission_status=$?
         if [[ "$upgrade_admission_status" == 0 ]]; then
-            upgrade_host_preview=$(upgrade_verify_hosts_plan "$upgrade_host_plan" --json --dry-run) || upgrade_admission_status=$?
+            if $verify_upgrade_hosts; then
+                upgrade_host_preview=$(upgrade_verify_hosts_plan "$upgrade_host_plan" --json --dry-run) || upgrade_admission_status=$?
+            else
+                upgrade_verify_hosts_plan "$upgrade_host_plan" --json --dry-run >/dev/null || upgrade_admission_status=$?
+            fi
         fi
         if [[ "$upgrade_admission_status" != 0 ]]; then
             log_error 'Post-release upgrade host selection or recipe validation failed'
@@ -14584,34 +14619,14 @@ EOF
             return 0
         fi
 
-        local check_rc=0 receipt_ok=true report
+        local check_rc=0
         $JSON_MODE || echo ""
         log_info "Running post-release upgrade verification..."
-        if $verify_upgrade_hosts; then
-            upgrade_report=$(upgrade_verify_release_report "$tool_name" "$version" "$upgrade_host_plan") || check_rc=$?
-        elif $JSON_MODE; then
-            report=$(upgrade_verify_tool "$tool_name" --version "$version" --json) || check_rc=$?
-            # The updater's own exit_code may be null if it never ran. Keep
-            # the verifier's status separately, including a version mismatch
-            # after a zero-exit updater. Its captured output can exceed ARG_MAX.
-            if ! upgrade_report=$(jq -ces --arg tool "$tool_name" --arg version "${version#v}" \
-                    --argjson rc "$check_rc" '
-                select(length == 1) | .[0] |
-                select(type == "object" and .tool == $tool and .expected_version == $version and
-                    (if $rc == 0 then .status == "passed"
-                     elif $rc == 5 then .status == "interrupted"
-                     else (.status == "failed" or .status == "error") end)) |
-                . + {verification_exit_code:$rc}' <<< "$report"); then
-                receipt_ok=false
-                upgrade_report=$(jq -nc --argjson rc "$check_rc" '
-                    {status:"error",verification_exit_code:$rc,error:"Invalid upgrade verification report"}') || return 4
-            fi
-        else
-            upgrade_verify_tool "$tool_name" --version "$version" || check_rc=$?
-        fi
-        if [[ $check_rc -eq 0 ]] && $receipt_ok; then
+        upgrade_report=$(_release_upgrade_report "$tool_name" "$version" "$verify_upgrade_hosts" \
+            "$upgrade_host_plan") || check_rc=$?
+        if [[ $check_rc -eq 0 ]] && ! jq -e '.status == "error"' <<< "$upgrade_report" >/dev/null; then
             log_ok "Upgrade verification passed for $tool_name"
-        elif [[ $check_rc -eq 5 ]] && $receipt_ok; then
+        elif [[ $check_rc -eq 5 ]]; then
             log_warn "Upgrade verification interrupted for $tool_name"
             log_info "Run 'dsr verify upgrade $tool_name' to retry"
         else
@@ -17083,20 +17098,20 @@ EOF
     # while a long build runs. The release child must not run the check too.
     if $verify_upgrade; then
         upgrade_report='{"status":"skipped","reason":"pipeline_incomplete"}'
-        _dsr_require upgrade_verify || return 3
-        if $verify_upgrade_hosts; then
-            _dsr_require upgrade_verify_remote || return 3
-            local upgrade_plan_status=0
-            upgrade_plan=$(upgrade_verify_hosts "$tool_name" "${upgrade_host_args[@]}" \
-                --version "$version" --prepare-plan) || upgrade_plan_status=$?
-            if ((upgrade_plan_status != 0)); then
-                build_status=blocked; release_status=blocked
-                upgrade_report=$(jq -nc --argjson code "$upgrade_plan_status" \
-                    '{status:"error",phase:"admission",verification_exit_code:$code,
-                      error:"Upgrade host selection or recipe validation failed"}') || return 4
-                _fallback_result "$upgrade_plan_status" config "Upgrade verification could not be planned"
-                return "$upgrade_plan_status"
-            fi
+        _dsr_require upgrade_verify_remote || return 3
+        local upgrade_plan_status=0
+        upgrade_plan=$(_release_upgrade_plan "$tool_name" "$version" "$verify_upgrade_hosts" \
+            ${upgrade_host_args[@]+"${upgrade_host_args[@]}"}) || upgrade_plan_status=$?
+        if ((upgrade_plan_status == 0)); then
+            upgrade_verify_hosts_plan "$upgrade_plan" --json --dry-run >/dev/null || upgrade_plan_status=$?
+        fi
+        if ((upgrade_plan_status != 0)); then
+            build_status=blocked; release_status=blocked
+            upgrade_report=$(jq -nc --argjson code "$upgrade_plan_status" \
+                '{status:"error",phase:"admission",verification_exit_code:$code,
+                  error:"Upgrade host selection or recipe validation failed"}') || return 4
+            _fallback_result "$upgrade_plan_status" config "Upgrade verification could not be planned"
+            return "$upgrade_plan_status"
         fi
         if $dry_run; then
             if $verify_upgrade_hosts; then
@@ -18314,24 +18329,10 @@ EOF
             upgrade_report='{"status":"skipped","reason":"draft"}'
             log_info "Upgrade verification skipped while release remains a draft"
         else
-            local upgrade_status=0 upgrade_result
+            local upgrade_status=0
             log_info "Running post-release upgrade verification..."
-            if $verify_upgrade_hosts; then
-                upgrade_report=$(upgrade_verify_release_report "$tool_name" "$version" "$upgrade_plan") || upgrade_status=$?
-            else
-                upgrade_result=$(upgrade_verify_tool "$tool_name" --version "$version" --json) || upgrade_status=$?
-                if ! upgrade_report=$(jq -ces --arg tool "$tool_name" --arg version "${version#v}" \
-                        --argjson code "$upgrade_status" '
-                    select(length == 1) | .[0] |
-                    select(type == "object" and .tool == $tool and .expected_version == $version and
-                        (if $code == 0 then .status == "passed"
-                         elif $code == 5 then .status == "interrupted"
-                         else .status == "failed" or .status == "error" end)) |
-                    . + {verification_exit_code:$code}' <<< "$upgrade_result"); then
-                    upgrade_report=$(jq -nc --argjson code "$upgrade_status" \
-                        '{status:"error",verification_exit_code:$code,error:"Invalid upgrade verification report"}') || return 4
-                fi
-            fi
+            upgrade_report=$(_release_upgrade_report "$tool_name" "$version" "$verify_upgrade_hosts" \
+                "$upgrade_plan") || upgrade_status=$?
             if [[ "$upgrade_status" == 0 ]] && ! jq -e '.status == "error"' <<< "$upgrade_report" >/dev/null; then
                 log_ok "Upgrade verification passed for $tool_name"
             else

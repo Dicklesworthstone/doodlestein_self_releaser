@@ -3742,9 +3742,11 @@ and build-lock cleanup. `--verify-upgrade-host NAME[,NAME...]`,
 `--verify-upgrade-all-hosts` select the existing native host verifier and imply
 verification. Repeated host/platform selectors accumulate; explicit hosts may
 be filtered by platform, while explicit hosts and `--verify-upgrade-all-hosts`
-conflict. Host selection and its literal updater recipes are frozen before quality
-checks, builds, signing or publication. Invalid host selections fail before
-those stages. A dry run reports the planned host matrix and contacts no hosts.
+conflict. Both the default local recipe and selected hosts' literal updater
+recipes are frozen before quality checks, builds, signing or publication.
+Invalid recipes, deadlines or host selections fail before those stages. The
+default local check does not require `hosts.yaml`. A dry run reports the planned
+host matrix when hosts were selected and contacts no hosts.
 
 The release child does not execute a second updater check. Ordinary and strict
 resume both run the check only after confirming the final public release;
@@ -4652,14 +4654,17 @@ comma-separated values; a platform selection filters explicit hosts.
 `--verify-upgrade-all-hosts` conflicts with explicit hosts. The default
 `--verify-upgrade` remains a local check.
 
-Release validates every selected host and updater recipe before authentication,
-artifact custody, or upload. It retains an in-memory plan containing each
-destination, platform, tool, exact updater argv, selected source recipe, version
+Release validates the local updater recipe, or every explicitly selected host
+and its recipe, before authentication, artifact custody, or upload. It retains
+an in-memory plan containing each destination, platform, tool, exact updater
+argv, selected source recipe, version
 and operation deadlines. Execution after public publication uses that plan
 without rereading host or tool configuration. A configuration edit during a
-long release cannot select a different host or updater. A release preview adds
-the read-only matrix to `details.upgrade_verification.plan`; its checks have
-`status: "planned"` and no observed platform or hostname. Planning never
+long release cannot select a different host, executable or updater arguments.
+The default local check uses this same frozen recipe without requiring
+`hosts.yaml` and retains its single-result JSON shape. A release preview with
+selected hosts adds the read-only matrix to `details.upgrade_verification.plan`;
+its checks have `status: "planned"` and no observed platform or hostname. Planning never
 contacts hosts or runs an updater.
 
 Executed matrix results have `mode: "hosts"`, overall `status`,
