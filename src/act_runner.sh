@@ -10979,21 +10979,57 @@ _act_generated_go_command() {
         # shellcheck source=SCRIPTDIR/config.sh
         source "$_ACT_RUNNER_MODULE_DIR/config.sh" || return 3
     fi
-    settings=$(_config_generated_go_packages_json "$tool" selected "$platform" <<< "$document") || return 4
+    settings=$(_config_generated_go_packages_json "$tool" native "$platform" <<< "$document") || return 4
     binaries=$(_act_workspace_binaries_for_target "$config_file" "$platform" diagnostic-native "$triple") || return 4
     # Planning uses one conservative in-tree namespace. Execution supplies
     # its own attempt directory before the worker's output plan is resolved.
+    # Package mappings remain repository-relative, matching source installs.
+    # After entering a selected module, outputs still belong to the attempt
+    # directory allocated relative to the original checkout or private stage.
     jq -er --arg names "$binaries" --arg platform "$platform" --arg directory "$output_dir" '
         def stem: sub("\\.exe$"; ""; "i");
         . as $settings | ($platform | startswith("windows/")) as $windows |
+        $settings.subdir as $subdir |
+        (if $subdir == "." then $directory else
+            ($subdir | split("/") | map("..") | join("/")) + "/" + $directory end) as $destination |
         (if $names == "" then [.primary] else $names | split("\n") end) |
         map(. as $name | (if $windows then stem else . end) as $key |
             (if $windows then $key + ".exe" else $name end) as $output |
             ($settings.packages[$key] //
-             (if $key == ($settings.primary | if $windows then stem else . end) then $settings.main else null end) //
-             (if $names == "" then "." else "./cmd/" + (if $windows then $key else $name end) end)) as $package |
-            "go build -buildvcs=false -o " + $directory + "/" + $output + " " + $package + "/") |
-        join(" && ")' <<< "$settings" || return 4
+             (if $key == ($settings.primary | if $windows then stem else . end) then $settings.main else null end)) as $mapped |
+            (if $mapped == null then
+                (if $names == "" then "." else "./cmd/" + (if $windows then $key else $name end) end)
+             elif $subdir == "." then $mapped
+             elif $mapped == ("./" + $subdir) then "."
+             else "./" + ($mapped | ltrimstr("./" + $subdir + "/")) end) as $package |
+            "go build -buildvcs=false -o " + $destination + "/" + $output + " " + $package + "/") |
+        (if $subdir == "." then "" else "cd \"./" + $subdir + "\" && " end) + join(" && ")' <<< "$settings" || return 4
+}
+
+# Generated project selection cannot follow an ambient directory link. Strict
+# builds prove this from the pinned Git graph; ordinary builds check the actual
+# worker tree before dispatch, including every component of source_subdir.
+_act_generated_go_source_ready() {
+    local host="$1" source_root="$2" subdir="$3" check_command path remaining component quoted
+    [[ "$subdir" == . ]] && return 0
+    if _act_is_windows_host "$host"; then
+        path=$(_act_windows_cmd_path "${source_root%/}/$subdir") || return 4
+        path="${path//\'/\'\'}"
+        check_command=$(_act_windows_encoded_powershell \
+            "\$ErrorActionPreference='Stop'; $(_act_windows_reparse_guard_script) Assert-PlainDirectory '$path'") || return 4
+    else
+        path="${source_root%/}"; remaining="$subdir"; check_command=''
+        while :; do
+            quoted="${path//\'/\'\\\'\'}"
+            check_command+="test -d '$quoted' && test ! -L '$quoted'"
+            [[ -n "$remaining" ]] || break
+            component="${remaining%%/*}"
+            path+="/$component"
+            if [[ "$remaining" == */* ]]; then remaining="${remaining#*/}"; else remaining=''; fi
+            check_command+=' && '
+        done
+    fi
+    _act_ssh_exec "$host" "$check_command" 30 >/dev/null
 }
 
 # Build only literal compiler invocations. Resolve package metadata from one
@@ -17105,6 +17141,20 @@ act_run_native_build() {
                       error:"Direct Bun source selectors must name committed files in the pinned source graph"}'
                 return 4
             fi
+        fi
+    fi
+
+    if [[ "$generated_language" == go ]] && ! $strict_native_build; then
+        local go_subdir go_source_status=0
+        go_subdir=$(jq -er '.source_subdir // "."' <<< "$recipe_document") || return 4
+        _act_generated_go_source_ready "$host" "$remote_path" "$go_subdir" || go_source_status=$?
+        if _act_native_preparation_interrupted "$go_source_status" "$tool_name" "$platform" \
+                "$host" "$selected_triple" go_source_selection null; then
+            return "$go_source_status"
+        fi
+        if [[ "$go_source_status" -ne 0 ]]; then
+            _log_error 'Generated Go source_subdir must select an existing directory without linked components'
+            return 4
         fi
     fi
 
@@ -23862,7 +23912,7 @@ export -f _act_native_host_capability
 export -f act_list_tools act_build_matrix
 export -f act_get_build_cmd act_substitute_build_cmd_tokens act_get_build_env act_get_repo act_get_local_path
 export -f _act_generated_bun_command
-export -f _act_generated_go_command _act_workspace_binaries_for_target _act_workspace_target_setting_json _act_is_safe_basename
+export -f _act_generated_go_command _act_generated_go_source_ready _act_workspace_binaries_for_target _act_workspace_target_setting_json _act_is_safe_basename
 export -f _act_materialized_source_path
 export -f act_get_build_env_value act_get_remote_artifact_path
 export -f _act_cargo_profile_directory _act_cargo_output_profile _act_cargo_isolated_output_command

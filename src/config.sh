@@ -2758,12 +2758,19 @@ _config_native_recipe_json() {
 
 # Package selectors become literal Go operands. Keep explicit commands and
 # workflow-only targets independent of the generated native recipe settings.
+# Source consumers use selected scope: source_entry can override the primary
+# mapping, so they confine their effective entries after applying precedence.
 _config_generated_go_packages_json() {
     jq -ce --arg tool "$1" --arg scope "${2:-selected}" --arg platform "${3:-}" '
         def binary: type == "string" and test("\\A[A-Za-z0-9][A-Za-z0-9._+-]*\\z") and
             (contains("..") | not) and (ascii_downcase | endswith(".sha256") | not);
         def package_path: type == "string" and (contains("...") | not) and
             (. == "." or test("\\A\\./[A-Za-z0-9_][A-Za-z0-9._+-]*(/[A-Za-z0-9_][A-Za-z0-9._+-]*)*\\z"));
+        def source_directory: type == "string" and (. == "." or
+            (test("\\A[A-Za-z0-9_][A-Za-z0-9._+/-]*\\z") and
+             (split("/") | all(. != "" and . != "." and . != ".." and (ascii_downcase != ".git")))));
+        def selected_package($subdir): $subdir == "." or
+            . == ("./" + $subdir) or startswith("./" + $subdir + "/");
         def uses_generated:
             . as $doc | .language == "go" and .build_cmd == null and
             (((.targets // []) | length) == 0 or any(.targets[]?;
@@ -2778,13 +2785,21 @@ _config_generated_go_packages_json() {
                  select((.key | split("@")[0]) == $target) | .value[]?)) | strings |
                 if $target | startswith("windows/") then sub("\\.exe$"; ""; "i") else . end] | unique) as $names |
             (if has("workspace_binary_packages") then .workspace_binary_packages else {} end) as $packages |
+            (if has("source_subdir") then .source_subdir else "." end) as $subdir |
             if ($primary | binary | not) then error("invalid generated Go binary_name")
+            elif ($subdir | source_directory | not) then
+                error("Go source_subdir must be . or a literal relative directory without traversal or Git metadata")
             elif has("main_package") and (.main_package | package_path | not) then
                 error("Go main_package must be . or a literal ./package/directory")
             elif ($packages | type != "object" or (all(to_entries[];
                 (.key as $name | $names | index($name) != null) and (.value | package_path)) | not)) then
                 error("workspace_binary_packages must map configured binary names to literal Go package directories")
-            else {primary:$primary, main:.main_package, packages:$packages} end
+            elif $scope != "selected" and has("main_package") and
+                (.main_package | selected_package($subdir) | not) then
+                error("Go main_package must lie within source_subdir")
+            elif $scope != "selected" and ($packages | all(.[]; selected_package($subdir)) | not) then
+                error("Go workspace_binary_packages must lie within source_subdir")
+            else {primary:$primary, main:.main_package, packages:$packages, subdir:$subdir} end
         end'
 }
 

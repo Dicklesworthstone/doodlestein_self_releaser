@@ -1384,12 +1384,29 @@ host_health_is_ready() { return 0; }
 if [[ -n ${DSR_TEST_GO_ATTEMPT_UUID:-} ]]; then
     _act_generate_uuid() { printf '%s\n' "$DSR_TEST_GO_ATTEMPT_UUID"; }
 fi
+if [[ -n ${DSR_TEST_GO_STAGE_ROOT:-} ]]; then
+    revision=$(git -C "$case_root/source" rev-parse HEAD) || exit 93
+    snapshot="$DSR_TEST_GO_STAGE_ROOT/snapshot/source"
+    _act_sync_strict_checkout localnative "$case_root/source" "$revision" "$snapshot" source.tar outputs \
+        > "$case_root/source-sync.json" || exit 94
+    result=$(act_run_native_build outputs "$platform" v1.0.0 output-test "$snapshot" \
+        "$revision" refs/tags/v1.0.0 localnative)
+    status=$?
+    printf '%s\n' "$result"
+    if [[ "$status" == 0 ]]; then
+        _act_validate_strict_go_result outputs "$result" "$revision" refs/tags/v1.0.0 "$platform" v1.0.0 \
+            > "$case_root/reuse-check.stdout" 2> "$case_root/reuse-check.stderr"
+        status=$?
+        printf '%s\n' "$status" > "$case_root/reuse-check.status"
+    fi
+    exit "$status"
+fi
 act_run_native_build outputs "$platform" v1.0.0 output-test '' '' '' localnative
 '''
 
 def run_case(name, command, *, expected=True, platform=host_platform, overrides=None,
              inherited=None, library=False, family=None, preparation=None, predispatch=False,
-             recipe=None, omit_binary_name=False):
+             recipe=None, omit_binary_name=False, strict=False):
     case = work / name
     source, installed = case / 'source', case / 'installed'
     source.mkdir(parents=True); installed.mkdir()
@@ -1432,9 +1449,21 @@ def run_case(name, command, *, expected=True, platform=host_platform, overrides=
     if omit_binary_name:
         del config['binary_name']
     write(case / 'config/repos.d/outputs.yaml', json.dumps(config))
-    write(case / 'config/hosts.yaml', json.dumps(dict(schema_version='1.0.0', hosts={
-        'localnative': dict(platform=host_platform, connection='local', concurrency=1)})))
+    host = dict(platform=host_platform, connection='local', concurrency=1)
     env = dict(environment)
+    if strict:
+        stage = pathlib.Path(tempfile.mkdtemp(prefix='dsr-go-subdir-stage-',
+                             dir=environment.get('DSR_TEST_DISK_ROOT', '/var/tmp')))
+        host['build_root'] = str(stage)
+        env['DSR_TEST_GO_STAGE_ROOT'] = str(stage)
+        write(case / 'stage-root.txt', str(stage))
+        write(source / '.gitignore', '/tool\n/actual\n/ghost\n/dist/\n')
+        for args in (['init', '-q', '-b', 'main'], ['add', '.'],
+                     ['-c', 'user.name=DSR Fixture', '-c', 'user.email=fixture@example.invalid',
+                      'commit', '-qm', 'pinned selected module'], ['tag', 'v1.0.0']):
+            subprocess.run(['git', '-C', str(source), *args], env=environment, check=True,
+                           capture_output=True, timeout=10)
+    write(case / 'config/hosts.yaml', json.dumps(dict(schema_version='1.0.0', hosts={'localnative':host})))
     if inherited:
         env.update(inherited)
     before = (source / 'go.mod').read_bytes()
@@ -1475,7 +1504,7 @@ def run_case(name, command, *, expected=True, platform=host_platform, overrides=
     check(name + ' preserves source controls', before == (source / 'go.mod').read_bytes())
     return case, receipt
 
-if sys.argv[2] == 'generated':
+if sys.argv[2] in ('generated', 'subdirs'):
     def program(case, directory, value):
         write(case / 'source' / directory / 'main.go',
               'package main\nfunc main() { println(' + json.dumps(value) + ') }\n')
@@ -1486,7 +1515,7 @@ if sys.argv[2] == 'generated':
         program(case, 'application/cli', 'fresh-tool')
         program(case, 'internal/service', 'fresh-agent')
 
-    def public(case, arguments, expected):
+    def public(case, arguments, expected, diagnostic='Go main_package'):
         config = case / 'config'
         write(config / 'config.yaml', 'schema_version: "1.0.0"\n')
         write(config / 'repos.yaml', '{"tools":{}}\n')
@@ -1514,10 +1543,130 @@ if sys.argv[2] == 'generated':
             if expected == 4:
                 ok = ok and 'Invalid generated Go package configuration' in result.stdout
         elif expected == 4:
-            ok = ok and 'Go main_package' in result.stderr
+            ok = ok and diagnostic in result.stderr
         else:
             ok = ok and receipt.get('exit_code') == 0 and receipt.get('details', {}).get('mode') == 'dry_run'
         check(case.name + ' public ' + arguments[0] + ' exit ' + str(expected), ok)
+
+    def nested_module(case, family=None):
+        write(case / 'source/main.go', 'package main\nfunc main() { println("wrong-root") }\n')
+        write(case / 'source/modules/cli/go.mod', 'module fixture.invalid/selected/v2\n\ngo 1.21\n')
+        program(case, 'modules/cli', 'fresh-73')
+        for name in family or []:
+            program(case, 'cmd/' + name, 'wrong-root-' + name)
+            program(case, 'modules/cli/cmd/' + name, 'fresh-' + name)
+
+    case, _ = run_case('generated-module-subdir', None, recipe={'source_subdir':'modules/cli'},
+                      preparation=nested_module)
+    public(case, ['config', 'validate'], 0)
+    run_case('generated-module-root-mapping', None,
+             recipe={'source_subdir':'modules/cli', 'main_package':'./modules/cli'},
+             preparation=nested_module)
+    run_case('generated-module-family', None, family=['tool', 'agent'],
+             recipe={'source_subdir':'modules/cli'},
+             preparation=lambda case: nested_module(case, ['tool', 'agent']))
+    def nested_mapped(case):
+        nested_module(case, ['tool', 'agent'])
+        program(case, 'modules/cli/app', 'fresh-tool')
+        program(case, 'modules/cli/service', 'fresh-agent')
+    mapped_subdir_case, _ = run_case('generated-module-mapped-family', None, family=['tool', 'agent'],
+             recipe={'source_subdir':'modules/cli', 'main_package':'./modules/cli/app',
+                     'workspace_binary_packages':{'agent':'./modules/cli/service'}},
+             preparation=nested_mapped)
+    public(mapped_subdir_case, ['config', 'validate'], 0)
+    strict_case, strict_receipt = run_case('generated-module-strict-snapshot', None, strict=True,
+             recipe={'source_subdir':'modules/cli'}, preparation=nested_module)
+    check('nested-module strict output retains the pinned compiler policy and passes readmission',
+          strict_receipt.get('build_influence_env', {}).get('DSR_GO_ENV_POLICY') == '4' and
+          (strict_case / 'reuse-check.status').exists() and
+          (strict_case / 'reuse-check.status').read_text().strip() == '0')
+    strict_root = pathlib.Path((strict_case / 'stage-root.txt').read_text()) / 'snapshot/source'
+    check('nested-module strict compilation preserves the pinned source snapshot',
+          (strict_root / 'modules/cli/go.mod').is_file() and
+          (strict_root / 'modules/cli/go.mod').read_bytes() ==
+          (strict_case / 'source/modules/cli/go.mod').read_bytes() and
+          not list(strict_root.rglob('dsr-build-*')) and not (strict_root / '.dsr-go-bin').exists())
+    def linked_module(case):
+        nested_module(case)
+        (case / 'source/modules/linked').symlink_to('cli', target_is_directory=True)
+    for strict in (False, True):
+        linked_case, linked_receipt = run_case('generated-module-linked-' + str(strict), None,
+                strict=strict, expected=False, recipe={'source_subdir':'modules/linked'},
+                preparation=linked_module)
+        check('linked generated module refuses before native execution, strict=' + str(strict),
+              'native_execution' not in linked_receipt)
+    windows_case, windows_receipt = run_case('generated-module-windows', None, platform='windows/amd64',
+             recipe={'source_subdir':'modules/cli'}, preparation=nested_module)
+    if windows_receipt.get('artifact_path'):
+        module_info = subprocess.run(['go', 'version', '-m', windows_receipt['artifact_path']],
+                                    capture_output=True, text=True, timeout=10)
+        check('Windows cross build retains the selected Go module identity', module_info.returncode == 0 and
+              '\tpath\tfixture.invalid/selected/v2\n' in module_info.stdout)
+    else:
+        check('Windows cross build retains the selected Go module identity', False)
+    plan_driver = r'''
+source "$1/src/config.sh"
+source "$1/src/act_runner.sh"
+command=$(_act_generated_go_command outputs "$2" windows/amd64 "$(cat "$2")" '' ../.dsr-go-bin) || exit 4
+_act_command_output_plan C:/dsr/stage/source '' "$command" windows
+'''
+    plan_result = subprocess.run(['bash', '-c', plan_driver, 'windows-go-plan', str(root),
+                                 str(windows_case / 'config/repos.d/outputs.yaml')],
+                                env=environment, capture_output=True, text=True, timeout=15)
+    write(windows_case / 'windows-command-plan.json', plan_result.stdout)
+    try:
+        plan = json.loads(plan_result.stdout)
+        operation = plan['operations'][0]
+    except (ValueError, KeyError, IndexError):
+        plan = {}; operation = {}
+    check('Windows CMD plan enters the selected module and keeps output beside the private source tree',
+          plan_result.returncode == 0 and plan.get('shell') == 'windows' and
+          operation.get('cwd', '').replace('\\', '/') == 'C:/dsr/stage/source/modules/cli' and
+          operation.get('output', '').replace('\\', '/') == 'C:/dsr/stage/.dsr-go-bin/tool.exe' and
+          operation.get('packages') == ['./'])
+    for label, recipe in [
+        ('parent', {'source_subdir':'../outside'}),
+        ('dot-segment', {'source_subdir':'modules/../cli'}),
+        ('git-admin', {'source_subdir':'.git'}),
+        ('absolute', {'source_subdir':'/external'}),
+        ('shell', {'source_subdir':'modules/cli; false'}),
+        ('empty', {'source_subdir':''}),
+        ('type', {'source_subdir':False}),
+        ('primary-outside', {'source_subdir':'modules/cli', 'main_package':'.'}),
+        ('companion-outside', {'source_subdir':'modules/cli',
+                              'workspace_binary_packages':{'tool':'./outside'}}),
+    ]:
+        case, receipt = run_case('generated-subdir-refusal-' + label, None, expected=False, recipe=recipe)
+        check(label + ' subdir selection refuses before native execution', 'native_execution' not in receipt)
+        if label == 'parent':
+            public(case, ['config', 'validate'], 4)
+            public(case, ['build', 'outputs', '--version', '1.0.0', '--no-sync'], 4,
+                   diagnostic='Go source_subdir')
+    explicit_case, _ = run_case('generated-subdir-explicit-command', 'go build -o tool .',
+                               recipe={'source_subdir':'../unused'})
+    public(explicit_case, ['config', 'validate'], 0)
+    source_policy = work / 'source-entry-override.json'
+    write(source_policy, json.dumps(dict(language='go', binary_name='tool', source_subdir='project',
+                                       source_entry='cmd/app', main_package='.')))
+    source_driver = r'''
+source "$1/src/config.sh"
+source "$1/src/install_gen.sh"
+source "$1/src/upgrade_verify.sh"
+_install_gen_go_packages "$2" tool go || exit 4
+_upgrade_go_providers linux/amd64 gnu tool "$(cat "$2")"
+'''
+    source_result = subprocess.run(['bash', '-c', source_driver, 'go-source-entry', str(root), str(source_policy)],
+                                   env=environment, capture_output=True, text=True, timeout=15)
+    try:
+        generated, upgraded = [json.loads(line) for line in source_result.stdout.splitlines()]
+    except (ValueError, TypeError):
+        generated = upgraded = {}
+    check('source installer and upgrade verifier retain source_entry precedence over native main_package',
+          source_result.returncode == 0 and generated == {'main':'.', 'packages':{}} and
+          upgraded.get('providers') == [{'name':'tool', 'paths':['project/cmd/app']}])
+    if sys.argv[2] == 'subdirs':
+        print(f'Generated Go subdirectories: checks={checks} passed={checks-failures} failed={failures}', flush=True)
+        raise SystemExit(bool(failures))
 
     run_case('generated-root-singleton', None)
     run_case('generated-implicit-tool-name', None, omit_binary_name=True)
@@ -1811,6 +1960,10 @@ if [[ "${1:-}" == --go-outputs-only ]]; then
 fi
 if [[ "${1:-}" == --generated-go-only ]]; then
     test_go_native_output_selection generated
+    exit $?
+fi
+if [[ "${1:-}" == --generated-go-subdirs-only ]]; then
+    test_go_native_output_selection subdirs
     exit $?
 fi
 if [[ "${1:-}" == --go-command-context-only ]]; then

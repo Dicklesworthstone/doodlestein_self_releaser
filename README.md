@@ -1070,7 +1070,8 @@ enclosing workspace's lockfile. On Windows, generated builds that install
 dependencies require a strict release source stage.
 
 Native Go builds can omit `build_cmd`. For one binary, DSR builds the module
-root by default. Set `main_package` to build a different primary package.
+root by default. Set `source_subdir` to select a module inside the repository,
+and `main_package` to build a different primary package.
 For a workspace family, DSR builds `./cmd/<binary>` for each selected member
 unless `main_package` selects the primary or `workspace_binary_packages`
 maps a binary to another directory. An explicit package mapping takes precedence.
@@ -1087,8 +1088,15 @@ workspace_binary_packages:
 ```
 
 This builds `migrate` from `./cmd/migrate` on targets that include it. Use
-package directories relative to the Go module, such as `.` and `./apps/client`,
-and write Windows mapping keys without the `.exe` suffix. Generated commands
+package directories relative to the repository, such as `.` and `./apps/client`,
+and write Windows mapping keys without the `.exe` suffix. When
+`source_subdir: modules/cli` selects a nested module, an explicit primary package
+could be `main_package: ./modules/cli/apps/client`; every configured package must
+remain inside the selected directory. Unmapped family members use
+`modules/cli/cmd/<binary>`. DSR builds inside that module and collects outputs
+from the attempt's private output directory. Missing directories, directory
+links, and paths that traverse outside the selection stop the generated build.
+Generated commands
 use `-buildvcs=false` so Go can compile a staged source snapshot without Git
 metadata. DSR records the pinned Git revision for strict releases. An explicit
 `build_cmd` at the platform or repository level continues to select that recipe.
