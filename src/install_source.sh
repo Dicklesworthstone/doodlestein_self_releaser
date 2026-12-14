@@ -13,6 +13,7 @@
 #   [--bin name ...] [--timeout seconds] [--install-toolchain]
 #   [--feature cargo_feature ...] [--no-default-features] (Rust only)
 #   [--go-tag build_tag ...] (Go only)
+#   [--go-ldflag linker_token ...] (Go only: -s, -w, -X=package.Variable=value)
 # Timeout applies to acquisition, each complete source-verification pass and
 # each compiler command, including their children.
 # stdout: one receipt JSON after a successful build; stderr: progress/errors.
@@ -52,6 +53,63 @@ _isb_go_tags_valid() {
         [[ ${#tag} -le 128 && "$tag" =~ $pattern && -z "${go_tags_seen[$tag]:-}" ]] || return 1
         go_tags_seen[$tag]=1
     done
+}
+
+# Go parses the value of -ldflags a second time. Admit complete linker words
+# without whitespace or quoting, rather than treating shell arrays as protection
+# against that inner parser. No external linker, response file, or shell command
+# can be selected here. Only the two source-identity placeholders are expanded.
+_isb_go_ldflags_valid() {
+    local flag assignment symbol value key LC_ALL=C
+    local symbol_pattern='^[A-Za-z0-9_][A-Za-z0-9._~/-]*[.][A-Za-z_][A-Za-z0-9_]*$'
+    local value_pattern='^[A-Za-z0-9._+:/@%=-]*$'
+    local -A seen=()
+    (($# <= 64)) || return 1
+    for flag in "$@"; do
+        [[ ${#flag} -le 1024 ]] || return 1
+        case "$flag" in
+            -s|-w) key="$flag" ;;
+            -X=*)
+                assignment="${flag#-X=}"
+                [[ "$assignment" == *=* ]] || return 1
+                symbol="${assignment%%=*}"; value="${assignment#*=}"
+                [[ "$symbol" =~ $symbol_pattern && "$symbol" != *..* ]] || return 1
+                value="${value//\$\{version\}/0.0.0}"
+                value="${value//\$\{commit\}/0123456789abcdef}"
+                [[ "$value" =~ $value_pattern ]] || return 1
+                key="X:$symbol"
+                ;;
+            *) return 1 ;;
+        esac
+        [[ -z "${seen[$key]:-}" ]] || return 1
+        seen[$key]=1
+    done
+}
+
+# A tag names its exact fetched source. Other refs describe a development build
+# at the observed commit, including a stale-release policy's newer default HEAD.
+# Never copy a caller VERSION variable or an older release label into that build.
+_isb_go_ldflags_resolve() {
+    local ref="$1" commit="$2" flag version
+    local -a resolved=()
+    shift 2
+    [[ "$commit" =~ ^[0-9a-f]{40}$ || "$commit" =~ ^[0-9a-f]{64}$ ]] || return 4
+    _isb_go_ldflags_valid "$@" || return 4
+    version="0.0.0-dev+$commit"
+    if [[ "$ref" == refs/tags/* ]]; then
+        version="${ref#refs/tags/}"
+        [[ ! "$version" =~ ^v[0-9] ]] || version="${version#v}"
+        [[ -n "$version" && "$version" =~ ^[A-Za-z0-9._+/-]+$ ]] || return 4
+    fi
+    for flag in "$@"; do
+        flag="${flag//\$\{version\}/$version}"
+        flag="${flag//\$\{commit\}/$commit}"
+        resolved+=("$flag")
+    done
+    # Repeated placeholders can enlarge an admitted template. Enforce the same
+    # complete-word bound after expansion before emitting any partial recipe.
+    _isb_go_ldflags_valid ${resolved[@]+"${resolved[@]}"} || return 4
+    if ((${#resolved[@]})); then printf '%s\n' "${resolved[@]}"; fi
 }
 
 _isb_binary_name() {
@@ -2175,6 +2233,7 @@ _isb_compile() (
     local language="$1" tree="$2" output="$3" binary="$4" entry="$5" package="$6" limit="$7"
     shift 7
     local -a binaries=() targets=() entries=() features=() go_tags=() go_options=()
+    local -a go_ldflags=() go_linker_options=()
     local no_default_features=false cargo_selection=false go_selection=false feature go_tag_list
     local go_packages='' go_subdir=.
     while (($#)); do
@@ -2187,6 +2246,9 @@ _isb_compile() (
             --go-tag)
                 [[ $# -ge 2 ]] || return 4
                 go_tags+=("$2"); go_selection=true; shift 2 ;;
+            --go-ldflag)
+                [[ $# -ge 2 ]] || return 4
+                go_ldflags+=("$2"); go_selection=true; shift 2 ;;
             --go-packages)
                 [[ $# -ge 3 && -n "$2" ]] || return 4
                 go_packages=$2; go_subdir=$3; go_selection=true; shift 3 ;;
@@ -2197,7 +2259,16 @@ _isb_compile() (
     _isb_cargo_features_valid ${features[@]+"${features[@]}"} || return 4
     [[ "$language" == rust || "$cargo_selection" == false ]] || return 4
     _isb_go_tags_valid ${go_tags[@]+"${go_tags[@]}"} || return 4
+    _isb_go_ldflags_valid ${go_ldflags[@]+"${go_ldflags[@]}"} || return 4
     [[ "$language" == go || "$go_selection" == false ]] || return 4
+    local go_ldflag go_linker_value
+    for go_ldflag in ${go_ldflags[@]+"${go_ldflags[@]}"}; do
+        [[ "$go_ldflag" != *'$'* ]] || return 4
+    done
+    if ((${#go_ldflags[@]})); then
+        go_linker_value=$(IFS=' '; printf '%s' "${go_ldflags[*]}") || return 4
+        go_linker_options=(-ldflags "$go_linker_value")
+    fi
     if ((${#go_tags[@]})); then
         go_tag_list=$(IFS=,; printf '%s' "${go_tags[*]}") || return 4
         go_options=(-tags "$go_tag_list")
@@ -2450,6 +2521,7 @@ _isb_compile() (
                 log="$output/build.log"
                 ((${#entries[@]} == 1)) || log="$output/build-$index.log"
                 _isb_run "$limit" "$log" go build "-mod=$mod" ${go_options[@]+"${go_options[@]}"} \
+                    ${go_linker_options[@]+"${go_linker_options[@]}"} \
                     -trimpath -o "$target" "./${entries[$index]}" || {
                     status=$?; [[ $status == 5 ]] && return 5; return 6;
                 }
@@ -2514,13 +2586,15 @@ install_source_build() (
     local allow=false subdir=. entry='' package='' limit=3600 _ISB_INSTALL_TOOLCHAIN=false
     local no_default_features=false cargo_selection=false cargo_features_json='[]' feature
     local go_selection=false go_tags_json='[]' go_packages='' tag
+    local go_ldflags_json='[]' go_resolved_ldflags_json='[]' go_ldflag resolved_ldflags
     local -a binaries=() features=() cargo_options=() go_tags=() go_options=()
+    local -a go_ldflags=() go_resolved_ldflags=()
     while (($#)); do
         case "$1" in
             --allow-build) allow=true; shift ;;
             --install-toolchain) _ISB_INSTALL_TOOLCHAIN=true; shift ;;
             --no-default-features) no_default_features=true; cargo_selection=true; shift ;;
-            --subdir|--entry|--package|--timeout|--bin|--feature|--go-tag|--go-packages)
+            --subdir|--entry|--package|--timeout|--bin|--feature|--go-tag|--go-ldflag|--go-packages)
                 [[ $# -ge 2 && -n "$2" ]] || return 4
                 case "$1" in
                     --subdir) subdir="$2" ;;
@@ -2530,6 +2604,7 @@ install_source_build() (
                     --bin) binaries+=("$2") ;;
                     --feature) features+=("$2"); cargo_selection=true ;;
                     --go-tag) go_tags+=("$2"); go_selection=true ;;
+                    --go-ldflag) go_ldflags+=("$2"); go_selection=true ;;
                     --go-packages) go_packages=$2; go_selection=true ;;
                 esac
                 shift 2 ;;
@@ -2560,10 +2635,13 @@ install_source_build() (
         _isb_log 'Cargo features must be at most 64 unique feature or package/feature names, each at most 128 characters'; return 4;
     }
     [[ "$language" == go || "$go_selection" == false ]] || {
-        _isb_log 'Go build tags are only supported for Go'; return 4;
+        _isb_log 'Go source options are only supported for Go'; return 4;
     }
     _isb_go_tags_valid ${go_tags[@]+"${go_tags[@]}"} || {
         _isb_log 'Go tags must be at most 64 unique ASCII letters/digits/underscore/dot names, each 1 to 128 characters and not beginning with a dot'; return 4;
+    }
+    _isb_go_ldflags_valid ${go_ldflags[@]+"${go_ldflags[@]}"} || {
+        _isb_log 'Go linker flags must be unique -s, -w, or -X=package.Variable=value words with only ${version}/${commit} placeholders'; return 4;
     }
     for feature in ${features[@]+"${features[@]}"}; do cargo_options+=(--feature "$feature"); done
     $no_default_features && cargo_options+=(--no-default-features)
@@ -2609,6 +2687,9 @@ install_source_build() (
     if ((${#go_tags[@]})); then
         go_tags_json=$(printf '%s\n' "${go_tags[@]}" | jq -Rsc 'split("\n")[:-1]') || return 1
     fi
+    if ((${#go_ldflags[@]})); then
+        go_ldflags_json=$(printf '%s\n' "${go_ldflags[@]}" | jq -Rsc 'split("\n")[:-1]') || return 1
+    fi
     case "$language" in bash) tool=bash ;; rust) tool=cargo ;; go) tool=go ;; *) tool=bun ;; esac
     if ! $_ISB_INSTALL_TOOLCHAIN; then
         command -v "$tool" >/dev/null 2>&1 || { _isb_log "Install $tool first, or opt in with --install-toolchain"; return 3; }
@@ -2642,6 +2723,15 @@ install_source_build() (
     source_state=$(_isb_run "$limit" "$destination/verify-initial.log" \
         _isb_capture_source_graph "$tree" "$_ISB_SOURCE_GRAPH" "$graph_dir" initial 9>&1) || return $?
     [[ "$source_state" =~ ^[0-9a-f]{64}$ ]] || return 6
+    if ((${#go_ldflags[@]})); then
+        resolved_ldflags=$(_isb_go_ldflags_resolve "$ref" "$commit" "${go_ldflags[@]}") || return 4
+        while IFS= read -r go_ldflag; do
+            go_resolved_ldflags+=("$go_ldflag")
+            go_options+=(--go-ldflag "$go_ldflag")
+        done <<< "$resolved_ldflags"
+        go_resolved_ldflags_json=$(printf '%s\n' "${go_resolved_ldflags[@]}" |
+            jq -Rsc 'split("\n")[:-1]') || return 1
+    fi
     _isb_path_in_tree "$tree" "$subdir" && [[ -d "$tree/$subdir" ]] || return 4
     local build_root _ISB_CHECKOUT_ROOT="$tree"
     build_root=$(cd "$tree/$subdir" && pwd -P) || return 4
@@ -2701,6 +2791,7 @@ install_source_build() (
         --argjson binaries "$binaries_json" \
         --argjson cargo_features "$cargo_features_json" --argjson cargo_no_default_features "$no_default_features" \
         --argjson go_tags "$go_tags_json" \
+        --argjson go_ldflags "$go_ldflags_json" --argjson go_resolved_ldflags "$go_resolved_ldflags_json" \
         --argjson toolchain "$toolchain_receipt" \
         --slurpfile go_context "$go_context_file" \
         --slurpfile bash_entries "$bash_entries_file" \
@@ -2715,7 +2806,9 @@ install_source_build() (
           binaries:$binaries,signed_release:false} +
           (if $language == "rust" then {cargo_features:$cargo_features,
             cargo_no_default_features:$cargo_no_default_features} else {} end) +
-          (if $language == "go" then {go_tags:$go_tags,source_entries:$go_entries} else {} end) +
+          (if $language == "go" then {go_tags:$go_tags,source_entries:$go_entries} +
+            (if ($go_ldflags | length) > 0 then {go_ldflags:$go_ldflags,
+                go_resolved_ldflags:$go_resolved_ldflags} else {} end) else {} end) +
           (if $language == "bash" then {source_entries:$bash_entries} else {} end) +
           (if $toolchain == null then {} else {toolchain:$toolchain} end) +
           (if $go_context[0].go_workspace == null then {} else {go_workspace:$go_context[0].go_workspace} end) +

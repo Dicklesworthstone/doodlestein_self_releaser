@@ -432,7 +432,7 @@ if [[ "$#" == 1 && "$1" == --rust-features-only ]]; then
 fi
 
 dependencies=(pwsh git go cargo rustc minisign python3 jq yq)
-if [[ " $* " == *' --go-packages-only '* ]]; then
+if [[ " $* " == *' --go-packages-only '* || " $* " == *' --go-ldflags-only '* ]]; then
     dependencies=(pwsh git go python3 jq yq)
 elif [[ " $* " == *' --bun-only '* || " $* " == *' --bun-workspaces-only '* ]]; then
     dependencies=(pwsh git bun minisign python3 jq yq)
@@ -478,6 +478,7 @@ arguments.add_argument("--rust-baseline-project", type=Path, help="Frozen checko
 arguments.add_argument("--workspace-baseline-project", type=Path, help="Frozen checkout before committed Go workspace support")
 arguments.add_argument("--go-workspace-only", action="store_true", help="Run the generated Go workspace caller regression")
 arguments.add_argument("--go-tags-only", action="store_true", help="Run generated Go tag selection and real Windows family compilation")
+arguments.add_argument("--go-ldflags-only", action="store_true", help="Compile stamped Windows Go families from exact tags and development commits")
 arguments.add_argument("--go-modules-only", action="store_true", help="Run ordinary Go module source-custody and vendoring controls")
 arguments.add_argument("--go-packages-only", action="store_true", help="Install mapped Go packages through the generated Bash and Windows clients")
 arguments.add_argument("--go-bootstrap-only", action="store_true", help="Run explicit private Go compiler acquisition and source activation controls")
@@ -584,7 +585,7 @@ required(["git", "-C", upstream, "add", "."], "git-add-v2")
 required(["git", "-C", upstream, "commit", "--quiet", "-m", "Advance source HEAD"], "git-commit-v2")
 second_commit = required(["git", "-C", upstream, "rev-parse", "HEAD"], "git-pin-v2")
 public_key = ''
-if not options.go_packages_only and not options.go_bootstrap_only and not options.bun_bootstrap_only and not options.bun_release_selection_only and not options.rust_bootstrap_only:
+if not options.go_packages_only and not options.go_ldflags_only and not options.go_bootstrap_only and not options.bun_bootstrap_only and not options.bun_release_selection_only and not options.rust_bootstrap_only:
     required(["minisign", "-G", "-W", "-p", root / "key.pub", "-s", root / "key.sec"], "keygen")
     public_key = (root / "key.pub").read_text().splitlines()[-1]
 
@@ -1397,6 +1398,111 @@ def test_go_tags():
               refused.returncode == 4 and tagged_runtime.read_bytes() == original_installer)
 
 
+def test_go_ldflags():
+    repository = root / 'go-ldflags-upstream'
+    repository.mkdir()
+    required(['git', 'init', '--quiet', '--initial-branch=main', repository], 'go-ldflags-init')
+    required(['git', '-C', repository, 'config', 'user.email', 'fixture@example.invalid'], 'go-ldflags-email')
+    required(['git', '-C', repository, 'config', 'user.name', 'DSR Go Linker Fixture'], 'go-ldflags-name')
+    main = ('package main\nimport "fmt"\nvar version = "unstamped"\nvar commit = "unknown"\n'
+            'func main() { fmt.Printf("version=%s commit=%s\\n", version, commit) }\n')
+    source_files = {'project/go.mod': 'module example.invalid/linker-app\n\ngo 1.22\n',
+                    'project/apps/primary/main.go': main, 'project/cmd/helper/main.go': main,
+                    'project/cmd/arm-helper/main.go': main}
+    for name, content in source_files.items():
+        path = repository / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    required(['git', '-C', repository, 'add', '.'], 'go-ldflags-add')
+    required(['git', '-C', repository, 'commit', '--quiet', '-m', 'Pinned stamped Go family'], 'go-ldflags-commit')
+    release_pin = required(['git', '-C', repository, 'rev-parse', 'HEAD'], 'go-ldflags-tag-pin')
+    required(['git', '-C', repository, 'tag', '-a', 'v2.3.4', '-m', 'Annotated release'], 'go-ldflags-tag')
+    (repository / 'next.txt').write_text('Newer development source\n')
+    required(['git', '-C', repository, 'add', '.'], 'go-ldflags-head-add')
+    required(['git', '-C', repository, 'commit', '--quiet', '-m', 'Advance default source'], 'go-ldflags-head')
+    head_pin = required(['git', '-C', repository, 'rev-parse', 'HEAD'], 'go-ldflags-head-pin')
+    flags = ['-s', '-w', '-X=main.version=${version}', '-X=main.commit=${commit}']
+    config('go-linker-source', local_path=str(repository), source_go_ldflags=flags)
+    generated, selected, selected_policy = generate('go-linker-source', 'go-ldflags-generate')
+    check('Windows generator retains explicit literal Go linker policy', generated.returncode == 0 and
+          selected_policy['source'].get('go_ldflags') == flags, generated.stderr.decode(errors='replace'))
+    if generated.returncode:
+        return
+    for label, reference, pin, version, platform, expected_machine in (
+        ('go-linker-tag', 'refs/tags/v2.3.4', release_pin, '2.3.4', 'windows/amd64', 0x8664),
+        ('go-linker-head', 'HEAD', head_pin, '0.0.0-dev+' + head_pin, 'windows/arm64', 0xAA64),
+    ):
+        installed, result, fixture = invoke(label, selected_runtime=selected, repository_url=repository.as_uri(),
+            platform=platform, parameters={'SourceRef': reference}, extra={'VERSION': 'wrong-release',
+                'GOFLAGS': '-invalid-ambient-flag', 'GOPROXY': 'off', 'GOSUMDB': 'off'})
+        resolved = ['-s', '-w', '-X=main.version=' + version, '-X=main.commit=' + pin]
+        check(label + ' records requested and pinned resolved linker values for the family', installed.returncode == 0 and
+              result.get('source', {}).get('source_commit') == pin and
+              result.get('source', {}).get('go_ldflags') == flags and
+              result.get('source', {}).get('go_resolved_ldflags') == resolved,
+              installed.stderr.decode(errors='replace'))
+        if installed.returncode:
+            continue
+        prefix = Path(fixture['parameters']['Prefix'])
+        expected_names = {'app.exe', 'helper.exe' if platform == 'windows/amd64' else 'arm-helper.exe'}
+        check(label + ' installs the exact architecture-specific family',
+              {row['name'] for row in result['binaries']} == expected_names and all(
+                  machine(prefix / row['name']) == expected_machine and
+                  digest(prefix / row['name']) == row['sha256'] for row in result['binaries']))
+        for name in expected_names:
+            binary = prefix / name
+            metadata = required(['go', 'version', '-m', binary], label + '-' + name + '-metadata')
+            entry = 'apps/primary' if name == 'app.exe' else 'cmd/' + name[:-4]
+            check(label + ' ' + name + ' contains actual linker stamps',
+                  version.encode() in binary.read_bytes() and pin.encode() in binary.read_bytes() and
+                  'path\texample.invalid/linker-app/' + entry + '\n' in metadata)
+        compiler_calls = calls(fixture)
+        builds = [row for row in compiler_calls if row['arguments'][0] == 'build']
+        providers = [row for row in compiler_calls if row['arguments'][0] == 'list']
+        check(label + ' applies one literal linker value only to compilation', len(builds) == 2 and
+              all('-ldflags' in row['arguments'] and
+                  row['arguments'][row['arguments'].index('-ldflags') + 1] == ' '.join(resolved) for row in builds) and
+              all('-ldflags' not in row['arguments'] for row in providers) and no_http(fixture))
+
+    # Valid requested tokens can exceed the per-token bound after source identity
+    # expansion. Refuse before compilation and retain an already installed family.
+    config('go-linker-expanded-bound', local_path=str(repository),
+           source_go_ldflags=['-X=main.commit=' + '${commit}' * 30])
+    expanded, expanded_runtime, _ = generate('go-linker-expanded-bound', 'go-ldflags-expanded-generate')
+    retained = root / 'go-linker-expanded-existing'
+    retained.mkdir()
+    for name in ('app.exe', 'helper.exe'):
+        (retained / name).write_bytes(b'existing installed family')
+    before = {path.name: digest(path) for path in retained.iterdir()}
+    refused, _, fixture = invoke('go-ldflags-expanded-bound', selected_runtime=expanded_runtime,
+        repository_url=repository.as_uri(), parameters={'SourceRef': 'refs/tags/v2.3.4', 'Prefix': str(retained)})
+    check('expanded Windows linker values refuse before compilation and preserve the installed family',
+          expanded.returncode == 0 and refused.returncode == 4 and
+          not any(row['arguments'][0] == 'build' for row in calls(fixture)) and
+          before == {path.name: digest(path) for path in retained.iterdir()} and no_http(fixture),
+          refused.stderr.decode(errors='replace'))
+
+    invalid = (None, '-s', ['-extld=/bin/false'], ['-s', '-s'],
+               ['-X=main.version=one', '-X=main.version=two'], ['-X=main.version=bad value'],
+               ['-X=main.version=${HOME}'], ['-X=main.version=$(echo injected)'],
+               ['-X=main.version="quoted"'], ['-X=main..version=value'], ['-X=main.version=value\n'],
+               ['-X=main.version=' + 'x' * 1024], ['-X=main.v' + str(n) + '=x' for n in range(65)])
+    original = selected.read_bytes()
+    for index, value in enumerate(invalid):
+        override = copy.deepcopy(selected_policy['source']); override['go_ldflags'] = value
+        refused, _, fixture = invoke('go-ldflags-invalid-' + str(index), selected_runtime=selected,
+            source_policy_override=override, parameters={'SourceRef': release_pin}, repository_url=repository.as_uri())
+        check('invalid Windows linker policy refuses before source acquisition ' + str(index),
+              refused.returncode == 4 and calls(fixture) == [] and no_http(fixture), refused.stderr.decode(errors='replace'))
+        config('go-linker-source', local_path=str(repository), source_go_ldflags=value)
+        refused, _, _ = generate('go-linker-source', 'go-ldflags-invalid-generation-' + str(index))
+        check('invalid linker recipe preserves the existing Windows installer ' + str(index),
+              refused.returncode == 4 and selected.read_bytes() == original)
+    config('go-linker-source', language='bun', local_path=str(repository), source_go_ldflags=[])
+    refused, _, _ = generate('go-linker-source', 'go-ldflags-wrong-language')
+    check('an explicit empty Go linker policy still requires Go', refused.returncode == 4 and selected.read_bytes() == original)
+
+
 def test_go_packages():
     tool = "mapped-commands"
     project_path = "example.invalid/windows-source/"
@@ -1446,6 +1552,13 @@ def test_go_packages():
     check("out-of-scope provider cannot replace the installed family", refused.returncode == 4 and
           before and before == {p.name: digest(p) for p in prefix.glob("*.exe")} and
           not any(row["arguments"][0] == "build" for row in calls(scope)))
+
+
+if options.go_ldflags_only:
+    test_go_ldflags()
+    print(f'Windows Go linker installation checks: {passed} passed, {failed} failed', flush=True)
+    print('Real Go PE compilation and pinned Git with portable PowerShell; native Windows execution remains unqualified.', flush=True)
+    raise SystemExit(1 if failed else 0)
 
 
 if options.go_packages_only or options.go_only:
@@ -3890,6 +4003,7 @@ def test_go_module_replacements():
 
 if not options.go_workspace_only and not options.go_modules_only:
     test_go_tags()
+    test_go_ldflags()
 if not options.go_workspace_only:
     test_go_module_replacements()
 if options.go_modules_only:

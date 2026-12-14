@@ -134,6 +134,7 @@ SOURCE_CARGO_FEATURES=(__SOURCE_CARGO_FEATURES__)
 SOURCE_CARGO_NO_DEFAULT_FEATURES=__SOURCE_CARGO_NO_DEFAULT_FEATURES__
 SOURCE_GO_TAGS=(__SOURCE_GO_TAGS__)
 SOURCE_GO_PACKAGES_B64='__SOURCE_GO_PACKAGES_B64__'
+SOURCE_GO_LDFLAGS_B64='__SOURCE_GO_LDFLAGS_B64__'
 
 __SOURCE_BUILD_ENGINE__
 
@@ -232,20 +233,24 @@ _json_result() {
     if $_JSON_MODE; then
         _JSON_EMITTED=true
         if command -v jq &>/dev/null; then
-            jq -nc \
+            # A legal Go recipe carries both requested and resolved linker
+            # words. Stream the complete receipt instead of exceeding the
+            # operating system's per-argument limit with --argjson.
+            jq -cs \
                 --arg tool "$TOOL_NAME" \
                 --arg status "$status" \
                 --arg message "$message" \
                 --arg version "$version" \
                 --arg path "$path" \
-                --argjson source_receipt "$_SOURCE_RECEIPT" \
                 --argjson freshness "$_RELEASE_FRESHNESS" \
                 --argjson binaries "$_INSTALLED_BINARIES_JSON" \
-                '{tool: $tool, status: $status, message: $message, version: $version, path: $path}
+                'if length == 1 then .[0] else error("invalid source receipt") end |
+                 . as $source_receipt |
+                 {tool: $tool, status: $status, message: $message, version: $version, path: $path}
                  + if $status == "success" then {binaries:$binaries} else {} end
                  + if $status == "success" and $source_receipt != null
                    then {method:"source", signed_release:false, source:$source_receipt} else {} end
-                 + if $freshness != null then {freshness:$freshness} else {} end'
+                 + if $freshness != null then {freshness:$freshness} else {} end' <<< "$_SOURCE_RECEIPT"
         else
             local esc_tool esc_status esc_msg esc_ver esc_path
             esc_tool=$(_json_escape_str "$TOOL_NAME")
@@ -3036,10 +3041,21 @@ _install_from_source() {
     $_INSTALL_TOOLCHAIN && args+=(--install-toolchain)
     [[ -z "$SOURCE_ENTRY" ]] || args+=(--entry "$SOURCE_ENTRY")
     [[ -z "$SOURCE_PACKAGE" ]] || args+=(--package "$SOURCE_PACKAGE")
-    local feature tag expected_go_tags='[]'
+    local feature tag expected_go_tags='[]' expected_go_ldflags='[]' go_ldflags_text go_ldflag
+    local -a source_go_ldflags=()
     for feature in ${SOURCE_CARGO_FEATURES[@]+"${SOURCE_CARGO_FEATURES[@]}"}; do args+=(--feature "$feature"); done
     $SOURCE_CARGO_NO_DEFAULT_FEATURES && args+=(--no-default-features)
     for tag in ${SOURCE_GO_TAGS[@]+"${SOURCE_GO_TAGS[@]}"}; do args+=(--go-tag "$tag"); done
+    expected_go_ldflags=$(jq -ncer --arg data "$SOURCE_GO_LDFLAGS_B64" '$data | @base64d | fromjson') || return 4
+    go_ldflags_text=$(jq -er 'select(type == "array") | .[]' <<< "$expected_go_ldflags") || {
+        [[ "$expected_go_ldflags" == '[]' ]] || return 4
+    }
+    if [[ -n "$go_ldflags_text" ]]; then
+        while IFS= read -r go_ldflag; do
+            source_go_ldflags+=("$go_ldflag")
+            args+=(--go-ldflag "$go_ldflag")
+        done <<< "$go_ldflags_text"
+    fi
     if [[ -n "$SOURCE_GO_PACKAGES_B64" ]]; then
         local go_packages
         go_packages=$(jq -ncer --arg data "$SOURCE_GO_PACKAGES_B64" '$data | @base64d | fromjson') || return 4
@@ -3056,11 +3072,12 @@ _install_from_source() {
     # to its member. Compiler output cannot select a different installation set.
     expected_names=$(printf '%s\n' "${_INSTALL_NAMES[@]}" | jq -Rsc 'split("\n")[:-1]') || return 6
     if ! jq -es --arg repo "$REPO" --arg ref "$ref" --arg language "$SOURCE_LANGUAGE" \
-        --arg primary "$_PRIMARY_INSTALL_NAME" --argjson expected "$expected_names" --argjson go_tags "$expected_go_tags" '
+        --arg primary "$_PRIMARY_INSTALL_NAME" --argjson expected "$expected_names" --argjson go_tags "$expected_go_tags" \
+        --argjson go_ldflags "$expected_go_ldflags" '
         length == 1 and (.[0] | type == "object" and .schema_version == 1 and
         .method == "source" and .signed_release == false and
         .repository == $repo and .requested_ref == $ref and .language == $language and
-        (if $language == "go" then .go_tags == $go_tags else true end) and
+        (if $language == "go" then .go_tags == $go_tags and (.go_ldflags // []) == $go_ldflags else true end) and
         (.source_commit | type == "string" and test("^([0-9a-f]{40}|[0-9a-f]{64})$")) and
         (.sha256 | type == "string" and test("^[0-9a-f]{64}$")) and
         (.size_bytes | type == "number" and floor == . and . > 0) and
@@ -3076,6 +3093,19 @@ _install_from_source() {
     ' <<< "$receipt" >/dev/null 2>&1; then
         _log_error "Invalid source build receipt"
         return 6
+    fi
+    if [[ "$SOURCE_LANGUAGE" == go ]]; then
+        local expected_resolved_ldflags='[]'
+        if ((${#source_go_ldflags[@]})); then
+            go_ldflags_text=$(_isb_go_ldflags_resolve "$ref" "$(jq -r '.source_commit' <<< "$receipt")" \
+                "${source_go_ldflags[@]}") || return 6
+            expected_resolved_ldflags=$(printf '%s' "$go_ldflags_text" |
+                jq -Rsc 'split("\n")') || return 6
+        fi
+        jq -e --argjson expected "$expected_resolved_ldflags" '(.go_resolved_ldflags // []) == $expected' \
+            <<< "$receipt" >/dev/null || {
+            _log_error 'Source receipt does not match the pinned Go linker selection'; return 6;
+        }
     fi
     _INSTALL_PATHS=()
     for name in "${_INSTALL_NAMES[@]}"; do
@@ -4042,6 +4072,49 @@ _install_gen_go_tags() {
     printf '%s\n' "$selection"
 }
 
+# The source recipe uses explicit linker words, independently of native
+# build_cmd. Reuse the embedded engine's grammar so generated Bash and Windows
+# policies cannot accept a different linker surface from direct source builds.
+_install_gen_go_ldflags() {
+    local file="$1" language="$2" selection words flag
+    local -a flags=()
+    if ! command -v yq >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+        _install_gen_identities "$file" go-linker-policy >/dev/null || return $?
+        if grep -Eq '^[[:space:]]*source_go_ldflags:' "$file"; then
+            log_error 'yq and jq are required to validate Go source linker flags'
+            return 3
+        fi
+        printf '[]\n'; return 0
+    fi
+    if ! selection=$(yq -o=json -I=0 'to_entries' "$file" | jq -ces --arg language "$language" '
+        if length != 1 or (.[0] | type != "array" or
+            (all(.[]; type == "object" and (.key | type == "string")) | not) or
+            (map(.key) | unique | length) != length)
+        then error("expected one unambiguous configuration mapping") else .[0] | from_entries end |
+        if has("source_go_ldflags") and (.language != "go" or $language != "go")
+        then error("Go linker flags require an explicit Go language") else . end |
+        (if has("source_go_ldflags") then .source_go_ldflags else [] end) |
+        if type == "array" and length <= 64 and
+            all(.[]; type == "string" and length > 0 and length <= 1024 and (test("[[:cntrl:]]") | not))
+        then . else error("invalid Go source linker flags") end
+    '); then
+        log_error 'Invalid Go source linker flags'; return 4
+    fi
+    if ! declare -F _isb_go_ldflags_valid >/dev/null; then
+        # shellcheck source=SCRIPTDIR/install_source.sh
+        source "$_IG_SCRIPT_DIR/install_source.sh" || return 3
+    fi
+    words=$(jq -r '.[]' <<< "$selection") || return 4
+    if [[ -n "$words" ]]; then
+        while IFS= read -r flag; do flags+=("$flag"); done <<< "$words"
+    fi
+    _isb_go_ldflags_valid ${flags[@]+"${flags[@]}"} || {
+        log_error 'Go source linker flags support only unique -s, -w and -X=package.Variable=value words'
+        return 4
+    }
+    printf '%s\n' "$selection"
+}
+
 # The key line of a minisign public key: the line itself, or the second line
 # of a minisign.pub file. Prints nothing (status 4) for anything else.
 _install_gen_pubkey_line() {
@@ -4473,7 +4546,7 @@ install_gen_create() {
     local contract_model strict_release_contract=false contract_asset_cases=''
     local source_subdir source_entry source_package source_engine toolchain_engine field value output_observation
     local cargo_selection source_cargo_features source_cargo_no_default_features go_tags source_go_tags
-    local go_packages source_go_packages=''
+    local go_packages source_go_packages='' go_ldflags source_go_ldflags
 
     local identities
     identities=$(_install_gen_identities "$config_file" "$tool_name") || return $?
@@ -4482,6 +4555,8 @@ install_gen_create() {
     language=$(_install_gen_yaml_get "$config_file" "language" "go")
     cargo_selection=$(_install_gen_cargo_selection "$config_file" "$language") || return $?
     go_tags=$(_install_gen_go_tags "$config_file" "$language") || return $?
+    go_ldflags=$(_install_gen_go_ldflags "$config_file" "$language") || return $?
+    source_go_ldflags=$(printf '%s' "$go_ldflags" | base64 | tr -d '\r\n') || return 4
     go_packages=$(_install_gen_go_packages "$config_file" "$tool_name" "$language") || return $?
     if [[ "$go_packages" != null ]]; then
         source_go_packages=$(jq -er '@base64' <<< "$go_packages") || return 4
@@ -4751,6 +4826,7 @@ install_gen_create() {
 
     # Replace placeholders
     template="${template//__SOURCE_GO_PACKAGES_B64__/"$source_go_packages"}"
+    template="${template//__SOURCE_GO_LDFLAGS_B64__/"$source_go_ldflags"}"
     template="${template//__TOOL_NAME__/$tool_name}"
     template="${template//__REPO__/$repo}"
     template="${template//__BINARY_NAME__/$binary_name}"
@@ -4842,7 +4918,7 @@ install_gen_create() {
 _install_gen_windows_policy() (
     local config_file="$1" requested="$2" identities tool repo binary config_dir config_tool
     local document targets platform triple format archive_formats local_path key contract_model
-    local names dll_map dlls row plan name source_policy cargo_selection go_tags go_packages policy='{}' version_marker='0.0.0-DSRINSTALLERVERSION'
+    local names dll_map dlls row plan name source_policy cargo_selection go_tags go_packages go_ldflags policy='{}' version_marker='0.0.0-DSRINSTALLERVERSION'
     command -v yq >/dev/null && command -v jq >/dev/null || {
         log_error 'yq and jq are required to generate a PowerShell installer'; return 3;
     }
@@ -4860,8 +4936,10 @@ _install_gen_windows_policy() (
     document=$(_config_read_single_mapping_json "$config_file") || return 4
     cargo_selection=$(_install_gen_cargo_selection "$config_file" "$(jq -r '.language // ""' <<< "$document")") || return $?
     go_tags=$(_install_gen_go_tags "$config_file" "$(jq -r '.language // ""' <<< "$document")") || return $?
+    go_ldflags=$(_install_gen_go_ldflags "$config_file" "$(jq -r '.language // ""' <<< "$document")") || return $?
     go_packages=$(_install_gen_go_packages "$config_file" "$tool" "$(jq -r '.language // ""' <<< "$document")") || return $?
-    source_policy=$(jq -c --argjson cargo "$cargo_selection" --argjson go_tags "$go_tags" --argjson go_packages "$go_packages" '
+    source_policy=$(jq -c --argjson cargo "$cargo_selection" --argjson go_tags "$go_tags" \
+        --argjson go_ldflags "$go_ldflags" --argjson go_packages "$go_packages" '
         def source_path:
             type == "string" and length > 0 and length <= 1024 and
             (. == "." or (split("/") | length <= 64 and all(.[];
@@ -4873,7 +4951,8 @@ _install_gen_windows_policy() (
             {language:.language, subdir:(.source_subdir // "."), entry:(.source_entry // "")} as $source |
             if ($source.subdir | source_path) and ($source.entry | type == "string" and (. == "" or source_path)) and
                 ((.source_package // "") == "")
-            then $source + (if .language == "go" then {go_tags:$go_tags} else {} end) +
+            then $source + (if .language == "go" then {go_tags:$go_tags} +
+                (if ($go_ldflags | length) > 0 then {go_ldflags:$go_ldflags} else {} end) else {} end) +
                 (if $go_packages == null then {} else {go_packages:$go_packages} end)
             else error("invalid Windows Go/Bun source selection") end
         elif .language == "rust" then

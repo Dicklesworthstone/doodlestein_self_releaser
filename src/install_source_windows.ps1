@@ -18,13 +18,62 @@ function Test-DsrSourceRelativePath {
     return $true
 }
 
+function Assert-DsrGoLinkerFlags {
+    param($Flags)
+    if ($Flags -isnot [array] -or $Flags.Count -gt 64) {
+        Stop-DsrInstall 'Go source linker flags must be an array of at most 64 literal flags' 4
+    }
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $symbols = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($flag in $Flags) {
+        if ($flag -isnot [string] -or $flag.Length -gt 1024 -or -not $seen.Add($flag)) {
+            Stop-DsrInstall 'Go source linker flags must be unique bounded strings' 4
+        }
+        if ($flag -cin @('-s', '-w')) { continue }
+        if ($flag -cnotmatch '\A-X=([A-Za-z0-9_][A-Za-z0-9._~/-]*\.[A-Za-z_][A-Za-z0-9_]*)=(.*)\z') {
+            Stop-DsrInstall 'Go source linker flags support only -s, -w and -X=importpath.Variable=value' 4
+        }
+        $symbol = $Matches[1]
+        $value = $Matches[2].Replace('${version}', '').Replace('${commit}', '')
+        if ($symbol.Contains('..') -or -not $symbols.Add($symbol) -or $value -cnotmatch '\A[A-Za-z0-9._+:/@%=-]*\z') {
+            Stop-DsrInstall 'Go source linker assignments require unique symbols and literal values or version/commit placeholders' 4
+        }
+    }
+}
+
+# Go parses -ldflags a second time. The admitted tokens contain no whitespace,
+# quotes or compiler switches that could select an external linker. Resolve
+# source identity only after Git has pinned the requested revision.
+function Resolve-DsrGoLinkerFlags {
+    param($Flags, [string]$Reference, [string]$Commit)
+    Assert-DsrGoLinkerFlags $Flags
+    if ($Commit -cnotmatch '\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z') {
+        Stop-DsrInstall 'Go source linker flags require the pinned source commit' 4
+    }
+    $version = '0.0.0-dev+' + $Commit
+    if ($Reference.StartsWith('refs/tags/', [StringComparison]::Ordinal)) {
+        $version = $Reference.Substring(10)
+        if ($version -cmatch '\Av[0-9]') { $version = $version.Substring(1) }
+        if ($version -cnotmatch '\A[A-Za-z0-9._+/-]+\z') {
+            Stop-DsrInstall 'Go source linker flags require a literal source tag' 4
+        }
+    }
+    $resolved = [Collections.Generic.List[string]]::new()
+    foreach ($flag in $Flags) {
+        $resolved.Add($flag.Replace('${version}', $version).Replace('${commit}', $Commit))
+    }
+    Assert-DsrGoLinkerFlags ($resolved.ToArray())
+    $resolved.ToArray()
+}
+
 function Assert-DsrSourcePolicy {
     param($Source)
-    Assert-DsrFields $Source @('language', 'subdir') @('entry', 'package', 'features', 'no_default_features', 'go_tags', 'go_packages')
+    Assert-DsrFields $Source @('language', 'subdir') @('entry', 'package', 'features', 'no_default_features', 'go_tags', 'go_packages', 'go_ldflags')
     if (-not (Test-DsrSourceRelativePath $Source.subdir -Root)) { Stop-DsrInstall 'Invalid embedded Windows source directory' }
     if ($Source.language -cin @('go', 'bun', 'typescript')) {
         if ($Source.language -ceq 'go') {
-            Assert-DsrFields $Source @('language', 'subdir', 'entry') @('go_tags', 'go_packages')
+            Assert-DsrFields $Source @('language', 'subdir', 'entry') @('go_tags', 'go_packages', 'go_ldflags')
+            if ($Source.Contains('go_ldflags')) { Assert-DsrGoLinkerFlags $Source.go_ldflags }
             if ($Source.Contains('go_packages')) {
                 $settings = $Source.go_packages
                 Assert-DsrFields $settings @('main', 'packages')
@@ -2123,6 +2172,11 @@ function Build-DsrSourceFamily {
         if ($Policy.source.Contains('go_tags')) { $goTags = @($Policy.source.go_tags) }
         [string[]]$goTagArguments = @()
         if ($goTags.Count -gt 0) { $goTagArguments = @('-tags', [string]::Join(',', $goTags)) }
+        [string[]]$goLinkerFlags = @()
+        if ($Policy.source.Contains('go_ldflags')) { $goLinkerFlags = @($Policy.source.go_ldflags) }
+        [string[]]$resolvedLinkerFlags = @(Resolve-DsrGoLinkerFlags $goLinkerFlags $Reference $commit)
+        [string[]]$goLinkerArguments = @()
+        if ($resolvedLinkerFlags.Count -gt 0) { $goLinkerArguments = @('-ldflags', [string]::Join(' ', $resolvedLinkerFlags)) }
         $entries = @()
         foreach ($name in $Selection.binaries) {
             $entry = ''
@@ -2182,7 +2236,7 @@ function Build-DsrSourceFamily {
         }
         for ($index = 0; $index -lt $entries.Count; $index++) {
             $target = [IO.Path]::Combine($output, $Selection.binaries[$index])
-            $goArguments = @('build', ('-mod=' + $moduleMode)) + $goTagArguments + @('-trimpath', '-o', $target, ('./' + $entries[$index]))
+            $goArguments = @('build', ('-mod=' + $moduleMode)) + $goTagArguments + $goLinkerArguments + @('-trimpath', '-o', $target, ('./' + $entries[$index]))
             $null = Invoke-DsrSourceCommand @goBase -Arguments $goArguments -Log ([IO.Path]::Combine($logs, ('build-' + $index)))
         }
         $sourceEntries = @()
@@ -2191,6 +2245,10 @@ function Build-DsrSourceFamily {
         }
         $compilerDetails = @{ compiler = $compiler; go_tags = @($goTags); go_target = @{ os = 'windows'; arch = $environment.GOARCH };
             source_entry = $Policy.source.entry; source_entries = @($sourceEntries) }
+        if ($goLinkerFlags.Count -gt 0) {
+            $compilerDetails.go_ldflags = @($goLinkerFlags)
+            $compilerDetails.go_resolved_ldflags = @($resolvedLinkerFlags)
+        }
         if ($null -ne $toolchain -and $null -ne $toolchain.receipt) { $compilerDetails.toolchain = $toolchain.receipt }
         if ($null -ne $goContext.receipt) { $compilerDetails.go_workspace = $goContext.receipt }
         if ($goContext.Contains('module_receipt')) { $compilerDetails.go_module = $goContext.module_receipt }

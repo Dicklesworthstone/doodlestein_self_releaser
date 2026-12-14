@@ -7,9 +7,9 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 # Run the identical public integration against a retained baseline checkout.
 ROOT="${DSR_TEST_ROOT:-$ROOT}"
 MODE="${1:-}"
-[[ $# -eq 0 || ( $# -eq 1 && ( "$MODE" == --go-bun-source-only || "$MODE" == --cargo-features-only ||
+[[ $# -eq 0 || ( $# -eq 1 && ( "$MODE" == --go-bun-source-only || "$MODE" == --go-ldflags-only || "$MODE" == --cargo-features-only ||
     "$MODE" == --rust-toolchain-only ) ) ]] || {
-    printf 'Usage: %s [--go-bun-source-only|--cargo-features-only|--rust-toolchain-only]\n' "$0" >&2
+    printf 'Usage: %s [--go-bun-source-only|--go-ldflags-only|--cargo-features-only|--rust-toolchain-only]\n' "$0" >&2
     exit 4
 }
 # Source cases intentionally use Git's local URL rewrite with no GitHub login.
@@ -17,7 +17,7 @@ export DSR_GH_TOKEN='' GITHUB_TOKEN='' GH_TOKEN=''
 gh() { return 1; }
 export -f gh
 dependencies=(bash python3 git jq yq tar gzip ps)
-if [[ "$MODE" == --go-bun-source-only ]]; then dependencies+=(go)
+if [[ "$MODE" == --go-bun-source-only || "$MODE" == --go-ldflags-only ]]; then dependencies+=(go)
 else dependencies+=(rustc cargo); fi
 for dependency in "${dependencies[@]}"; do
     command -v "$dependency" >/dev/null 2>&1 || {
@@ -53,6 +53,7 @@ import zipfile
 root, work = map(Path, sys.argv[1:3])
 platform, triple = sys.argv[3:5]
 source_families_only = sys.argv[5] == "--go-bun-source-only"
+go_ldflags_only = sys.argv[5] == "--go-ldflags-only"
 cargo_features_only = sys.argv[5] == "--cargo-features-only"
 rust_toolchain_only = sys.argv[5] == "--rust-toolchain-only"
 names = ["nativefamily", "family-helper", "family-agent"]
@@ -481,6 +482,167 @@ elif code != 200:
             check("bad release checksum preserves the complete installation", snapshot(destination, inodes=True) == prior)
 
 
+def go_linker_families():
+    # The public generator and standalone installer acquire real committed
+    # source and link actual native Go executables. Only GitHub transport is
+    # mapped to a local repository. Executable output proves the selected
+    # variables were stamped, independently of argv and receipt metadata.
+    selected = names[:2]
+    upstream = work / "go-linker-upstream"
+    project = upstream / "project"
+    project.mkdir(parents=True)
+    (project / "go.mod").write_text("module example.invalid/linker-family\n\ngo 1.20\n")
+    for name, entry in zip(selected, ("primary", "helper")):
+        directory = project / "entry" / entry
+        directory.mkdir(parents=True)
+        (directory / "main.go").write_text(
+            '//go:build release\n\npackage main\nimport "syscall"\n'
+            'var version = "unstamped"\nvar commit = "unknown"\nvar channel = "default"\n'
+            f'func main() {{ syscall.Write(1, []byte("{name} " + version + " " + commit + " " + channel + "\\n")) }}\n')
+    required("go-linker-init", ["git", "init", "-q", "-b", "main", upstream])
+    required("go-linker-author", ["git", "-C", upstream, "config", "user.name", "DSR linker fixture"])
+    required("go-linker-email", ["git", "-C", upstream, "config", "user.email", "linker@example.invalid"])
+    required("go-linker-add", ["git", "-C", upstream, "add", "project"])
+    required("go-linker-commit", ["git", "-C", upstream, "commit", "-qm", "unstamped Go executable family"])
+    required("go-linker-tag", ["git", "-C", upstream, "tag", "v1.2.5"])
+    required("go-linker-branch", ["git", "-C", upstream, "branch", "v9.9.9"])
+    pin = required("go-linker-pin", ["git", "-C", upstream, "rev-parse", "HEAD"]).stdout.decode().strip()
+    required("go-linker-transport", ["git", "config", "--file", env["GIT_CONFIG_GLOBAL"],
+             "url." + upstream.as_uri() + ".insteadOf", "https://github.com/example/go-linker-family.git"])
+    native_env = env | {
+        "HOME": str(work / "go-linker-home"),
+        "GOCACHE": env.get("DSR_TEST_GO_CACHE", str(work / "go-linker-cache")),
+        "GOPATH": str(work / "go-linker-path"), "GOPROXY": "off", "GOSUMDB": "off",
+        "GOMAXPROCS": "2", "CGO_ENABLED": "0", "VERSION": "v99.99.99",
+        "GOFLAGS": "-ldflags=-X=main.version=ambient-incorrect",
+    }
+    Path(native_env["HOME"]).mkdir()
+    requested = ["-s", "-w", "-X=main.version=${version}",
+                 "-X=main.commit=${commit}", "-X=main.channel=source"]
+    config(family=selected)
+    path = work / "config/repos.d/nativefamily.yaml"
+    settings = json.loads(path.read_text())
+    settings.update(repo="example/go-linker-family", language="go", source_subdir="project",
+                    main_package="./project/entry/primary",
+                    workspace_binary_packages={selected[1]: "./project/entry/helper"},
+                    source_go_tags=["release"], source_go_ldflags=requested)
+    path.write_text(json.dumps(settings) + "\n")
+    script = generate("go-linker-family")
+    generated_snapshot = snapshot(script.parent, inodes=True)
+
+    def verify_source(label, selector, expected_version, expected_commit, destination=None):
+        destination = destination or work / label
+        value = install(label, script, destination, version=None,
+                        extra=["--from-source", "--source-ref", selector, "--source-timeout", "90"],
+                        selected_env=native_env)
+        source = value.get("source", {})
+        resolved = [flag.replace("${version}", expected_version).replace("${commit}", expected_commit)
+                    for flag in requested]
+        check(label + " retains the requested literal linker selection",
+              source.get("go_ldflags") == requested and source.get("go_tags") == ["release"])
+        check(label + " binds resolved linker words to the fetched source identity",
+              source.get("go_resolved_ldflags") == resolved and source.get("source_commit") == expected_commit
+              and source.get("requested_ref") == selector and source.get("signed_release") is False)
+        family(label, destination, f"{expected_version} {expected_commit} source",
+               expected=selected, receipt=value)
+        return value
+
+    exact = verify_source("go-linker-exact-tag", "refs/tags/v1.2.5", "1.2.5", pin)
+    # The admitted maximum can exceed Linux's per-argument limit when both
+    # requested and resolved words share a receipt. Exercise the actual
+    # generated JSON emitter without another compiler invocation.
+    maximum = []
+    for index in range(64):
+        prefix = "-X=main.flag" + str(index) + "="
+        maximum.append(prefix + "x" * (1024 - len(prefix)))
+    source = exact["source"] | {"go_ldflags": maximum, "go_resolved_ldflags": maximum}
+    large = work / "go-linker-maximum-receipt.json"
+    large.write_text(json.dumps(source) + "\n")
+    definitions = script.read_text().split("# Emit one machine-readable result on every failure, including preflight.\n")[0]
+    emitter = work / "go-linker-maximum-emitter.sh"
+    emitter.write_text(definitions + '\n_SOURCE_RECEIPT=$(cat "$1") || exit\n'
+                       'words=$(jq -r ".go_ldflags[]" <<< "$_SOURCE_RECEIPT") || exit\n'
+                       'mapfile -t flags <<< "$words"\n_isb_go_ldflags_valid "${flags[@]}" || exit\n'
+                       '_JSON_MODE=true\n_json_result success "maximum legal linker receipt"\n')
+    emitted = command("go-linker-maximum-receipt", ["bash", emitter, large])
+    try:
+        maximum_result = json.loads(emitted.stdout)
+    except (ValueError, UnicodeDecodeError):
+        maximum_result = {}
+    check("maximum legal linker receipt survives the generated JSON emitter",
+          large.stat().st_size > 131072 and emitted.returncode == 0 and maximum_result.get("source") == source)
+    verify_source("go-linker-version-shaped-branch", "refs/heads/v9.9.9", "0.0.0-dev+" + pin, pin)
+    (upstream / "new-head.txt").write_text("new source head must not inherit the old release label\n")
+    required("go-linker-head-add", ["git", "-C", upstream, "add", "new-head.txt"])
+    required("go-linker-head-commit", ["git", "-C", upstream, "commit", "-qm", "new development source"])
+    newer = required("go-linker-new-pin", ["git", "-C", upstream, "rev-parse", "HEAD"]).stdout.decode().strip()
+    verify_source("go-linker-newer-head", "HEAD", "0.0.0-dev+" + newer, newer)
+
+    # Check exact tag normalization without invoking another compiler. These
+    # nonnumeric names are valid refs, not a numeric v prefix to remove.
+    for tag in ("version-1", "v", "releases/preview"):
+        result = command("go-linker-tag-" + tag.replace("/", "-"),
+                         ["bash", "-c", 'source "$1"; _isb_go_ldflags_resolve "$2" "$3" "$4"', "_",
+                          root / "src/install_source.sh", "refs/tags/" + tag, pin,
+                          "-X=main.version=${version}"])
+        check("Go linker preserves exact nonnumeric tag " + tag,
+              result.returncode == 0 and result.stdout.decode().strip() == "-X=main.version=" + tag)
+
+    expanded = command("go-linker-expansion-bound",
+                       ["bash", "-c", 'source "$1"; _isb_go_ldflags_resolve HEAD "$2" "$3"', "_",
+                        root / "src/install_source.sh", pin, "-X=main.version=" + "${commit}" * 30])
+    check("Go linker expansion enforces the complete word bound without partial output",
+          expanded.returncode == 4 and expanded.stdout == b"")
+
+    marker = work / "linker-code-must-not-execute"
+    invalid = [
+        ("empty-word", [""]),
+        ("not-array", "-s"),
+        ("null", None),
+        ("too-many", ["-X=main.flag" + str(index) + "=value" for index in range(65)]),
+        ("number", [1]),
+        ("duplicate", ["-s", "-s"]),
+        ("duplicate-symbol", ["-X=main.version=one", "-X=main.version=two"]),
+        ("external-linker", ["-extld=sh"]),
+        ("split-word", ["-X=main.version=two words"]),
+        ("quoted-word", ['-X=main.version="two words"']),
+        ("unknown-placeholder", ["-X=main.version=${VERSION}"]),
+        ("shell-default", ["-X=main.version=${version:-fallback}"]),
+        ("shell-command", ["-X=main.version=$(touch " + str(marker) + ")"]),
+        ("control", ["-X=main.version=bad\n-s"]),
+        ("oversized", ["-X=main.version=" + "x" * 1024]),
+    ]
+    for label, flags in invalid:
+        path.write_text(json.dumps(settings | {"source_go_ldflags": flags}) + "\n")
+        result = command("go-linker-refuse-" + label,
+                         ["bash", root / "dsr", "--json", "installer", "generate", "nativefamily",
+                          "--output-dir", script.parent.parent])
+        check("Go linker " + label + " is refused before replacement", result.returncode == 4)
+        check("Go linker " + label + " preserves generated bytes and identities",
+              snapshot(script.parent, inodes=True) == generated_snapshot)
+    non_go = settings | {"language": "bash", "source_go_ldflags": []}
+    path.write_text(json.dumps(non_go) + "\n")
+    result = command("go-linker-refuse-non-go",
+                     ["bash", root / "dsr", "--json", "installer", "generate", "nativefamily",
+                      "--output-dir", script.parent.parent])
+    check("empty linker opt-in still requires explicit Go language", result.returncode == 4)
+    path.write_text(json.dumps(settings)[:-1] + ', "source_go_ldflags": ["-w"]}\n')
+    result = command("go-linker-refuse-duplicate-key",
+                     ["bash", root / "dsr", "--json", "installer", "generate", "nativefamily",
+                      "--output-dir", script.parent.parent])
+    check("duplicate Go linker policy keys are rejected", result.returncode == 4)
+    check("invalid linker policy never executes shell text", not marker.exists())
+
+    # Public source API refusal precedes source checkout and compiler execution.
+    direct = work / "go-linker-direct-refusal"
+    result = command("go-linker-direct-refusal",
+                     ["bash", "-c", 'source "$1"; install_source_build example/go-linker-family HEAD go nativefamily "$2" --allow-build --go-ldflag "$3"', "_",
+                      root / "src/install_source.sh", direct, "-X=main.version=${unknown}"], selected_env=native_env)
+    check("direct source API rejects unresolved/unsupported linker tokens before acquisition",
+          result.returncode == 4 and not direct.exists())
+    path.write_text(json.dumps(settings) + "\n")
+
+
 def cargo_feature_families():
     # Required-feature targets are genuine Cargo binaries in two workspace
     # packages. The real public generator, pinned checkout, compiler, family
@@ -862,6 +1024,11 @@ else: raise SystemExit(22)
     check("compiler provisioning leaves the genuine original compiler bytes unchanged",
           original_tools == {name: digest(runtime_bin / name) for name in original_tools})
 
+
+if go_ldflags_only:
+    go_linker_families()
+    print(f"Generated Go linker families: {passed} passed, {failed} failed", flush=True)
+    sys.exit(1 if failed else 0)
 
 if source_families_only:
     source_language_families()

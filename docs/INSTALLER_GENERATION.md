@@ -1196,6 +1196,68 @@ retain it in their source-build result. Generated installers have no end-user
 tag override. Direct Bash callers of `install_source_build` may supply repeated
 literal `--go-tag NAME` arguments under the same validation rules.
 
+### Go source version stamping
+
+Declare linker settings explicitly when Go executables expose their version and
+commit through string variables. The selection applies to generated Bash and
+Windows source installers and to every executable in the selected family:
+
+```yaml
+language: go
+binary_name: app
+workspace_binaries: [app, helper]
+source_go_ldflags:
+  - -s
+  - -w
+  - '-X=example.com/project/internal/version.Version=${version}'
+  - '-X=example.com/project/internal/version.Commit=${commit}'
+  - '-X=example.com/project/internal/version.Channel=source'
+```
+
+`source_go_ldflags` is an optional array of at most 64 linker words. Each
+requested and resolved word is at most 1024 ASCII characters. Supported words
+are `-s`, `-w` and `-X=package.Variable=value`. Repeated switches or assignments
+to the same variable are rejected. Variables use a literal Go package path and
+identifier; values may contain letters, digits and `._+:/@%=-`, or be empty.
+Whitespace, quoting, control characters, shell expressions, unknown placeholders
+and other linker switches are refused. Invalid policy cannot replace an existing
+generated installer. Even an empty list requires explicit `language: go`.
+
+Placeholders are resolved after source checkout is pinned and verified:
+
+| Placeholder | Selected value |
+| --- | --- |
+| `${commit}` | Complete observed source commit SHA |
+| `${version}` with an exact `refs/tags/...` selection | That tag, removing a leading `v` only when followed by a digit |
+| `${version}` with `HEAD`, a branch, or a full SHA selection | `0.0.0-dev+<complete observed source commit SHA>` |
+
+An explicit version fallback builds its requested tag. A stale-release source
+upgrade builds the pinned newer commit and receives a development version; it
+cannot inherit an earlier release's label or a caller's `VERSION` variable.
+Nonnumeric tags such as `version-1` keep their exact spelling.
+
+Resolved words become one literal `go build -ldflags` value. They compose with
+`source_go_tags`, source subdirectories and committed Go workspaces. Ambient
+`GOFLAGS` cannot override them. The recipe does not evaluate or infer settings
+from an arbitrary native `build_cmd`.
+
+Go's `-X` applies to string variables that are uninitialized or initialized with
+constant string expressions. Choose the actual package and variable names;
+selection receipts do not independently prove that an arbitrary symbol exists
+or reports its value. Source receipts include `go_ldflags` and
+`go_resolved_ldflags` when a nonempty selection was requested. Generated Bash
+installers check both fields against the selected source identity before
+installing. Source installs retain `signed_release:false`.
+
+Generated installers have no end-user linker override. Direct Bash
+`install_source_build` callers can pass repeated `--go-ldflag TOKEN` arguments
+under the same validation rules. Focused genuine compiler regressions are:
+
+```bash
+bash scripts/tests/test_generated_workspace_installer.sh --go-ldflags-only
+bash scripts/tests/test_install_source_windows.sh --go-ldflags-only
+```
+
 ### Rust source features
 
 Use the repository recipe to select Cargo features for both generated Bash and
