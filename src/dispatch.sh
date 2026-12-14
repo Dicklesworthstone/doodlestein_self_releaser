@@ -175,7 +175,7 @@ _dp_result() {
 # A known failure before any HTTP invocation is safe to retry normally. Keep
 # it distinct from a missing receipt after the transport may have run.
 _dp_blocked_result() {
-    _dp_result "$1" "$2" blocked "$3" 0 '' || {
+    _dp_result "$1" "$2" blocked "$3" "${4:-0}" '' || {
         (( $3 == 5 )) && return 5
         return 1
     }
@@ -186,26 +186,31 @@ _dp_blocked_result() {
 # timeout, 5xx or unrecognized acknowledgement may follow a completed POST.
 _dp_deliver() (
     set -o pipefail
-    local repo="$1" event="$2" body="$3" guard="${4:-}" work attempt=0 rc=0 http=''
+    # A persistent caller supplies the number of POSTs already made in this
+    # invocation. Yield each rate-limit receipt to it before sleeping so it
+    # can checkpoint the deadline and re-arm intent for the next attempt.
+    local repo="$1" event="$2" body="$3" guard="${4:-}" work attempt="${5:-0}" rc=0 http=''
     local outcome=uncertain code=8 delay retry_after remaining reset now retry_at=null stopped=0
     [[ -z "$guard" ]] || declare -F "$guard" >/dev/null || {
-        _dp_blocked_result "$repo" "$event" 3; return $?;
+        _dp_blocked_result "$repo" "$event" 3 "$attempt"; return $?;
     }
-    dispatch_check_auth || {
+    # Preflight once per invocation. _dp_http also resolves credentials
+    # immediately before every POST, including an in-process retry.
+    ((attempt > 0)) || dispatch_check_auth || {
         rc=$?
-        _dp_blocked_result "$repo" "$event" "$rc"; return $?
+        _dp_blocked_result "$repo" "$event" "$rc" "$attempt"; return $?
     }
     command -v curl >/dev/null || {
         _dp_log_error 'curl is required'
-        _dp_blocked_result "$repo" "$event" 3; return $?
+        _dp_blocked_result "$repo" "$event" 3 "$attempt"; return $?
     }
     work=$(mktemp -d "${TMPDIR:-/tmp}/dsr-dispatch.XXXXXXXX") || {
-        _dp_blocked_result "$repo" "$event" 1; return $?;
+        _dp_blocked_result "$repo" "$event" 1 "$attempt"; return $?;
     }
     trap 'rm -rf -- "$work"' EXIT
     trap 'exit 5' HUP INT TERM
     printf '%s' "$body" > "$work/body" || {
-        _dp_blocked_result "$repo" "$event" 1; return $?;
+        _dp_blocked_result "$repo" "$event" 1 "$attempt"; return $?;
     }
     while (( attempt < ${DISPATCH_MAX_RETRIES:-3} )); do
         rc=0; http=''
@@ -274,6 +279,7 @@ _dp_deliver() (
                     (( delay >= 60 )) || delay=60
                 fi
                 retry_at=$((now + delay))
+                (( $# < 5 )) || break
                 (( attempt < ${DISPATCH_MAX_RETRIES:-3} )) || break
                 (( delay <= ${DISPATCH_MAX_WAIT:-120} )) || break
                 sleep "$delay" || return 5
@@ -596,7 +602,7 @@ _dp_release_outbox() (
     umask 077
     local plan="$1" root="$2" retry_uncertain="$3" inspect="$4" guard="${5:-}" identity key session file
     local require_existing="${6:-false}"
-    local work='' state next oldhash current i indices repo body event receipt outcome rc=0 retry_at now result stopped
+    local work='' state next oldhash current i indices repo body event receipt outcome rc=0 retry_at now result stopped attempts
     [[ "$require_existing" == true || "$require_existing" == false ]] || return 4
     [[ -z "$guard" ]] || declare -F "$guard" >/dev/null || return 3
     identity=$(_dp_outbox_identity "$plan") || return $?
@@ -673,34 +679,56 @@ _dp_release_outbox() (
             .deliveries[$i].history += [{sequence:((.deliveries[$i].history|length)+1),
                 request_sha256:.plan.requests[$i].request_sha256,
                 resend_uncertain:($previous=="sending" or $previous=="uncertain"),outcome:"sending",receipt:null}]' <<< "$state") || return 1
-        oldhash=$(_dp_state_write "$file" "$next" "$oldhash" "$work" "$plan") || return $?
-        state="$next"
-        # Persist intent BEFORE crossing the POST boundary. Any interruption
-        # after this point leaves a sending/uncertain state, not pending work.
-        result=0
-        receipt=$(_dp_deliver "$repo" "$event" "$body" "$guard") || result=$?
-        stopped=0
-        # A worker can be signalled before it emits any receipt. Its saved
-        # sending intent remains authoritative: the POST outcome is unknown,
-        # and no subsequent destination may be started in this invocation.
-        if ((result == 5)) || _dp_transport_stopped "$result"; then stopped="$result"; fi
-        if ! jq -e -s --arg repo "$repo" --arg event "$event" --argjson rc "$result" '
-                length==1 and (.[0]|type=="object" and .repo==$repo and .event_type==$event and
-                .exit_code==$rc and (.attempts|type=="number" and .>=0) and
-                ((.outcome=="accepted" and $rc==0 and .http_status=="204") or
-                 (.outcome!="accepted" and $rc!=0)))' <<< "$receipt" >/dev/null 2>&1; then
-            if ((stopped != 0)); then
-                receipt=$(_dp_result "$repo" "$event" uncertain 5 1 '' null "$stopped") || return 1
-            else
-                receipt=$(_dp_result "$repo" "$event" uncertain 8 1 '') || return 1
+        attempts=0
+        while :; do
+            # Publish a sending intent before every POST. After a rate limit
+            # reuse this invocation's history slot and cumulative attempt count.
+            oldhash=$(_dp_state_write "$file" "$next" "$oldhash" "$work" "$plan") || return $?
+            state="$next"
+            result=0
+            receipt=$(_dp_deliver "$repo" "$event" "$body" "$guard" "$attempts") || result=$?
+            stopped=0
+            # A worker can be signalled before it emits any receipt. Its saved
+            # sending intent remains authoritative: the POST outcome is unknown,
+            # and no subsequent destination may be started in this invocation.
+            if ((result == 5)) || _dp_transport_stopped "$result"; then stopped="$result"; fi
+            if ! jq -e -s --arg repo "$repo" --arg event "$event" --argjson rc "$result" \
+                    --argjson prior "$attempts" '
+                    length==1 and (.[0]|type=="object" and .repo==$repo and .event_type==$event and
+                    .exit_code==$rc and .attempts==($prior + (if .outcome=="blocked" then 0 else 1 end)) and
+                    ((.outcome=="accepted" and $rc==0 and .http_status=="204") or
+                     (.outcome!="accepted" and $rc!=0)))' <<< "$receipt" >/dev/null 2>&1; then
+                if ((stopped != 0)); then
+                    receipt=$(_dp_result "$repo" "$event" uncertain 5 "$((attempts+1))" '' null "$stopped") || return 1
+                else
+                    receipt=$(_dp_result "$repo" "$event" uncertain 8 "$((attempts+1))" '') || return 1
+                fi
             fi
-        fi
-        next=$(jq -Sc --argjson i "$i" --argjson receipt "$receipt" \
-            '.deliveries[$i].history[-1] += {outcome:$receipt.outcome,receipt:$receipt}' <<< "$state") || return 1
-        oldhash=$(_dp_state_write "$file" "$next" "$oldhash" "$work" "$plan") || return $?
-        state="$next"
-        if ((stopped != 0)); then rc=5; break; fi
-        if [[ "$(jq -r '.outcome' <<< "$receipt")" == blocked ]]; then rc="$result"; break; fi
+            next=$(jq -Sc --argjson i "$i" --argjson receipt "$receipt" \
+                '.deliveries[$i].history[-1] += {outcome:$receipt.outcome,receipt:$receipt}' <<< "$state") || return 1
+            oldhash=$(_dp_state_write "$file" "$next" "$oldhash" "$work" "$plan") || return $?
+            state="$next"
+            if ((stopped != 0)); then rc=5; break 2; fi
+            outcome=$(jq -r '.outcome' <<< "$receipt") || return 1
+            if [[ "$outcome" == blocked ]]; then rc="$result"; break 2; fi
+            [[ "$outcome" == rate_limited ]] || break
+            attempts=$((attempts + 1))
+            (( attempts < ${DISPATCH_MAX_RETRIES:-3} )) || break
+            # Keep the definitive rejection on disk for the entire wait.
+            # Cancellation, a crash or a failed intent write must not turn
+            # it into an uncertain POST that can bypass Retry-After.
+            retry_at=$(jq -r '.retry_not_before // "unknown"' <<< "$receipt") || return 1
+            [[ "$retry_at" != unknown ]] || break
+            now=$(date +%s) || return 1
+            (( retry_at - now <= ${DISPATCH_MAX_WAIT:-120} )) || break
+            if (( retry_at > now )); then
+                sleep "$((retry_at - now))" || { rc=5; break 2; }
+                now=$(date +%s) || return 1
+                (( now >= retry_at )) || break
+            fi
+            next=$(jq -Sc --argjson i "$i" \
+                '.deliveries[$i].history[-1] += {outcome:"sending",receipt:null}' <<< "$state") || return 1
+        done
     done 3<<< "$indices" </dev/null
     current=$(_dp_state_hash "$file") || return $?
     [[ "$current" == "$oldhash" ]] || return 2

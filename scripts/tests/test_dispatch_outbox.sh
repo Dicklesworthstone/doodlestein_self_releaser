@@ -5,9 +5,9 @@ set -uo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 MODULE="${DISPATCH_TEST_MODULE:-$ROOT/src/dispatch.sh}"
 TEST_MODE="${1:-}"
-[[ $# -eq 0 || ( $# -eq 1 && ( "$TEST_MODE" == --interruption-only ||
+[[ $# -eq 0 || ( $# -eq 1 && ( "$TEST_MODE" == --interruption-only || "$TEST_MODE" == --backoff-only ||
     "$TEST_MODE" == --credential-interruption-only ) ) ]] || {
-    printf 'Usage: %s [--interruption-only|--credential-interruption-only]\n' "$0" >&2
+    printf 'Usage: %s [--interruption-only|--credential-interruption-only|--backoff-only]\n' "$0" >&2
     exit 4
 }
 WORK=$(mktemp -d)
@@ -43,6 +43,13 @@ if [[ "$repo" == owner/b ]]; then
         cooldown) code=429; extra=$'Retry-After: 86400\r\n' ;;
         unknown-cooldown) code=429; extra=$'Retry-After: Wed, 21 Oct 2030 07:28:00 GMT\r\n' ;;
         elapsed) code=429; extra=$'Retry-After: 0\r\n' ;;
+        backoff)
+            if [[ -f "$DP_CASE/first-request" ]]; then
+                cp "$DSR_STATE_DIR"/dispatch/*/state.json "$DP_CASE/retry-intent.json" || exit 1
+            else
+                cp "$body" "$DP_CASE/first-request" || exit 1
+                code=429; extra=$'Retry-After: 30\r\n'
+            fi ;;
         stall) sleep 4 ;;
     esac
 fi
@@ -119,6 +126,74 @@ stdin_six_release() {
             false false stdin_consuming_guard
     fi
 }
+
+# Control only the retry clock. The persisted state must describe the server's
+# rejection even if the process dies without returning from the wait.
+backoff_release() (
+    local action="$1"; shift
+    export DISPATCH_MAX_WAIT=60 DP_MODE=backoff
+    date() {
+        if [[ "$*" == +%s ]]; then cat "$CASE/now"; else command date "$@"; fi
+    }
+    sleep() {
+        [[ "$1" == 30 ]] || return 1
+        cp "$DSR_STATE_DIR"/dispatch/*/state.json "$CASE/wait.json" || return 1
+        case "$action" in
+            interrupt) return 130 ;;
+            crash) kill -KILL "$BASHPID" ;;
+            advance) printf '1700000030\n' > "$CASE/now" ;;
+            *) return 1 ;;
+        esac
+    }
+    release --repos owner/a,owner/b,owner/c "$@"
+)
+if [[ -z "$TEST_MODE" || "$TEST_MODE" == --backoff-only ]]; then
+    for stop in interrupt crash; do
+        new_case "backoff-$stop"
+        printf '1700000000\n' > "$CASE/now"
+        capture backoff_release "$stop"
+        if [[ "$stop" == interrupt ]]; then
+            check 'interrupted rate-limit wait stops fan-out' test "$status" -eq 5
+        else
+            check 'killed rate-limit waiter cannot report success' test "$status" -ne 0
+        fi
+        STATE=$(state_path)
+        check "$stop retains exactly the state committed before waiting" cmp -s "$STATE" "$CASE/wait.json"
+        check "$stop preserves a known rejection, its deadline and pending peer" jq -e '
+            [.deliveries[].history[-1].outcome]==["accepted","rate_limited",null] and
+            (.deliveries[1].history[-1].receipt | .attempts==1 and .http_status=="429" and
+                .retry_not_before==1700000030 and .exit_code==8)' "$STATE"
+        check "$stop reaches no later receiver" test "$(count)" -eq 2
+        capture backoff_release inspect --status
+        check "$stop remains inspectable without uncertain delivery" test "$status" -eq 1
+        capture backoff_release resume --retry-uncertain
+        check "$stop explicit uncertainty consent cannot bypass a cooldown" test "$status,$(count)" = 1,3
+        check "$stop resumes just the pending peer" jq -es '
+            map(.destination)==["owner/a","owner/b","owner/c"]' "$CASE/calls.jsonl"
+        printf '1700000030\n' > "$CASE/now"
+        capture backoff_release resume
+        check "$stop recovers on deadline with ordinary authorization" test "$status,$(count)" = 0,4
+        check "$stop retries identical bytes" cmp -s "$CASE/first-request" "$CASE/owner_b.json"
+        check "$stop retains evidence from both invocations" jq -e '
+            .deliveries[1].history | map(.outcome)==["rate_limited","accepted"] and
+            all(.[]; .resend_uncertain==false)' "$STATE"
+    done
+    new_case backoff-success
+    printf '1700000000\n' > "$CASE/now"
+    capture backoff_release advance
+    check 'in-process retry completes the fan-out' test "$status,$(count)" = 0,4
+    check 'cooldown is on disk before a successful wait' jq -e '
+        .deliveries[1].history[-1].outcome=="rate_limited"' "$CASE/wait.json"
+    check 'the next transport sees a fresh sending intent' jq -e '
+        .deliveries[1].history[-1] | .outcome=="sending" and .receipt==null' "$CASE/retry-intent.json"
+    check 'in-process retry counts both POSTs in one invocation' jq -e '
+        .results[1] | .outcome=="accepted" and .invocations==1 and .receipt.attempts==2' "$CASE/out"
+fi
+if [[ "$TEST_MODE" == --backoff-only ]]; then
+    printf '\nDispatch backoff checks: %d; failures: %d\n' "$checks" "$failures"
+    [[ "$failures" -eq 0 ]]
+    exit $?
+fi
 
 # Credential cancellation is known-unsent, including after the durable sending
 # intent. It stops later targets without turning ordinary recovery into an
