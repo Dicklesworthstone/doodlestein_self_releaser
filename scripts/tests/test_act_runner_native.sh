@@ -200,7 +200,8 @@ test_strict_bun_source_inputs() {
 import copy, hashlib, json, os, pathlib, shlex, shutil, signal, subprocess, sys, tarfile, tempfile
 
 root = pathlib.Path(sys.argv[1])
-generated = sys.argv[2] == 'generated'
+workspace_mode = sys.argv[2] == 'workspace'
+generated = sys.argv[2] in ('generated', 'workspace')
 work = pathlib.Path(tempfile.mkdtemp(prefix='dsr-bun-inputs-', dir=os.environ.get('DSR_TEST_BUN_ROOT', '/var/tmp')))
 print('Retained strict Bun source evidence: ' + str(work), flush=True)
 environment = {key: value for key, value in os.environ.items()
@@ -263,15 +264,21 @@ write(source / 'runtime.dat', 'a pinned direct runtime selector, not an executab
 write(sibling / 'entry.ts', 'console.log("sibling-reviewed");\n')
 sibling_sha = commit(sibling)
 if generated:
-    project = source / 'commands'
+    project = source / ('suite/packages/cli' if workspace_mode else 'commands')
+    dependency_root = source / 'suite' if workspace_mode else project
+    library = dependency_root / 'packages/sample' if workspace_mode else project / 'sample'
     write(project / 'package.json', json.dumps({'name':'tools','private':True,
-          'bin':{'tool':'primary.ts','worker':'worker.ts'}, 'dependencies':{'sample':'file:./sample'}}))
-    write(project / 'sample/package.json', '{"name":"sample","version":"1.0.0","main":"index.js"}')
-    write(project / 'sample/index.js', 'export default "locked-library";')
+          'bin':{'tool':'primary.ts','worker':'worker.ts'},
+          'dependencies':{'sample':'workspace:*' if workspace_mode else 'file:./sample'}}))
+    write(library / 'package.json', '{"name":"sample","version":"1.0.0","main":"index.js"}')
+    write(library / 'index.js', 'export default "locked-library";')
+    if workspace_mode:
+        write(dependency_root / 'package.json', json.dumps({'name':'native-workspace','private':True,
+              'workspaces':['packages/*'], 'scripts':{'preinstall':'exit 79'}}))
     write(project / 'primary.ts', 'import s from "sample"; console.log(s);')
     write(project / 'worker.ts', 'console.log("pinned-worker");')
     write(project / '.dsr-bun-bin/tool', 'operator file')
-    subprocess.run(['bun','install','--lockfile-only','--ignore-scripts'], cwd=project,
+    subprocess.run(['bun','install','--lockfile-only','--ignore-scripts'], cwd=dependency_root,
                    env=environment, check=True, capture_output=True, timeout=30)
 sha = commit(source)
 git(source, 'tag', 'v1.0.0')
@@ -292,7 +299,7 @@ recipe = dict(tool_name='inputs', repo='fixture/inputs', language='typescript', 
               include_extra_files=False, flat_archive=True)
 if generated:
     del recipe['build_cmd']
-    recipe.update(source_subdir='commands',workspace_binaries=['tool','worker'])
+    recipe.update(source_subdir=project.relative_to(source).as_posix(),workspace_binaries=['tool','worker'])
 write(recipe_path, json.dumps(recipe))
 build_root = work / 'stages'
 if generated and os.environ.get('DSR_TEST_DISK_ROOT'):
@@ -380,6 +387,25 @@ if generated:
     check('the release commit selects the primary before checkout',
           pinned_plan.returncode == 0 and '"./primary.ts"' in pinned_plan.stdout)
     git(source, 'checkout', '--detach', sha)
+    if workspace_mode:
+        check('the pinned enclosing workspace is installed before entering its selected member',
+              pinned_plan.returncode == 0 and
+              'cd "./suite" && bun install --frozen-lockfile --ignore-scripts && cd "./packages/cli"' in pinned_plan.stdout and
+              not (project / 'bun.lock').exists() and not (project / 'bun.lockb').exists())
+        write(config / 'config.yaml', 'schema_version: "1.0.0"\n')
+        preview_environment = dict(environment, DSR_CONFIG_DIR=str(config),
+            DSR_CONFIG_FILE=str(config / 'config.yaml'), DSR_REPOS_FILE=str(config / 'repos.yaml'),
+            DSR_HOSTS_FILE=str(config / 'hosts.yaml'), DSR_STATE_DIR=str(work / 'preview-state'),
+            DSR_CACHE_DIR=str(work / 'preview-cache'), ACT_REPOS_DIR=str(config / 'repos.d'))
+        preview = subprocess.run(['bash', str(root / 'dsr'), '--json', '--dry-run', 'build', 'inputs',
+                                  '--version', '1.0.0', '--no-sync'], env=preview_environment,
+                                 capture_output=True, text=True, timeout=45)
+        write(work / 'observations' / 'public-build.stdout', preview.stdout)
+        write(work / 'observations' / 'public-build.stderr', preview.stderr)
+        preview_row = parsed(preview)
+        check('public build preview accepts the pinned workspace at the release checkout',
+              preview.returncode == 0 and preview_row.get('exit_code') == 0 and
+              preview_row.get('details', {}).get('mode') == 'dry_run' and git(source, 'rev-parse', 'HEAD') == sha)
     result = run('native')
     row = parsed(result)
     git(source, 'checkout', '--detach', later)
@@ -406,7 +432,8 @@ if generated:
         write(receipt,json.dumps(row))
         check('receipt replay resolves the original manifest after HEAD changed', run('reuse',str(receipt)).returncode == 0)
     check('generated dependency install preserves the tagged checkout and user outputs',
-          not (project / 'node_modules').exists() and (project / '.dsr-bun-bin/tool').read_text() == 'operator file')
+          not (project / 'node_modules').exists() and not (dependency_root / 'node_modules').exists() and
+          (project / '.dsr-bun-bin/tool').read_text() == 'operator file')
     recipe['workspace_binaries_by_target'] = {'windows/amd64':['tool']}
     recipe['targets'].append('windows/amd64')
     write(recipe_path,json.dumps(recipe))
@@ -436,6 +463,85 @@ if generated:
     check('ordinary build also stages the selected singleton', ordinary.returncode == 0 and ordinary_row.get('status') == 'success')
     if ordinary.returncode:
         print(ordinary.stderr, file=sys.stderr)
+    if workspace_mode:
+        # Planner controls use new immutable commits; none modifies the
+        # original tag, retained snapshot, or successful build receipts.
+        package_path = dependency_root / 'package.json'
+        workspace = json.loads(package_path.read_text())
+        selected_package = json.loads((project / 'package.json').read_text())
+        for label, declaration, accepted in (
+                ('literal member', ['packages/cli', 'packages/sample'], True),
+                ('object workspace declaration', {'packages':['packages/*']}, True),
+                ('recursive segments', ['**/packages/*'], True),
+                ('a recursive glob includes its package parent', ['packages/cli/**', 'packages/sample'], True),
+                ('single-character segment match', ['packages/cl?', 'packages/sample'], True),
+                ('single star cannot cross directory boundaries', ['*'], False),
+                ('unrelated ancestor lock', ['apps/*'], False),
+                ('excluded member', ['packages/*', '!packages/cli'], False),
+                ('exclusion order is independent', ['!packages/cli', 'packages/*'], False),
+                ('recursive exclusion includes its root', ['packages/*', '!packages/cli/**'], False),
+                ('explicit member survives exclusions', ['packages/*', '!packages/**', 'packages/cli'], True),
+                ('external workspace is refused', ['packages/*', '../external'], False),
+                ('extended patterns require a reviewed recipe', ['packages/{cli,sample}'], False),
+                ('missing workspace declaration', None, False),
+                ('malformed workspace declaration', {'packages':False}, False)):
+            changed = dict(workspace, workspaces=declaration)
+            write(package_path, json.dumps(changed))
+            sha = commit(source)
+            planned = run('command')
+            check(label, planned.returncode == (0 if accepted else 4))
+        write(package_path, json.dumps(dict(workspace, workspaces=['elsewhere/*'])))
+        write(project / 'package.json', json.dumps(dict(selected_package, dependencies={})))
+        sha = commit(source)
+        independent = run('command')
+        check('an independent dependency-free package does not adopt an unrelated ancestor lock',
+              independent.returncode == 0 and 'bun install' not in independent.stdout)
+        write(package_path, json.dumps(dict(workspace, dependencies={'sample':'workspace:*'})))
+        sha = commit(source)
+        hoisted = run('command')
+        check('a declared workspace member inherits its committed root dependency install',
+              hoisted.returncode == 0 and 'bun install --frozen-lockfile' in hoisted.stdout)
+
+        # A repeated-star manifest must not trap release planning in regex
+        # backtracking. The child owns a process group so a failing baseline
+        # is stopped completely at the fixed five-second observation bound.
+        long_project = dependency_root / 'packages' / ('a' * 80)
+        write(long_project / 'package.json', json.dumps(dict(selected_package, name='bounded-pattern')))
+        write(long_project / 'worker.ts', 'console.log("bounded-pattern");')
+        write(package_path, json.dumps(dict(workspace, workspaces=['packages/' + '*a' * 32 + 'b'])))
+        recipe['source_subdir'] = long_project.relative_to(source).as_posix()
+        write(recipe_path, json.dumps(recipe))
+        sha = commit(source)
+        process = subprocess.Popen(['bash', '-c', driver, '_', str(root), str(work), sha, platform, 'command', ''],
+                                   env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   text=True, start_new_session=True)
+        try:
+            pattern_stdout, pattern_stderr = process.communicate(timeout=5)
+            pattern_status = process.returncode
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            pattern_stdout, pattern_stderr = process.communicate()
+            pattern_status = 124
+        write(work / 'observations' / 'bounded-pattern.stdout', pattern_stdout)
+        write(work / 'observations' / 'bounded-pattern.stderr', pattern_stderr)
+        check('pathological wildcard planning refuses within five seconds', pattern_status == 4)
+        recipe['source_subdir'] = project.relative_to(source).as_posix()
+        write(recipe_path, json.dumps(recipe))
+        write(package_path, json.dumps(workspace))
+        write(project / 'package.json', json.dumps(dict(selected_package, name='')))
+        sha = commit(source)
+        check('Bun ignores unnamed packages, so they cannot acquire workspace authority', run('command').returncode == 4)
+        write(project / 'package.json', json.dumps(selected_package))
+        lock = next(path for path in (dependency_root / 'bun.lock', dependency_root / 'bun.lockb') if path.is_file())
+        retained_lock = dependency_root / ('retained-' + lock.name)
+        lock.rename(retained_lock)
+        sha = commit(source)
+        check('a dependency-bearing member requires the committed enclosing lock', run('command').returncode == 4)
+        lock.symlink_to(retained_lock.name)
+        sha = commit(source)
+        linked = run('command')
+        check('a linked nearest lock cannot authorize installation', linked.returncode == 4 and
+              'committed regular file' in linked.stderr)
     print('Generated native Bun checks: %d passed, %d failed' % (checks - failures, failures), flush=True)
     sys.exit(1 if failures else 0)
 
@@ -642,6 +748,9 @@ if [[ "$#" -gt 0 ]]; then
         exit $?
     elif [[ "$1" == --generated-bun-only ]]; then
         test_strict_bun_source_inputs generated
+        exit $?
+    elif [[ "$1" == --generated-bun-workspaces-only ]]; then
+        test_strict_bun_source_inputs workspace
         exit $?
     fi
 fi

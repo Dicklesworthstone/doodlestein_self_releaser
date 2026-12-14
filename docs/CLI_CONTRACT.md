@@ -2038,6 +2038,19 @@ its pinned archive and manifest before the build command runs. Missing or
 changed sibling inputs refuse compilation, and the final source check still
 requires the original snapshots to be unchanged before publication.
 
+Generated native Bun and TypeScript recipes also support a selected package
+whose lockfile belongs to an enclosing committed workspace. DSR admits the
+nearest locked ancestor only when its `workspaces` array or
+`workspaces.packages` includes the named selected package. Literal paths,
+segment `*` and `?`, recursive `**`, and `!` exclusions are supported; explicit
+literal membership takes precedence over glob exclusions. Unsupported patterns,
+unsafe or malformed relevant manifests, and missing workspace membership refuse
+generation with guidance to provide an explicit `build_cmd`. The command runs
+`bun install --frozen-lockfile --ignore-scripts` at the admitted root, then builds
+the selected package's complete executable family in the private source stage.
+All selection metadata comes from the release commit; current working-tree
+changes cannot alter the generated release recipe.
+
 Strict native Bun and TypeScript commands retain their recognized direct source
 selectors: the entrypoint, `--tsconfig-override`, `--asset`, and
 `--compile-executable-path`. Each must name a literal relative file in the pinned
@@ -3191,6 +3204,18 @@ retain its tracked-source fingerprint, and pass PE checks before any installed
 executable changes. Expected output hashes remain bound through the existing
 journaled family installation and recovery path. Failed builds retain private
 diagnostics and leave installed executables untouched.
+
+Explicit `source_go_ldflags` selects literal `-s`, `-w`, and
+`-X=package.Variable=value` linker words for every Go source executable.
+`${commit}` resolves to the full pinned commit; `${version}` resolves to an
+explicit tag (with a numeric leading `v` removed), or
+`0.0.0-dev+<full commit>` for branch, HEAD, and commit selections. Validation
+rejects unsupported switches, quoting, whitespace, duplicate assignments,
+unknown placeholders, more than 64 words, or requested/resolved words longer
+than 1024 ASCII characters. Nonempty selections add `go_ldflags` and
+`go_resolved_ldflags` to the unsigned source receipt. The same policy applies
+to generated Bash and PowerShell installers; see
+[Go source version stamping](INSTALLER_GENERATION.md#go-source-version-stamping).
 
 Tracked file links such as `CLAUDE.md -> AGENTS.md` may select an exact-case
 regular tracked file in the same repository. Private checkouts disable OS

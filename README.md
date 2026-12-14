@@ -1065,9 +1065,14 @@ Native release builds resolve those entries at the release commit and use
 the selected Bun runtime target. A committed project `bun.lock` or
 `bun.lockb` enables a frozen dependency install with lifecycle scripts
 disabled inside the private source stage. Dependency-bearing projects need
-a lockfile. Use an explicit `build_cmd` for custom preparation or an
-enclosing workspace's lockfile. On Windows, generated builds that install
-dependencies require a strict release source stage.
+a lockfile. A package inside a committed Bun workspace can use its nearest
+enclosing workspace's root lockfile: DSR verifies the named package belongs to
+that workspace, installs frozen dependencies at the root, then compiles the
+selected package's executable family. Both array-style `workspaces` and
+`workspaces.packages` are supported, with literal paths, `*`, `**`, `?` and
+`!` exclusions. More complex patterns or custom preparation require an explicit
+`build_cmd`. On Windows, generated builds that install dependencies require a
+strict release source stage.
 
 Native Go builds can omit `build_cmd`. For one binary, DSR builds the module
 root by default. Set `source_subdir` to select a module inside the repository,

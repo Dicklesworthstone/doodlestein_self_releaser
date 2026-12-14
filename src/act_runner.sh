@@ -11041,7 +11041,7 @@ _act_generated_bun_command() {
     checkout=$(act_get_local_path "$tool") || return 4
     binaries=$(_act_workspace_binaries_for_target "$config" "$platform" diagnostic-native "$triple") || return 4
     python3 -I - "$checkout" "$sha" "$platform" "$tool" "$directory" "$binaries" "$triple" 3<<< "$document" <<'PY'
-import json, os, re, subprocess, sys
+import functools, json, os, re, subprocess, sys
 
 try:
     checkout, revision, platform, tool, output, names, triple = sys.argv[1:]
@@ -11085,16 +11085,112 @@ try:
     package = json.loads(git('cat-file','blob',manifest)) if manifest else {}
     if not isinstance(package,dict):
         raise ValueError('invalid package.json')
+    def workspace_member(member, declaration):
+        if (len(member.split('/')) > 128 or
+                any(part.lower() in ('.git', 'node_modules') for part in member.split('/'))):
+            raise ValueError('an enclosing Bun workspace requires a bounded source path outside dependency directories')
+        if not isinstance(package.get('name'), str) or not package['name'].strip() or declaration is None:
+            return False
+        if isinstance(declaration, dict):
+            declaration = declaration.get('packages')
+        if (not isinstance(declaration, list) or
+                any(not isinstance(pattern, str) or not pattern for pattern in declaration)):
+            raise ValueError('an enclosing Bun lock requires a committed workspace declaration')
+        selected = member.split('/')
+        positive, negative, explicit = [], [], set()
+        def segment_matches(pattern, value):
+            index = position = 0
+            star, consumed = -1, 0
+            # Retry only the most recent wildcard. Repeated *literal groups
+            # must not introduce regex backtracking on committed manifests.
+            while position < len(value):
+                if index < len(pattern) and pattern[index] in ('?', value[position]):
+                    index += 1
+                    position += 1
+                elif index < len(pattern) and pattern[index] == '*':
+                    star, consumed = index, position
+                    index += 1
+                elif star >= 0:
+                    consumed += 1
+                    index, position = star + 1, consumed
+                else:
+                    return False
+            while index < len(pattern) and pattern[index] == '*':
+                index += 1
+            return index == len(pattern)
+
+        for raw in declaration:
+            excluded = raw.startswith('!')
+            pattern = raw[1:] if excluded else raw
+            if pattern.startswith('./'):
+                pattern = pattern[2:]
+            pieces = pattern.split('/')
+            # Keep planning independent of a coordinator Bun installation.
+            # Admit this literal glob subset exactly; do not approximate Bun's
+            # brace, character-class, escape or extended-glob syntax.
+            if (len(pattern) > 4096 or len(pieces) > 128 or any(not part or part in ('.', '..', '.git', 'node_modules') or
+                    not re.fullmatch(r'[A-Za-z0-9_@.+ *?-]+', part) for part in pieces)):
+                raise ValueError('generated Bun workspaces support literal paths, *, ** and ?; use build_cmd for other patterns')
+            if not excluded and not any(char in pattern for char in '*?'):
+                explicit.add(pattern)
+            @functools.lru_cache(maxsize=None)
+            def matches(index, position):
+                if index == len(pieces):
+                    return position == len(selected)
+                if pieces[index] == '**':
+                    # Workspace globs also discover the package at dir
+                    # itself for dir/**, in both positive and negative lists.
+                    return matches(index + 1, position) or (position < len(selected) and matches(index, position + 1))
+                return (position < len(selected) and segment_matches(pieces[index], selected[position]) and
+                        matches(index + 1, position + 1))
+
+            (negative if excluded else positive).append(matches(0, 0))
+        # Bun removes negative glob matches regardless of list order, but an
+        # explicitly named workspace remains included. Segment wildcards never
+        # consume a slash, unlike Python fnmatch's treatment of a complete path.
+        return member in explicit or (any(positive) and not any(negative))
+
+    dependency_prefix = prefix
     locked = [name for name in ('bun.lock','bun.lockb') if blob(prefix + name)]
-    if not locked and any(package.get(key) for key in ('dependencies','devDependencies','optionalDependencies','peerDependencies','workspaces')):
-        raise ValueError('dependencies require a committed project bun.lock or bun.lockb; use build_cmd for workspace installs')
+    needs_dependencies = any(package.get(key) for key in (
+        'dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies', 'workspaces'))
+    cursor = prefix.rstrip('/')
+    while not locked and manifest and cursor:
+        cursor = cursor.rpartition('/')[0]
+        candidate_prefix = cursor + '/' if cursor else ''
+        candidate_locks = [name for name in ('bun.lock','bun.lockb') if blob(candidate_prefix + name)]
+        if not candidate_locks:
+            continue
+        candidate_manifest = blob(candidate_prefix + 'package.json')
+        if not candidate_manifest:
+            if needs_dependencies:
+                raise ValueError('an enclosing Bun lock requires a committed package.json')
+            break
+        workspace = json.loads(git('cat-file', 'blob', candidate_manifest))
+        member = prefix[len(candidate_prefix):].rstrip('/')
+        if not isinstance(workspace, dict):
+            raise ValueError('invalid enclosing workspace package.json')
+        if not workspace_member(member, workspace.get('workspaces')):
+            if needs_dependencies:
+                raise ValueError('selected Bun package is not a member of its nearest committed locked workspace')
+            # An independent dependency-free package keeps its existing
+            # standalone build; it never adopts an unrelated ancestor lock.
+            break
+        dependency_prefix, locked = candidate_prefix, candidate_locks
+    if not locked and needs_dependencies:
+        raise ValueError('dependencies require a committed project or enclosing workspace bun.lock or bun.lockb')
     if locked and not manifest:
         raise ValueError('a committed Bun lock requires package.json')
     commands = []
-    if prefix:
-        commands.append('cd "' + prefix[:-1] + '"')
     if locked:
+        if dependency_prefix:
+            commands.append('cd "./' + dependency_prefix[:-1] + '"')
         commands.append('bun install --frozen-lockfile --ignore-scripts')
+        member = prefix[len(dependency_prefix):].rstrip('/')
+        if member:
+            commands.append('cd "./' + member + '"')
+    elif prefix:
+        commands.append('cd "./' + prefix[:-1] + '"')
     targets = {'linux/amd64':'linux-x64','linux/arm64':'linux-arm64','darwin/amd64':'darwin-x64',
                'darwin/arm64':'darwin-arm64','windows/amd64':'windows-x64','windows/arm64':'windows-arm64'}
     if platform not in targets:
