@@ -1774,6 +1774,16 @@ separate purposes: the former holds the original build output and manifest;
 the latter holds downloaded verification evidence. Dry-run repair does not
 create an artifact directory, materialize sidecars, or upload files.
 
+Strict `release verify --fix` and its preview derive missing names from the
+complete paginated inventory of the selected draft. GitHub can truncate the
+asset list embedded in release metadata. An unavailable inventory, unexpected
+asset, conflicting digest, unfinished upload, or upload URL for another
+repository or release blocks repair. Before each upload or local sidecar
+write, DSR compares the full draft inventory with the observed asset IDs
+and any successful upload receipts. It checks the pinned tag commit before
+each upload. If another publisher replaces an asset, even with identical
+bytes, run a fresh verification to inspect the new inventory.
+
 Ordinary `dsr release verify TOOL VERSION --fix` binds repair to the observed
 GitHub release ID and a validated local manifest. It uploads through the shared
 verified upload helper and never clobbers existing assets. It verifies every

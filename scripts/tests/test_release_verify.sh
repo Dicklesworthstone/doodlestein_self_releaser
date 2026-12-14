@@ -208,6 +208,7 @@ seed_strict_verify_fixture() {
     unset STRICT_FIX_FLIP_AFTER_FIRST_POST_UPLOAD_GET
     unset STRICT_FIX_TAG_REBIND_ON_RELEASE_ID_GET
     unset STRICT_FIX_RULESET_CHANGE_ON_ROUND
+    unset STRICT_FIX_INVENTORY_CASE
     unset STRICT_VERIFY_RELEASE_PAGE_ONE_FILE STRICT_VERIFY_RELEASE_PAGE_TWO_FILE
     unset STRICT_VERIFY_RELEASE_LIST_LOG STRICT_VERIFY_RELEASE_ID_LOG
     STRICT_VERIFY_REPO="$TEST_TMPDIR/strict-repo"
@@ -707,6 +708,7 @@ create_strict_verify_fix_mock_gh() {
     _strict_fix_release_json() {
         jq -nc \
             --arg tag_name "$(cat "$STRICT_FIX_TAG_NAME_FILE")" \
+            --arg scenario "${STRICT_FIX_INVENTORY_CASE:-}" \
             --argjson assets "$(cat "$STRICT_FIX_ASSETS_FILE")" \
             --argjson draft "$(cat "$STRICT_FIX_DRAFT_FILE")" '
             {
@@ -715,8 +717,9 @@ create_strict_verify_fix_mock_gh() {
                 upload_url: "https://uploads.github.com/repos/testuser/test-tool/releases/123/assets{?name,label}",
                 html_url: "https://example.invalid/v1.0.0",
                 draft: $draft,
-                assets: $assets
+                assets: (if $scenario == "" then $assets else $assets[:1] end)
             }
+            | if $scenario == "foreign" then .upload_url |= sub("/123/";"/999/") else . end
         '
     }
 
@@ -811,8 +814,9 @@ create_strict_verify_fix_mock_gh() {
                         read -r tag_get_count < "$STRICT_FIX_TAG_GET_COUNT_FILE" || tag_get_count=0
                         tag_get_count=$((tag_get_count + 1))
                         printf '%s\n' "$tag_get_count" > "$STRICT_FIX_TAG_GET_COUNT_FILE"
-                        if [[ "${STRICT_FIX_REMOTE_TAG_MOVE_ON_CALL:-0}" =~ ^[1-9][0-9]*$ && \
-                              $tag_get_count -ge ${STRICT_FIX_REMOTE_TAG_MOVE_ON_CALL} ]]; then
+                        if [[ ( "${STRICT_FIX_REMOTE_TAG_MOVE_ON_CALL:-0}" =~ ^[1-9][0-9]*$ && \
+                              $tag_get_count -ge ${STRICT_FIX_REMOTE_TAG_MOVE_ON_CALL} ) ||
+                              ( "${STRICT_FIX_INVENTORY_CASE:-}" == after-upload && -e "$STRICT_FIX_UPLOAD_OCCURRED_FILE" ) ]]; then
                             tag_sha="4444444444444444444444444444444444444444"
                         fi
                         jq -nc --arg sha "$tag_sha" '{object:{sha:$sha,type:"commit"}}'
@@ -867,6 +871,15 @@ create_strict_verify_fix_mock_gh() {
                         return 0
                         ;;
                     repos/testuser/test-tool/releases/123/assets\?*|repos/testuser/test-tool/releases/123/assets)
+                        if [[ "${STRICT_FIX_INVENTORY_CASE:-}" == drift && -s "$STRICT_VERIFY_ASSET_LIST_LOG" ]]; then
+                            jq '.[0].id += 1000' "$STRICT_FIX_ASSETS_FILE" > "$STRICT_FIX_ASSETS_FILE.next" || return 9
+                            mv "$STRICT_FIX_ASSETS_FILE.next" "$STRICT_FIX_ASSETS_FILE" || return 9
+                        fi
+                        printf 'inventory\n' >> "$STRICT_VERIFY_ASSET_LIST_LOG"
+                        if [[ "${STRICT_FIX_INVENTORY_CASE:-}" == unavailable ]]; then
+                            printf 'null\n'
+                            return 0
+                        fi
                         cat "$STRICT_FIX_ASSETS_FILE"
                         return 0
                         ;;
@@ -2298,6 +2311,61 @@ test_strict_fix_repairs_missing_asset_in_draft() {
     harness_teardown
 }
 
+_verify_strict_truncated_draft() {
+    ((TESTS_RUN++))
+    if [[ "$HAS_YQ" != true ]]; then skip "strict repair needs yq"; return 0; fi
+    harness_setup
+    seed_strict_verify_fixture
+    local scenario="$1" status output expected=1
+    local -a options=()
+    # GitHub only embeds the primary in metadata. The inventory endpoint
+    # also has the checksum, and may expose a conflict invisible in metadata.
+    STRICT_VERIFY_ASSETS=$(jq -c '.[0:2]' <<< "$STRICT_VERIFY_ASSETS")
+    case "$scenario" in
+        extra) STRICT_VERIFY_ASSETS=$(jq -c '. + [.[0] + {id:91,name:"unexpected"}]' <<< "$STRICT_VERIFY_ASSETS") ;;
+        digest) STRICT_VERIFY_ASSETS=$(jq -c '.[1].digest = ("sha256:" + ("0"*64))' <<< "$STRICT_VERIFY_ASSETS") ;;
+        preview) options+=(--dry-run) ;;
+        moved) export STRICT_FIX_REMOTE_TAG_MOVE_ON_CALL=2 ;;
+        valid) expected=0 ;;
+    esac
+    export STRICT_VERIFY_ASSETS STRICT_FIX_INVENTORY_CASE="$scenario"
+    create_strict_verify_fix_mock_gh true
+    PATH="$TEST_TMPDIR/bin:$PATH" exec_run "$DSR_CMD" --json release verify test-tool v1.0.0 --fix "${options[@]}"
+    status=$(exec_status)
+    output=$(exec_stdout)
+    local ok=true
+    [[ "$status" == "$expected" && ! -s "$STRICT_FIX_PATCH_LOG" && -s "$STRICT_VERIFY_ASSET_LIST_LOG" ]] || ok=false
+    if [[ "$scenario" == valid || "$scenario" == preview ]]; then
+        jq -e '.details.repair.uploads == ["test-tool.sbom.spdx.json"]' <<< "$output" >/dev/null || ok=false
+    else
+        jq -e '.details.verification.remote_records_valid == false and .details.repair.uploads == []' \
+            <<< "$output" >/dev/null || ok=false
+    fi
+    if [[ "$scenario" == valid ]]; then
+        [[ "$(cat "$STRICT_FIX_UPLOAD_LOG")" == id-bound-upload:test-tool.sbom.spdx.json ]] || ok=false
+    else
+        [[ ! -s "$STRICT_FIX_UPLOAD_LOG" && ! -e "${STRICT_VERIFY_PRIMARY_PATH}.sha256" ]] || ok=false
+    fi
+    if $ok; then pass "strict draft repair uses the complete inventory ($scenario)"
+    else
+        fail "strict draft inventory $scenario (exit $status, uploads $(cat "$STRICT_FIX_UPLOAD_LOG"))"
+        printf '%s\n' "$output"
+        exec_stderr | tail -10
+    fi
+    unset STRICT_FIX_INVENTORY_CASE
+    remove_strict_verify_mock_gh
+    unset -f _strict_fix_release_json
+    harness_teardown
+}
+test_strict_inventory_preview() { _verify_strict_truncated_draft preview; }
+test_strict_inventory_repair() { _verify_strict_truncated_draft valid; }
+test_strict_inventory_extra() { _verify_strict_truncated_draft extra; }
+test_strict_inventory_digest() { _verify_strict_truncated_draft digest; }
+test_strict_inventory_unavailable() { _verify_strict_truncated_draft unavailable; }
+test_strict_inventory_changed() { _verify_strict_truncated_draft drift; }
+test_strict_inventory_foreign() { _verify_strict_truncated_draft foreign; }
+test_strict_inventory_tag_move() { _verify_strict_truncated_draft moved; }
+
 test_strict_fix_repairs_missing_primary_in_draft() {
     ((TESTS_RUN++))
 
@@ -2561,7 +2629,7 @@ test_strict_fix_rejects_remote_tag_move_after_upload() {
     STRICT_VERIFY_ASSETS=$(jq -c \
         'map(select(.name != "test-tool-linux-amd64"))' \
         <<< "$STRICT_VERIFY_ASSETS")
-    export STRICT_VERIFY_ASSETS STRICT_FIX_REMOTE_TAG_MOVE_ON_CALL=2
+    export STRICT_VERIFY_ASSETS STRICT_FIX_INVENTORY_CASE=after-upload
     create_strict_verify_fix_mock_gh true
 
     PATH="$TEST_TMPDIR/bin:$PATH" exec_run "$DSR_CMD" --json release verify test-tool v1.0.0 --fix
@@ -4324,6 +4392,14 @@ if [[ "${DSR_RELEASE_VERIFY_STRICT_ONLY:-0}" == "1" ]]; then
     test_strict_fix_rejects_stale_ruleset_before_upload
     test_strict_fix_failed_clobber_restores_draft
     test_strict_fix_repairs_missing_asset_in_draft
+    test_strict_inventory_preview
+    test_strict_inventory_repair
+    test_strict_inventory_extra
+    test_strict_inventory_digest
+    test_strict_inventory_unavailable
+    test_strict_inventory_changed
+    test_strict_inventory_foreign
+    test_strict_inventory_tag_move
     test_strict_fix_repairs_missing_primary_in_draft
     test_strict_fix_repairs_missing_addition_from_fallback_manifest_directory
     test_strict_fix_repairs_missing_minisign_and_verifies_served_bytes
@@ -4415,6 +4491,14 @@ test_strict_fix_rejects_local_asset_mutation_before_upload
 test_strict_fix_rejects_stale_ruleset_before_upload
 test_strict_fix_failed_clobber_restores_draft
 test_strict_fix_repairs_missing_asset_in_draft
+test_strict_inventory_preview
+test_strict_inventory_repair
+test_strict_inventory_extra
+test_strict_inventory_digest
+test_strict_inventory_unavailable
+test_strict_inventory_changed
+test_strict_inventory_foreign
+test_strict_inventory_tag_move
 test_strict_fix_repairs_missing_primary_in_draft
 test_strict_fix_repairs_missing_addition_from_fallback_manifest_directory
 test_strict_fix_repairs_missing_minisign_and_verifies_served_bytes

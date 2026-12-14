@@ -9381,8 +9381,6 @@ _release_contract_observe_remote_inventory() {
 _release_contract_verify_remote_assets() {
     local repo="$1"
     local release_id="$2"
-    local expected_assets_json="$3"
-    local expected_draft="${4:-any}"
     local expected_tag="${5:-}"
     local expected_metadata_json="${6:-null}"
     local release_json=""
@@ -9409,6 +9407,15 @@ _release_contract_verify_remote_assets() {
         fi
         return 1
     }
+    _release_contract_check_observation "$release_json" "$@"
+}
+
+# Keep the complete observation available to the repair planner even when
+# the exact contract fails because one or more assets have not arrived yet.
+_release_contract_check_observation() {
+    local release_json="$1" repo="$2" release_id="$3" expected_assets_json="$4"
+    local expected_draft="${5:-any}" expected_tag="${6:-}" expected_metadata_json="${7:-null}"
+    local retain_observation="${8:-false}" observe_status
     if ! jq -e \
         --argjson release_id "$release_id" \
         --arg expected_tag "$expected_tag" '
@@ -9532,6 +9539,27 @@ _release_contract_verify_remote_assets() {
     fi
 
     printf '%s\n' "$release_json"
+}
+
+# A repair can only extend an exact subset of the frozen plan. Compare the
+# complete list by ID as well as name so even an identical replacement or a
+# newly added asset requires a new invocation. Ignore download counters.
+_release_contract_repair_inventory_matches() {
+    local repo="$1" id="$2" tag="$3" observed="$4" plan="$5" retained="$6"
+    jq -es --arg repo "$repo" --arg id "$id" --arg tag "$tag" \
+        --slurpfile plan /dev/fd/3 --slurpfile prior /dev/fd/4 '
+        def records: map({id,name,state,size,digest}) | sort_by(.id);
+        ($plan[0] | INDEX(.name)) as $expected |
+        length == 1 and ($plan | length) == 1 and ($prior | length) == 1 and
+        (.[0] |
+            (.id|tostring) == $id and .tag_name == $tag and .draft == true and
+            (.upload_url | rtrimstr("{?name,label}") | ascii_downcase) ==
+                ("https://uploads.github.com/repos/" + ($repo|ascii_downcase) + "/releases/" + $id + "/assets") and
+            (.assets | records) == ($prior[0] | records) and
+            all(.assets[]; . as $asset | $expected[.name] as $row |
+                $row != null and $asset.state == "uploaded" and
+                $asset.size == $row.size_bytes and $asset.digest == ("sha256:" + $row.sha256)))
+    ' 3<<< "$plan" 4<<< "$retained" <<< "$observed" >/dev/null
 }
 
 # For signed strict contracts, metadata is insufficient proof: download every
@@ -15521,9 +15549,22 @@ EOF
         strict_expected_assets_json=$(jq -c '.assets' <<< "$release_contract_plan")
         local strict_expected_draft="any"
         $fix_missing && strict_expected_draft="true"
-        local strict_release_json=""
-        if strict_release_json=$(_release_contract_verify_remote_assets \
-            "$repo" "$release_id" "$strict_expected_assets_json" "$strict_expected_draft" "$tag") && \
+        local strict_release_json="" strict_observed="" strict_repair_admitted=false
+        # A partial embedded list is diagnostic only. Never use it as evidence
+        # that an asset is missing or that there are no conflicts on the draft.
+        if strict_observed=$(_release_contract_observe_remote_inventory "$repo" "$release_id"); then
+            assets_json=$(jq -ce '.assets' <<< "$strict_observed") || return 7
+            asset_count=$(jq 'length' <<< "$assets_json") || return 7
+            if $fix_missing && _release_contract_repair_inventory_matches "$repo" "$release_id" "$tag" \
+                "$strict_observed" "$strict_expected_assets_json" "$assets_json"; then
+                strict_repair_admitted=true
+            fi
+        else
+            if _release_contract_report_interruption "$?" release-verify verification "$repo" "$tag"; then return 5; fi
+            strict_observed=""
+        fi
+        if [[ -n "$strict_observed" ]] && strict_release_json=$(_release_contract_check_observation \
+            "$strict_observed" "$repo" "$release_id" "$strict_expected_assets_json" "$strict_expected_draft" "$tag") && \
            _release_contract_verify_remote_tag_identity \
             "$repo" "$tag" "$(jq -r '.git_sha' <<< "$release_contract_plan")" && \
            _release_contract_verify_tag_ruleset_receipt \
@@ -15535,6 +15576,9 @@ EOF
         else
             if _release_contract_report_interruption "$?" release-verify verification "$repo" "$tag"; then return 5; fi
             strict_remote_records_valid=false
+            # A complete set that failed signature, source or policy checks
+            # cannot be repaired by materializing missing local sidecars.
+            if ((asset_count >= ${#expected_assets[@]})); then strict_repair_admitted=false; fi
         fi
     elif [[ -f "$manifest_file" ]]; then
         manifest_exists=true
@@ -15777,7 +15821,7 @@ EOF
         # --fix under --dry-run reports the repair plan and changes nothing:
         # no upload, no clobber, no locally materialized sidecar.
         if $release_contract_enabled; then
-            if [[ ${#extra_assets[@]} -gt 0 || ${#size_mismatches[@]} -gt 0 || \
+            if ! $strict_repair_admitted || [[ ${#extra_assets[@]} -gt 0 || ${#size_mismatches[@]} -gt 0 || \
                   ${#digest_mismatches[@]} -gt 0 ]]; then
                 log_warn "Strict repair would refuse: the draft has extra, wrong-size or wrong-digest assets"
             else
@@ -15809,23 +15853,14 @@ EOF
         fi
         if $release_contract_enabled; then
             local expected_assets_json strict_fix_failed=false
-            local upload_result=""
+            local upload_result="" retained_inventory="$assets_json"
+            planned_fixes=()
             expected_assets_json=$(jq -c '.assets' <<< "$release_contract_plan")
 
             # Additive repair is safe only for a structurally coherent draft.
             # Extra, duplicate, incomplete, or byte-mismatched existing records
             # require manual inspection and are never deleted or clobbered.
-            if [[ ${#extra_assets[@]} -gt 0 ]] || ! jq -e '
-                all(.[];
-                    (.id | type == "number" and floor == . and . > 0) and
-                    (.name | type == "string" and length > 0) and
-                    (.size | type == "number" and floor == . and . >= 0) and
-                    .state == "uploaded" and
-                    (.digest | type == "string" and test("^sha256:[0-9a-f]{64}$"))
-                ) and
-                (([.[].id] | unique | length) == length) and
-                (([.[].name] | unique | length) == length)
-            ' <<< "$assets_json" >/dev/null 2>&1; then
+            if ! $strict_repair_admitted || [[ ${#extra_assets[@]} -gt 0 ]]; then
                 log_error "Strict release repair refused incomplete, duplicate, or extra remote asset records"
                 strict_fix_failed=true
             fi
@@ -15841,22 +15876,14 @@ EOF
                     local target_asset_count=0
                     local upload_content_type="application/octet-stream"
 
-                    bound_draft_json=$(_release_contract_observe_bound_draft \
-                        "$repo" "$release_id" "$tag" 2>/dev/null) || {
+                    bound_draft_json=$(_release_contract_observe_remote_inventory \
+                        "$repo" "$release_id") || {
                         if _release_contract_report_interruption "$?" release-verify verification "$repo" "$tag"; then return 5; fi
+                        bound_draft_json=""
                     }
-                    if [[ -z "$bound_draft_json" ]] || ! jq -e '
-                        all(.assets[];
-                            (.id | type == "number" and floor == . and . > 0) and
-                            (.name | type == "string" and length > 0) and
-                            .state == "uploaded" and
-                            (.size | type == "number" and floor == . and . >= 0) and
-                            (.digest | type == "string" and test("^sha256:[0-9a-f]{64}$"))
-                        ) and
-                        (([.assets[].id] | unique | length) == (.assets | length)) and
-                        (([.assets[].name] | unique | length) == (.assets | length))
-                    ' <<< "$bound_draft_json" >/dev/null 2>&1; then
-                        log_error "Strict release left draft state before repair upload: $missing"
+                    if [[ -z "$bound_draft_json" ]] || ! _release_contract_repair_inventory_matches \
+                        "$repo" "$release_id" "$tag" "$bound_draft_json" "$expected_assets_json" "$retained_inventory"; then
+                        log_error "Strict draft or asset inventory changed before repair upload: $missing"
                         strict_fix_failed=true
                         break
                     fi
@@ -15911,8 +15938,23 @@ EOF
                         strict_fix_failed=true
                         break
                     fi
+                    if _release_contract_verify_remote_tag_identity \
+                        "$repo" "$tag" "$(jq -r '.git_sha' <<< "$release_contract_plan")"; then :; else
+                        if _release_contract_report_interruption "$?" release-verify verification "$repo" "$tag"; then return 5; fi
+                        log_error "Release tag changed before strict repair upload"
+                        strict_fix_failed=true
+                        break
+                    fi
+                    planned_fixes+=("$missing")
                     if upload_result=$(gh_upload_asset "$bound_upload_url" "$file_path" \
-                        "$upload_content_type" --sha256 "${expected_asset_shas[$missing]}" 2>&1); then
+                        "$upload_content_type" --sha256 "${expected_asset_shas[$missing]}"); then
+                        if ! retained_inventory=$(jq -ce --slurpfile receipt /dev/fd/3 --arg name "$missing" '
+                            if ($receipt|length) == 1 and $receipt[0].name == $name then . + $receipt
+                            else error("invalid strict upload receipt") end
+                        ' 3<<< "$upload_result" <<< "$retained_inventory"); then
+                            strict_fix_failed=true
+                            break
+                        fi
                         log_ok "    Uploaded to ID-bound draft"
                     else
                         if _release_contract_report_interruption "$?" release-verify upload "$repo" "$tag"; then return 5; fi
@@ -15937,12 +15979,14 @@ EOF
                     esac
                     planned_path="${expected_asset_paths[$planned_name]:-}"
                     if [[ ! -e "$planned_path" && ! -L "$planned_path" ]]; then
-                        bound_sidecar_draft_json=$(_release_contract_observe_bound_draft \
-                            "$repo" "$release_id" "$tag" 2>/dev/null) || {
+                        bound_sidecar_draft_json=$(_release_contract_observe_remote_inventory \
+                            "$repo" "$release_id") || {
                             if _release_contract_report_interruption "$?" release-verify verification "$repo" "$tag"; then return 5; fi
+                            bound_sidecar_draft_json=""
                         }
-                        if [[ -z "$bound_sidecar_draft_json" ]]; then
-                            log_error "Strict release left draft state before sidecar materialization"
+                        if [[ -z "$bound_sidecar_draft_json" ]] || ! _release_contract_repair_inventory_matches \
+                            "$repo" "$release_id" "$tag" "$bound_sidecar_draft_json" "$expected_assets_json" "$retained_inventory"; then
+                            log_error "Strict draft or asset inventory changed before sidecar materialization"
                             strict_fix_failed=true
                             break
                         fi
@@ -15993,8 +16037,10 @@ EOF
                 <<< "$repaired_contract_plan" >/dev/null 2>&1 && \
                _release_contract_verify_remote_tag_identity \
                 "$repo" "$tag" "$(jq -r '.git_sha' <<< "$release_contract_plan")" && \
-               _release_contract_verify_remote_assets \
-                "$repo" "$release_id" "$expected_assets_json" true "$tag" >/dev/null && \
+               strict_release_json=$(_release_contract_verify_remote_assets \
+                "$repo" "$release_id" "$expected_assets_json" true "$tag") && \
+               _release_contract_repair_inventory_matches "$repo" "$release_id" "$tag" \
+                "$strict_release_json" "$expected_assets_json" "$retained_inventory" && \
                _release_contract_verify_tag_ruleset_receipt \
                 "$strict_tag_ruleset_receipt"; then
                 repaired_plan_valid=true
