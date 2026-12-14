@@ -75,11 +75,15 @@ upgrade_verify_tool() (
     _upgrade_result() {
         local verdict="$1" error="${2:-}"
         $structured || return 0
-        printf '%s' "$output" | jq -Rsc --arg tool "$tool_name" --arg binary "$binary_name" \
+        # Linker evidence can contain two full bounded arrays. Stream it
+        # alongside updater output instead of exceeding a single argv limit.
+        { printf '%s\n' "$go_source"; printf '%s' "$output"; } | jq -Rsc --arg tool "$tool_name" --arg binary "$binary_name" \
             --arg platform "$platform" --arg status "$verdict" --arg error "$error" \
             --arg expected "${version#v}" --arg latest "$latest_version" \
             --argjson dry_run "$dry_run" --argjson built "$built" \
-            --argjson plan "$build_planned" --argjson code "$exit_code" --argjson go_tags "$source_go_tags" --argjson bash_source "$bash_source" --argjson go_source "$go_source" '
+            --argjson plan "$build_planned" --argjson code "$exit_code" --argjson go_tags "$source_go_tags" --argjson bash_source "$bash_source" '
+            index("\n") as $boundary | . as $payload |
+            ($payload[:$boundary] | fromjson) as $go_source | $payload[$boundary+1:] |
             {tool:$tool, binary:$binary, platform:$platform, status:$status,
              dry_run:$dry_run, built_from_source:$built, build_planned:$plan,
              found_asset:($status == "passed"), exit_code:$code,
@@ -756,6 +760,42 @@ _upgrade_source_cargo_arguments() (
     return 0
 )
 
+# Admit the same literal linker recipe used by source installation. With an
+# observed commit, return the complete HEAD selection for the build receipt;
+# local upgrade verification never selects a release tag or claims clean inputs.
+_upgrade_go_linker_selection() (
+    local configuration="$1" commit="${2:-}" selected values resolved status=0
+    local -a flags=()
+    selected=$(jq -ce '
+        if has("source_go_ldflags") then
+            select(.language == "go") | .source_go_ldflags
+        else [] end |
+        select(type == "array" and length <= 64 and all(.[];
+            type == "string" and length > 0 and length <= 1024 and (test("[[:cntrl:]]") | not)))
+    ' <<< "$configuration") || {
+        status=$?
+        if ((status == 124 || status >= 129)); then return "$status"; fi
+        return 4
+    }
+    if [[ "$selected" == '[]' && $# -eq 1 ]]; then printf '[]\n'; return 0; fi
+    if ! declare -F _isb_go_ldflags_valid >/dev/null; then
+        # shellcheck source=SCRIPTDIR/install_source.sh
+        source "$_DSR_UPGRADE_VERIFY_DIR/install_source.sh" || return 3
+    fi
+    values=$(jq -r '.[]' <<< "$selected") || {
+        status=$?
+        if ((status == 124 || status >= 129)); then return "$status"; fi
+        return 4
+    }
+    [[ -z "$values" ]] || mapfile -t flags <<< "$values"
+    _isb_go_ldflags_valid ${flags[@]+"${flags[@]}"} || return 4
+    if (($# == 1)); then printf '%s\n' "$selected"; return 0; fi
+    resolved=$(_isb_go_ldflags_resolve HEAD "$commit" ${flags[@]+"${flags[@]}"}) || return $?
+    resolved=$(printf '%s' "$resolved" | jq -Rsc 'if . == "" then [] else split("\n") end') || return 4
+    jq -nc --arg commit "$commit" --argjson requested "$selected" --argjson resolved "$resolved" '
+        {source_ref:"HEAD",source_commit:$commit,go_ldflags:$requested,go_resolved_ldflags:$resolved}'
+)
+
 _upgrade_host_platform() {
     local os arch
     os=$(uname -s) && arch=$(uname -m) || return 3
@@ -785,7 +825,7 @@ _upgrade_source_family() {
             ((has("source_entry") | not) or (.source_entry | . == "" or path or (. == "." and $c.language == "go"))) and
             ((has("source_package") | not) or .source_package == "") and
             ((has("source_features") or has("source_no_default_features")) | not) and
-            ((has("source_go_tags") | not) or .language == "go") and
+            (((has("source_go_tags") or has("source_go_ldflags")) | not) or .language == "go") and
             ($overrides | type == "object" and all(to_entries[];
                 (.value | family) and (.key | split("@") as $parts |
                     ($parts[0] | test("\\A[a-z0-9]+/[a-z0-9_]+\\z")) and
@@ -866,10 +906,11 @@ _upgrade_build_bash_tool() (
 )
 
 _upgrade_build_go_family() (
-    local config="$1" tree="$2" subdir="$3" primary="$4" entry="$5" work="$6" limit="$7"
-    shift 7
+    local config="$1" root="$2" tree="$3" subdir="$4" primary="$5" entry="$6" work="$7" limit="$8"
+    shift 8
     local platform libc='' policy names settings selected i dir name output digest relative status=0
-    local -a commands=() entries=()
+    local linker='{}' requested commit='' current resolved joined
+    local -a commands=() entries=() linker_options=() flags=()
     if ! declare -F _config_generated_go_packages_json >/dev/null; then
         # shellcheck source=SCRIPTDIR/config.sh
         source "$_DSR_UPGRADE_VERIFY_DIR/config.sh" || return 3
@@ -890,7 +931,23 @@ _upgrade_build_go_family() (
     selected=$(_isb_source_entries go "$tree" "$primary" "$entry" --go-packages "$settings" "$subdir" "${commands[@]}") || return $?
     mapfile -t entries <<< "$selected"
     [[ "${#commands[@]}" == "${#entries[@]}" ]] || return 4
+    requested=$(_upgrade_go_linker_selection "$config") || return $?
     mkdir "$work/.build" || return 1
+    if [[ "$requested" != '[]' ]]; then
+        command -v git >/dev/null || return 3
+        _isb_run "$limit" "$work/.build/git-root.log" _upgrade_capture_stdout "$work/.build/source-root" \
+            _isb_acquisition_git 4 -C "$root" rev-parse --show-toplevel || return $?
+        current=$(cat "$work/.build/source-root") || return 4
+        [[ "$current" == "$root" ]] || return 4
+        _isb_run "$limit" "$work/.build/git-head-before.log" _upgrade_capture_stdout "$work/.build/source-head-before" \
+            _isb_acquisition_git 4 -C "$root" rev-parse --verify 'HEAD^{commit}' || return $?
+        commit=$(cat "$work/.build/source-head-before") || return 4
+        linker=$(_upgrade_go_linker_selection "$config" "$commit") || return $?
+        resolved=$(jq -er '.go_resolved_ldflags[]' <<< "$linker") || return 4
+        mapfile -t flags <<< "$resolved"
+        joined=$(IFS=' '; printf '%s' "${flags[*]}") || return 4
+        linker_options=(-ldflags "$joined")
+    fi
     # Check the entire family before compiling. Each go list must name one
     # executable package under the same module/workspace and build tags.
     for i in "${!commands[@]}"; do
@@ -903,7 +960,8 @@ _upgrade_build_go_family() (
         name=${commands[i]}
         dir=${entries[i]}
         output="$work/$name"
-        _isb_run "$limit" "$work/.build/compile-$i.log" _isb_in_dir "$tree" go build "$@" -o "$output" "./$dir/" || return $?
+        _isb_run "$limit" "$work/.build/compile-$i.log" _isb_in_dir "$tree" go build "$@" \
+            ${linker_options[@]+"${linker_options[@]}"} -o "$output" "./$dir/" || return $?
         [[ -f "$output" && ! -L "$output" && -s "$output" && -x "$output" ]] || return 6
         digest=$(_isb_sha256 "$output") || return 6
         relative="$dir"
@@ -914,7 +972,14 @@ _upgrade_build_go_family() (
         jq -nc --arg name "$name" --arg entry "$relative" --arg sha "$digest" \
             '{name:$name,entry:$entry,sha256:$sha}' >> "$work/.build/providers.jsonl" || return 1
     done
-    jq -sc --arg libc "$libc" '{libc:$libc,entries:.}' "$work/.build/providers.jsonl"
+    if [[ -n "$commit" ]]; then
+        _isb_run "$limit" "$work/.build/git-head-after.log" _upgrade_capture_stdout "$work/.build/source-head-after" \
+            _isb_acquisition_git 4 -C "$root" rev-parse --verify 'HEAD^{commit}' || return $?
+        current=$(cat "$work/.build/source-head-after") || return 4
+        [[ "$current" == "$commit" ]] || { log_error 'Go source HEAD changed during the verification build'; return 4; }
+    fi
+    printf '%s\n' "$linker" | jq -c --arg libc "$libc" --slurpfile entries "$work/.build/providers.jsonl" \
+        '{libc:$libc,entries:$entries} + .'
 )
 
 # Build the configured primary updater from a local checkout. Share installer
@@ -1029,6 +1094,7 @@ _upgrade_build_tool() (
         go_tag_list=$(IFS=,; printf '%s' "${go_tags[*]}") || return 4
         go_options=(-tags "$go_tag_list")
     fi
+    _upgrade_go_linker_selection "$configuration" >/dev/null || return $?
     local tmpdir
     umask 077
     tmpdir=$(mktemp -d) || return 1
@@ -1065,7 +1131,7 @@ _upgrade_build_tool() (
         # otherwise change the program being verified.
         export GOENV=off GOWORK="${go_work:-off}" GOFLAGS='' GO111MODULE=on
         export GOTOOLCHAIN=local GOOS='' GOARCH=''
-        go_evidence=$(_upgrade_build_go_family "$configuration" "$tree" "$subdir" "$binary_name" \
+        go_evidence=$(_upgrade_build_go_family "$configuration" "$root" "$tree" "$subdir" "$binary_name" \
             "$entry" "$tmpdir" "$limit" ${go_options[@]+"${go_options[@]}"}) || status=$?
         if ((status == 0)); then
             (set -C; printf '%s\n' "$go_tags_json" > "$tmpdir/.build/go-tags.json") || status=$?
@@ -1114,8 +1180,8 @@ _upgrade_build_tool() (
 
     if ((status == 0)) && [[ -f "$bin_path" && -s "$bin_path" && -x "$bin_path" && ! -L "$bin_path" ]]; then
         if [[ "${4:-}" == --report ]]; then
-            jq -nc --arg path "$bin_path" --argjson bash_source "$bash_evidence" --argjson go_source "$go_evidence" \
-                '{path:$path,bash_source:$bash_source,go_source:$go_source}' || return 1
+            printf '%s\n' "$go_evidence" | jq -c --arg path "$bin_path" --argjson bash_source "$bash_evidence" \
+                '{path:$path,bash_source:$bash_source,go_source:.}' || return 1
         else
             printf '%s\n' "$bin_path"
         fi
@@ -1131,7 +1197,7 @@ _upgrade_build_tool() (
 if [[ "${_DSR_CLI_PRIVATE_FUNCTIONS:-}" != true ]]; then  # private inside the dsr CLI (see dsr)
 export -f upgrade_verify_tool upgrade_verify_all upgrade_verify_json
 export -f _upgrade_command_cancelled _upgrade_check_succeeded _upgrade_extract_latest_version _upgrade_check_args _upgrade_has_explicit_check_args
-export -f _upgrade_tool_binary_name _upgrade_find_repo_dir _upgrade_build_tool _upgrade_source_cargo_arguments
+export -f _upgrade_tool_binary_name _upgrade_find_repo_dir _upgrade_build_tool _upgrade_source_cargo_arguments _upgrade_go_linker_selection
 export -f _upgrade_build_bun_tool
 export -f _upgrade_host_platform _upgrade_source_family _upgrade_bash_entries _upgrade_build_bash_tool _upgrade_go_providers _upgrade_build_go_family
 fi

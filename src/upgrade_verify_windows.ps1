@@ -484,6 +484,82 @@ function Build-DsrUpgradeBunExecutable {
     catch { Stop-DsrUpgradeVerification 'Bun compilation did not produce a regular executable' 6 }
 }
 
+# The installer module is definitions-only. Transport bundles it when this
+# field is present; direct module users load the adjacent shared policy lazily.
+function Get-DsrUpgradeGoLinkerSelection {
+    param($Config, [string]$Commit)
+    if (-not $Config.Contains('source_go_ldflags')) { return @{ go_ldflags = @() } }
+    if ($Config['language'] -cne 'go') {
+        Stop-DsrUpgradeVerification 'Go source linker flags require explicit language go' 4
+    }
+    if (-not (Get-Command Assert-DsrGoLinkerFlags -CommandType Function -ErrorAction SilentlyContinue) -or
+        -not (Get-Command Resolve-DsrGoLinkerFlags -CommandType Function -ErrorAction SilentlyContinue)) {
+        if (-not $PSScriptRoot) { Stop-DsrUpgradeVerification 'Missing shared Go source policy' 3 }
+        $module = [IO.Path]::Combine($PSScriptRoot, 'install_source_windows.ps1')
+        $file = Get-Item -LiteralPath $module -Force -ErrorAction SilentlyContinue
+        if ($null -eq $file -or $file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            Stop-DsrUpgradeVerification 'Missing shared Go source policy' 3
+        }
+        . $module
+    }
+    function Stop-DsrInstall {
+        param([string]$Message, [int]$Code = 1)
+        Stop-DsrUpgradeVerification $Message $Code
+    }
+    Assert-DsrGoLinkerFlags $Config.source_go_ldflags
+    $selection = @{ go_ldflags = @($Config.source_go_ldflags) }
+    if ($PSBoundParameters.ContainsKey('Commit')) {
+        $selection['source_ref'] = 'HEAD'
+        $selection['source_commit'] = $Commit
+        $selection['go_resolved_ldflags'] = @(Resolve-DsrGoLinkerFlags $Config.source_go_ldflags 'HEAD' $Commit)
+    }
+    return $selection
+}
+
+function Get-DsrUpgradeGitEnvironment {
+    $environment = @{ GIT_TERMINAL_PROMPT = '0'; GIT_NO_REPLACE_OBJECTS = '1' }
+    foreach ($key in @('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE',
+        'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CONFIG',
+        'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT', 'GIT_IMPLICIT_WORK_TREE', 'GIT_PREFIX',
+        'GIT_SHALLOW_FILE', 'GIT_GRAFT_FILE', 'GIT_NAMESPACE', 'GIT_REPLACE_REF_BASE', 'GIT_TEMPLATE_DIR')) {
+        $environment[$key] = $null
+    }
+    return $environment
+}
+
+function Get-DsrUpgradeGoCommit {
+    param([string]$Root, [string]$Work, [Diagnostics.Stopwatch]$Clock, [int]$Timeout)
+    $git = Find-DsrUpgradeApplication git
+    if (-not $git) { Stop-DsrUpgradeVerification 'Go source linker flags require Git on the selected host' 3 }
+    $environment = Get-DsrUpgradeGitEnvironment
+    $arguments = @('-C', $Root, '-c', "core.hooksPath=$Work", '-c', 'core.fsmonitor=false',
+        '-c', 'submodule.recurse=false', 'rev-parse')
+    $run = @{ Directory = $Root; Work = $Work; Environment = $environment; Maximum = 4096 }
+    $run.Timeout = Get-DsrUpgradeBuildDeadline $Clock $Timeout
+    $observed = Invoke-DsrUpgradeCommand $git ($arguments + @('--show-toplevel')) @run
+    if ($observed.timed_out -or (Test-DsrUpgradeInterrupted $observed.exit_code)) {
+        Stop-DsrUpgradeVerification 'Go source checkout inspection interrupted or timed out' 5
+    }
+    if ($observed.exit_code -ne 0 -or -not $observed.stdout.Trim()) {
+        Stop-DsrUpgradeVerification 'Go source linker flags require a committed checkout' 4
+    }
+    $comparison = if ([OperatingSystem]::IsWindows()) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    $top = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($observed.stdout.Trim()))
+    if (-not $top.Equals($Root, $comparison)) {
+        Stop-DsrUpgradeVerification 'Go source checkout must be the configured repository root' 4
+    }
+    $run.Timeout = Get-DsrUpgradeBuildDeadline $Clock $Timeout
+    $observed = Invoke-DsrUpgradeCommand $git ($arguments + @('--verify', 'HEAD^{commit}')) @run
+    if ($observed.timed_out -or (Test-DsrUpgradeInterrupted $observed.exit_code)) {
+        Stop-DsrUpgradeVerification 'Go source commit inspection interrupted or timed out' 5
+    }
+    $commit = $observed.stdout.Trim()
+    if ($observed.exit_code -ne 0 -or $commit -cnotmatch '\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z') {
+        Stop-DsrUpgradeVerification 'Go source linker flags require a committed checkout' 4
+    }
+    return $commit
+}
+
 function Build-DsrUpgradeExecutable {
     param($Config, [string]$Binary, [string]$Work, [int]$Timeout, [Collections.IDictionary]$BuildEvidence)
     if ($Config['local_path'] -isnot [string] -or -not [IO.Path]::IsPathFullyQualified($Config['local_path'])) {
@@ -504,6 +580,7 @@ function Build-DsrUpgradeExecutable {
     $tree = Resolve-DsrUpgradeSourcePath $root $subdir -Directory
     $language = if ($Config.Contains('language')) { $Config.language } else { '' }
     if ($language -isnot [string]) { Stop-DsrUpgradeVerification 'Source language must be a string' 4 }
+    $goLinker = Get-DsrUpgradeGoLinkerSelection $Config
     [string[]]$goTags = @()
     if ($Config.Contains('source_go_tags')) {
         if ($language -cne 'go' -or $Config.source_go_tags -isnot [array] -or $Config.source_go_tags.Count -gt 64) {
@@ -646,6 +723,16 @@ function Build-DsrUpgradeExecutable {
             GOFLAGS = ''; GO111MODULE = 'on'; GOTOOLCHAIN = 'local'; GOOS = ''; GOARCH = '' }
         [string[]]$goTagArguments = @()
         if ($goTags.Count -gt 0) { $goTagArguments = @('-tags', [string]::Join(',', $goTags)) }
+        [string[]]$goLinkerArguments = @()
+        if ($goLinker.go_ldflags.Count -gt 0) {
+            # This records the local checkout HEAD; dirty inputs remain valid
+            # for updater verification and are not a release-source attestation.
+            $commit = Get-DsrUpgradeGoCommit $root $Work $clock $Timeout
+            $goLinker = Get-DsrUpgradeGoLinkerSelection $Config $commit
+            $goLinkerArguments = @('-ldflags', [string]::Join(' ', $goLinker.go_resolved_ldflags))
+            $gitEnvironment = Get-DsrUpgradeGitEnvironment
+            foreach ($key in $gitEnvironment.Keys) { $environment[$key] = $gitEnvironment[$key] }
+        }
         $receipts = foreach ($job in $plan) {
             $run.Timeout = Get-DsrUpgradeBuildDeadline $clock $Timeout
             $listed = Invoke-DsrUpgradeCommand $compiler (@('list') + $goTagArguments + @('-f', '{{.Name}}', $job.operand)) @run -Environment $environment
@@ -654,7 +741,7 @@ function Build-DsrUpgradeExecutable {
                 Stop-DsrUpgradeVerification ('Selected Go source is not one executable package: ' + $job.entry) 6
             }
             $run.Timeout = Get-DsrUpgradeBuildDeadline $clock $Timeout
-            $built = Invoke-DsrUpgradeCommand $compiler (@('build') + $goTagArguments + @('-o', $job.output, $job.operand)) @run -Environment $environment
+            $built = Invoke-DsrUpgradeCommand $compiler (@('build') + $goTagArguments + $goLinkerArguments + @('-o', $job.output, $job.operand)) @run -Environment $environment
             if ($built.timed_out -or (Test-DsrUpgradeInterrupted $built.exit_code)) { Stop-DsrUpgradeVerification 'Go verification build interrupted or timed out' 5 }
             if ($built.exit_code -ne 0) { Stop-DsrUpgradeVerification ('Go verification build failed: ' + $built.stderr) 6 }
             $artifact = Resolve-DsrUpgradeSourcePath $Work ([IO.Path]::GetFileName($job.output))
@@ -662,7 +749,15 @@ function Build-DsrUpgradeExecutable {
             if (($job.name -replace '(?i)\.exe$', '') -ieq $name) { $output = $artifact }
             @{ name = $job.name; entry = $job.entry; sha256 = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant() }
         }
-        if ($null -ne $BuildEvidence) { $BuildEvidence['go_source'] = @{ libc = ''; entries = @($receipts) } }
+        if ($goLinker.go_ldflags.Count -gt 0 -and (Get-DsrUpgradeGoCommit $root $Work $clock $Timeout) -cne $commit) {
+            Stop-DsrUpgradeVerification 'Go source HEAD changed during the verification build' 4
+        }
+        if ($null -ne $BuildEvidence) {
+            $BuildEvidence['go_source'] = @{ libc = ''; entries = @($receipts) }
+            if ($goLinker.go_ldflags.Count -gt 0) {
+                foreach ($key in $goLinker.Keys) { $BuildEvidence['go_source'][$key] = $goLinker[$key] }
+            }
+        }
     } elseif ($language -cin @('bun', 'typescript')) {
         if ($package -or $Config.Contains('source_features') -or $Config.Contains('source_no_default_features')) {
             Stop-DsrUpgradeVerification 'Cargo source selections cannot be used for Bun or TypeScript' 4

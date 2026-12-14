@@ -397,9 +397,18 @@ if generated:
             DSR_CONFIG_FILE=str(config / 'config.yaml'), DSR_REPOS_FILE=str(config / 'repos.yaml'),
             DSR_HOSTS_FILE=str(config / 'hosts.yaml'), DSR_STATE_DIR=str(work / 'preview-state'),
             DSR_CACHE_DIR=str(work / 'preview-cache'), ACT_REPOS_DIR=str(config / 'repos.d'))
-        preview = subprocess.run(['bash', str(root / 'dsr'), '--json', '--dry-run', 'build', 'inputs',
-                                  '--version', '1.0.0', '--no-sync'], env=preview_environment,
-                                 capture_output=True, text=True, timeout=45)
+        try:
+            preview = subprocess.run(['bash', str(root / 'dsr'), '--json', '--dry-run', 'build', 'inputs',
+                                      '--version', '1.0.0', '--no-sync'], env=preview_environment,
+                                     capture_output=True, text=True, timeout=45)
+        except subprocess.TimeoutExpired as error:
+            preview_stdout, preview_stderr = error.stdout or '', error.stderr or ''
+            if isinstance(preview_stdout, bytes):
+                preview_stdout = preview_stdout.decode(errors='replace')
+            if isinstance(preview_stderr, bytes):
+                preview_stderr = preview_stderr.decode(errors='replace')
+            preview = subprocess.CompletedProcess(error.cmd, 124, preview_stdout,
+                preview_stderr + '\nPublic build preview exceeded its 45-second deadline\n')
         write(work / 'observations' / 'public-build.stdout', preview.stdout)
         write(work / 'observations' / 'public-build.stderr', preview.stderr)
         preview_row = parsed(preview)

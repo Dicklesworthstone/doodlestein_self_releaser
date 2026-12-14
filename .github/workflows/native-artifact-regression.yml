@@ -44,6 +44,7 @@ on:
       - scripts/tests/test_toolchain_detect.sh
       - scripts/tests/test_upgrade_verify.sh
       - scripts/tests/test_upgrade_verify_remote.sh
+      - scripts/tests/test_upgrade_verify_go_family.sh
       - scripts/tests/test_upgrade_verify_windows.ps1
       - src/upgrade_verify_remote.sh
       - src/upgrade_verify_windows.ps1
@@ -654,6 +655,11 @@ jobs:
           bash -n scripts/tests/test_upgrade_verify.sh
           timeout 120 bash scripts/tests/test_upgrade_verify.sh --source-layouts-only \
             2>&1 | tee "$RUNNER_TEMP/collector-evidence/upgrade-source-layouts.log"
+          timeout 120 bash scripts/tests/test_upgrade_verify_go_family.sh \
+            2>&1 | tee "$RUNNER_TEMP/collector-evidence/upgrade-go-family.log"
+          DOTNET_PROCESSOR_COUNT=1 timeout 120 pwsh -NoLogo -NoProfile -NonInteractive \
+            -File scripts/tests/test_upgrade_verify_windows.ps1 -GoFamilyOnly \
+            2>&1 | tee "$RUNNER_TEMP/collector-evidence/upgrade-windows-go-family.log"
           test -z "$(git status --porcelain)"
       - name: Validate RCH Cargo delivery consumers
         if: runner.os == 'Linux'

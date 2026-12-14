@@ -182,14 +182,17 @@ function Test-UpgradeGoFamily {
     [IO.File]::WriteAllText([IO.Path]::Combine($source, 'module/apps/desk/main.go'), @'
 package main
 import ("fmt"; "os"; "os/exec")
+var Version = "unstamped"
+var Commit = "uncommitted"
 func main() {
     if len(os.Args) != 3 || os.Args[1] != "upgrade" || os.Args[2] != "--check" { os.Exit(2) }
     out, err := exec.Command("helper.exe").CombinedOutput()
     if err != nil { os.Exit(3) }
     fmt.Print(string(out))
+    fmt.Printf("primary-stamp %s %s\n", Version, Commit)
 }
 '@)
-    $main = 'package main; import "fmt"; func main() { fmt.Println("Latest version: vVERSION") }'
+    $main = 'package main; import "fmt"; var Version="unstamped"; var Commit="uncommitted"; func main() { fmt.Println("Latest version: vVERSION"); fmt.Printf("helper-stamp %s %s\n",Version,Commit) }'
     [IO.File]::WriteAllText([IO.Path]::Combine($source, 'module/services/helper/main.go'), $main.Replace('VERSION', $expected))
     [IO.File]::WriteAllText([IO.Path]::Combine($source, 'module/cmd/desk/main.go'), $main.Replace('VERSION', '9.9.9'))
     $request = New-UpgradeRequest; $request.build_from_source = $true
@@ -204,6 +207,33 @@ func main() {
         $row.go_source.libc -ceq '' -and ((@($row.go_source.entries | ForEach-Object { $_.entry })) -join ',') -ceq 'module/services/helper,module/apps/desk' -and
         ((@($row.go_source.entries | ForEach-Object { $_.name })) -join ',') -ceq 'helper.exe,desk.EXE' -and
         @($row.go_source.entries | Where-Object { $_.sha256 -cnotmatch '^[0-9a-f]{64}$' }).Count -eq 0)
+    $request.config.source_go_ldflags = @('-s', '-w', '-X=main.Version=${version}', '-X=main.Commit=${commit}')
+    $row = Invoke-UpgradeFixture $request 4
+    Assert-Upgrade 'linker stamps require a committed checkout before an updater can run' (-not $row.built_from_source -and -not $row.found_asset)
+    $git = Find-DsrUpgradeApplication git
+    if (-not $git) { throw 'Go source linker qualification requires Git' }
+    & $git init -q $source
+    if ($LASTEXITCODE -ne 0) { throw 'Could not initialize Go linker fixture' }
+    & $git -C $source add module
+    if ($LASTEXITCODE -ne 0) { throw 'Could not stage Go linker fixture' }
+    & $git -C $source -c user.name='DSR fixture' -c user.email='fixture@example.invalid' -c commit.gpgsign=false commit -qm 'Go updater family'
+    if ($LASTEXITCODE -ne 0) { throw 'Could not commit Go linker fixture' }
+    $commit = (& $git -C $source rev-parse HEAD).Trim()
+    $row = Invoke-UpgradeFixture $request 0
+    Assert-Upgrade 'both real Go family executables receive observed HEAD version and commit stamps' (
+        $row.output.Contains("primary-stamp 0.0.0-dev+$commit $commit") -and
+        $row.output.Contains("helper-stamp 0.0.0-dev+$commit $commit"))
+    Assert-Upgrade 'linker evidence preserves requested placeholders and their actual HEAD values' (
+        $row.go_source.source_ref -ceq 'HEAD' -and $row.go_source.source_commit -ceq $commit -and
+        ([string]::Join('|', $row.go_source.go_ldflags)) -ceq '-s|-w|-X=main.Version=${version}|-X=main.Commit=${commit}' -and
+        ([string]::Join('|', $row.go_source.go_resolved_ldflags)) -ceq "-s|-w|-X=main.Version=0.0.0-dev+$commit|-X=main.Commit=$commit")
+    foreach ($json in @('null', '"-s"', '["-linkmode=external"]', '["-X=main.Version=bad value"]',
+        '["-X=main.Version=${version}","-X=main.Version=duplicate"]', '["-X=main.Version=$(command)"]')) {
+        $request.config.source_go_ldflags = ConvertFrom-Json -InputObject $json -NoEnumerate
+        $row = Invoke-UpgradeFixture $request 4
+        Assert-Upgrade 'invalid linker recipe cannot build or execute an updater' (-not $row.built_from_source -and -not $row.found_asset)
+    }
+    $null = $request.config.Remove('source_go_ldflags')
     foreach ($invalid in @('module/absent', '.', '../module/services/helper')) {
         $request.config.go_updater_providers[0].paths = @($invalid)
         $row = Invoke-UpgradeFixture $request 4

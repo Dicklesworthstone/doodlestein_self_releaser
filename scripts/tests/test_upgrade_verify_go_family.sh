@@ -35,6 +35,10 @@ case "${GO_CHECK_FAULT:-}" in
     entry) jq '.go_source.entries[0].entry="module/cmd/desk"' <<< "$out" ;;
     missing) jq 'del(.go_source)' <<< "$out" ;;
     hash) jq '.go_source.entries[0].sha256="truncated"' <<< "$out" ;;
+    linker) jq '.go_source.go_ldflags=["-s"]' <<< "$out" ;;
+    resolved) jq '.go_source.go_resolved_ldflags=["-X=main.Version=stale"]' <<< "$out" ;;
+    commit) jq '.go_source.source_commit="0000000000000000000000000000000000000000"' <<< "$out" ;;
+    missing-linker) jq 'del(.go_source.go_ldflags,.go_source.go_resolved_ldflags)' <<< "$out" ;;
     *) printf '%s\n' "$out" ;;
 esac
 SSH
@@ -47,6 +51,8 @@ for who in local worker; do
     cat > "$mod/apps/desk/main.go" <<'GO'
 package main
 import ("crypto/sha256"; "fmt"; "os"; "os/exec"; "path/filepath"; "strings")
+var Version = "unstamped"
+var Commit = "uncommitted"
 func main() {
     if len(os.Args) != 2 || os.Args[1] != "check" { os.Exit(2) }
     primary, err := os.Executable()
@@ -58,6 +64,7 @@ func main() {
     output, err := exec.Command(companion).Output()
     if err != nil { os.Exit(3) }
     fmt.Print(string(output))
+    fmt.Printf("primary-stamp %s %s\n", Version, Commit)
     for _, path := range []string{companion, primary} {
         executable, err := os.ReadFile(path)
         if err != nil { panic(err) }
@@ -65,7 +72,7 @@ func main() {
     }
 }
 GO
-    printf 'package main\nimport "fmt"\nfunc main() { fmt.Println("%s updater: latest version: 1.2.3") }\n' "$who" > "$mod/services/helper/main.go"
+    printf 'package main\nimport "fmt"\nvar Version="unstamped"\nvar Commit="uncommitted"\nfunc main() { fmt.Println("%s updater: latest version: 1.2.3"); fmt.Printf("helper-stamp %%s %%s\\n",Version,Commit) }\n' "$who" > "$mod/services/helper/main.go"
     printf 'package main\nimport "fmt"\nfunc main() { fmt.Println("Latest version: 9.9.9") }\n' > "$mod/cmd/desk/main.go"
     git init -q "$work/$who"
     git -C "$work/$who" add module
@@ -93,6 +100,76 @@ for fault in entry missing; do
 done
 printf 'Go updater family passed local, selected-worker and altered-receipt checks. Evidence %s\n' "$work"
 
+check_linker_receipt() {
+    local file="$1" checkout="$2" commit
+    commit=$(git -C "$checkout" rev-parse HEAD)
+    jq -e --arg commit "$commit" '
+        (.details // .) | (.checks[0] // .) |
+        .status == "passed" and .built_from_source and .go_source.source_ref == "HEAD" and
+        .go_source.source_commit == $commit and
+        .go_source.go_ldflags == ["-s","-w","-X=main.Version=${version}","-X=main.Commit=${commit}"] and
+        .go_source.go_resolved_ldflags == ["-s","-w","-X=main.Version=0.0.0-dev+"+$commit,"-X=main.Commit="+$commit] and
+        (.output | contains("primary-stamp 0.0.0-dev+"+$commit+" "+$commit) and
+                   contains("helper-stamp 0.0.0-dev+"+$commit+" "+$commit))' "$file" >/dev/null
+}
+jq '.source_go_ldflags=["-s","-w","-X=main.Version=${version}","-X=main.Commit=${commit}"]' \
+    "$recipe" > "$work/linker-recipe.json"
+cp "$work/linker-recipe.json" "$recipe"
+# Local verification admits working edits while clearly identifying the HEAD
+# used for development stamps, rather than claiming a clean release snapshot.
+printf '\n// Local verification includes working-tree edits.\n' >> "$work/local/module/apps/desk/main.go"
+for who in local worker; do
+    args=()
+    [[ "$who" == local ]] || args+=(--host worker)
+    "$root/dsr" --json verify upgrade suite --build-from-source --version 1.2.3 "${args[@]}" > "$work/$who-linker.json"
+    check_linker_receipt "$work/$who-linker.json" "$work/$who"
+done
+plan=$(upgrade_verify_hosts suite --host worker --build-from-source --version 1.2.3 --prepare-plan)
+jq -e '.checks[0].request.config.source_go_ldflags ==
+    ["-s","-w","-X=main.Version=${version}","-X=main.Commit=${commit}"]' <<< "$plan" >/dev/null
+jq '.source_go_ldflags=["-X=main.Version=changed-after-planning"]' "$recipe" > "$work/changed-recipe.json"
+cp "$work/changed-recipe.json" "$recipe"
+upgrade_verify_hosts_plan "$plan" --json > "$work/frozen-linker.json"
+check_linker_receipt "$work/frozen-linker.json" "$work/worker"
+for fault in linker resolved commit missing-linker; do
+    if GO_CHECK_FAULT=$fault upgrade_verify_hosts_plan "$plan" --json > "$work/linker-$fault.json"; then exit 1; fi
+    jq -e '.summary.passed==0 and .checks[0].phase=="transport"' "$work/linker-$fault.json" >/dev/null
+done
+for invalid in 'null' '"-s"' '["-linkmode=external"]' '["-X=main.Version=bad value"]' \
+    '["-X=main.Version=${version}","-X=main.Version=duplicate"]' '["-X=main.Version=$(echo unsafe)"]'; do
+    invalid_plan=$(jq -c --argjson flags "$invalid" '.checks[0].request.config.source_go_ldflags=$flags' <<< "$plan")
+    status=0
+    upgrade_verify_hosts_plan "$invalid_plan" --json > "$work/linker-invalid.json" || status=$?
+    [[ "$status" == 4 ]]
+    jq -e '.phase=="admission" and .checks==[]' "$work/linker-invalid.json" >/dev/null
+done
+invalid_plan=$(jq -c '.checks[0].request.config.language="rust" | .checks[0].request.config.source_go_ldflags=[]' <<< "$plan")
+status=0
+upgrade_verify_hosts_plan "$invalid_plan" --json > "$work/linker-language.json" || status=$?
+[[ "$status" == 4 ]]
+cp "$work/linker-recipe.json" "$recipe"
+printf 'Go linker stamps passed real local/worker family execution, frozen-plan and altered-receipt checks.\n'
+
+# Both admitted arrays together exceed a Linux per-argument limit. Exercise
+# the complete CLI receipt path with genuine compilation at the policy bound.
+python3 - "$recipe" "$work/maximal-linker-recipe.json" <<'PY'
+import json, pathlib, sys
+configuration = json.loads(pathlib.Path(sys.argv[1]).read_text())
+flags = []
+for index in range(64):
+    prefix = '-X=main.Padding%d=' % index
+    flags.append(prefix + 'x' * (1024 - len(prefix)))
+configuration['source_go_ldflags'] = flags
+pathlib.Path(sys.argv[2]).write_text(json.dumps(configuration))
+PY
+cp "$work/maximal-linker-recipe.json" "$recipe"
+"$root/dsr" --json verify upgrade suite --build-from-source --version 1.2.3 > "$work/maximal-linker.json"
+jq -e '.details | .status=="passed" and .built_from_source and
+    (.go_source.go_ldflags | length==64 and all(.[]; length==1024)) and
+    .go_source.go_resolved_ldflags==.go_source.go_ldflags' "$work/maximal-linker.json" >/dev/null
+cp "$work/linker-recipe.json" "$recipe"
+printf 'Maximum admitted linker evidence survived the complete CLI result path.\n'
+
 if [[ $(uname -s) != Linux ]] || ! command -v pwsh >/dev/null ||
    ! pwsh -NoProfile -NonInteractive -Command 'if ($PSVersionTable.PSVersion -lt [version]"7.4") { exit 1 }'; then
     printf 'SKIP Windows controller/worker fixture (requires Linux and PowerShell 7.4+)\n'
@@ -114,6 +191,7 @@ jq '.upgrade_source_paths.windows="C:/source/suite" |
     "$recipe" > "$work/windows-recipe" && mv "$work/windows-recipe" "$recipe"
 windows_args=(--json verify upgrade suite --host windows --build-from-source --version 1.2.3)
 "$root/dsr" "${windows_args[@]}" > "$work/windows.json"
+check_linker_receipt "$work/windows.json" "$work/worker"
 jq -e '.details.checks[0] | .status=="passed" and .built_from_source and .platform=="windows/amd64" and
     (.output | contains("worker updater")) and (.go_source.libc=="") and
     ([.go_source.entries[].name]==["release-companion.exe","desk.EXE"]) and
@@ -124,3 +202,8 @@ if GO_CHECK_FAULT='hash' "$root/dsr" "${windows_args[@]}" > "$work/windows-malfo
 jq -e '.details.summary.passed==0 and .details.checks[0].phase=="transport"' \
     "$work/windows-malformed.json" >/dev/null
 printf 'Windows controller accepted the worker-built Go family and rejected a malformed digest.\n'
+for fault in linker resolved commit missing-linker; do
+    if GO_CHECK_FAULT=$fault "$root/dsr" "${windows_args[@]}" > "$work/windows-$fault.json"; then exit 1; fi
+    jq -e '.details.summary.passed==0 and .details.checks[0].phase=="transport"' "$work/windows-$fault.json" >/dev/null
+done
+printf 'Windows worker executed the same stamped Go family and rejected changed linker evidence.\n'

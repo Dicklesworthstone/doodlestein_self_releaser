@@ -53,7 +53,7 @@ _upgrade_host_recipe() {
          upgrade_check_args:(if $source | has("upgrade_check_args") then $source.upgrade_check_args
                              else ["upgrade","--check"] end)} |
         reduce (["language","source_subdir","source_entry","source_package",
-                "source_features","source_no_default_features","source_go_tags"] +
+                "source_features","source_no_default_features","source_go_tags","source_go_ldflags"] +
                 (if $source.language | IN("go","bash")
                  then ["workspace_binaries","workspace_binaries_by_target","target_triples"] else [] end) +
                 (if $source.language == "go"
@@ -214,6 +214,10 @@ _upgrade_host_unix_run() (
         fi
         local -a compilers=()
         case "$language" in bash) compilers=(git bash) ;; go) compilers=(go) ;; rust) compilers=(cargo rustc) ;; bun|typescript) compilers=(bun) ;; esac
+        if [[ "$language" == go ]] &&
+           jq -e '.source_go_ldflags | type == "array" and length > 0' <<< "$recipe" >/dev/null; then
+            compilers+=(git)
+        fi
         for compiler in ${compilers[@]+"${compilers[@]}"}; do
             if ! command -v "$compiler" >/dev/null; then
                 _upgrade_host_error "$request" 3 "Missing worker compiler: $compiler" dependency |
@@ -274,7 +278,7 @@ DSR_UPGRADE_MODULE_LOAD
 # limits and preventing a child process from consuming future program text.
 _upgrade_host_windows_program() {
     local request="$1" encoded runtime="$_DSR_UPGRADE_REMOTE_DIR/upgrade_verify_windows.ps1"
-    local config platform primary policy
+    local config platform primary policy source_runtime="$_DSR_UPGRADE_REMOTE_DIR/install_source_windows.ps1"
     [[ -f "$runtime" && ! -L "$runtime" ]] || return 3
     command -v base64 >/dev/null && command -v tr >/dev/null || return 3
     if jq -e '.config.language == "go"' <<< "$request" >/dev/null; then
@@ -285,6 +289,13 @@ _upgrade_host_windows_program() {
     fi
     encoded=$(printf '%s' "$request" | base64 | tr -d '\r\n') || return 3
     printf '$DsrUpgradeRequest = ConvertFrom-Json -AsHashtable -InputObject ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\x27%s\x27)))\n' "$encoded"
+    # This module only defines functions. Share the installer policy without
+    # parsing PowerShell function text or carrying a second linker grammar.
+    if jq -e '.config | has("source_go_ldflags")' <<< "$request" >/dev/null; then
+        [[ -f "$source_runtime" && ! -L "$source_runtime" ]] || return 3
+        cat "$source_runtime" || return 3
+        printf '\n'
+    fi
     cat "$runtime"
 }
 
@@ -293,7 +304,7 @@ _upgrade_host_windows_program() {
 _upgrade_host_execute() (
     local host="$1" config="$2" request="$3" host_timeout="$4"
     local platform connection destination program result status=0 diagnostics work code remote_command
-    local bash_providers=null go_providers=null libc recipe
+    local bash_providers=null go_providers=null go_linker=null libc recipe='' source_commit
     local -a runner=()
     platform=$(jq -r .platform <<< "$config") || return 4
     connection=$(jq -r .connection <<< "$config") || return 4
@@ -348,11 +359,15 @@ _upgrade_host_execute() (
             select(if $platform | startswith("linux/") then IN("","gnu","musl") else . == "" end)' <<< "$result") &&
             recipe=$(jq -ce .config <<< "$request") &&
             go_providers=$(_upgrade_go_providers "$platform" "$libc" "$(jq -r .binary_name <<< "$recipe")" "$recipe") || go_providers=null
+        if jq -e '.config.source_go_ldflags | type == "array" and length > 0' <<< "$request" >/dev/null; then
+            source_commit=$(jq -er '.go_source.source_commit | strings' <<< "$result") &&
+                go_linker=$(_upgrade_go_linker_selection "$recipe" "$source_commit") || go_linker=null
+        fi
     fi
     # Accept only the selected tool, platform and version, and require the
     # worker process status to agree with its receipt. A stale or malformed
     # stdout record cannot turn a transport failure into successful checking.
-    if ! result=$(jq -ces --argjson request "$request" --argjson code "$status" --argjson providers "$bash_providers" --argjson go "$go_providers" '
+    if ! result=$(jq -ces --argjson request "$request" --argjson code "$status" --argjson providers "$bash_providers" --argjson go "$go_providers" --argjson linker "$go_linker" '
         select(length == 1) | .[0] |
         select(type == "object" and .tool == $request.tool and
             .binary == $request.config.binary_name and .verification_exit_code == $code and
@@ -367,6 +382,10 @@ _upgrade_host_execute() (
             ($request.version=="" or .latest_version == ($request.version | ltrimstr("v"))))) |
         select((.built_from_source != true or $request.config.language != "go") or
             .go_tags == ($request.config.source_go_tags // [])) |
+        select((.built_from_source != true or $request.config.language != "go") or
+            (if ($request.config.source_go_ldflags // [] | length) > 0 then
+                $linker != null and (.go_source | {source_ref,source_commit,go_ldflags,go_resolved_ldflags}) == $linker
+             else (.go_source | (has("go_ldflags") or has("go_resolved_ldflags")) | not) end)) |
         select(.status != "passed" or $request.config.language != "go" or
             (if .built_from_source == true then
                 $go != null and (.go_source.entries as $entries | ($entries | type) == "array" and
@@ -534,6 +553,7 @@ _upgrade_host_family_valid() {
     local platform="$1" config="$2" language primary
     language=$(jq -r '.language // ""' <<< "$config") || return 4
     primary=$(jq -er .binary_name <<< "$config") || return 4
+    _upgrade_go_linker_selection "$config" >/dev/null || return $?
     case "$language" in
         bash) _upgrade_bash_entries "$platform" '' "$primary" <<< "$config" >/dev/null ;;
         go) _upgrade_go_providers "$platform" '' "$primary" "$config" >/dev/null ;;
@@ -542,7 +562,7 @@ _upgrade_host_family_valid() {
 
 _upgrade_source_plan_valid() {
     local policies request platform
-    policies=$(jq -c '.checks[].request | select(.config.language | IN("bash","go"))') || return 4
+    policies=$(jq -c '.checks[].request | select((.config.language | IN("bash","go")) or (.config | has("source_go_ldflags")))') || return 4
     [[ -n "$policies" ]] || return 0
     while IFS= read -r request; do
         platform=$(jq -er .expected_platform <<< "$request") || return 4

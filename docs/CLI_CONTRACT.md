@@ -4737,6 +4737,17 @@ All selected packages must lie within `source_subdir`.
 The updater runs with the freshly built family at the front of its search path.
 `go_source.entries` records each command's name, package directory and executable
 SHA-256. A selected worker must return the full configured family.
+Explicit `source_go_ldflags` applies the installer's bounded literal linker
+policy to the whole verification family. A nonempty selection requires an
+observed Git HEAD and stamps `${version}` as `0.0.0-dev+<HEAD>` and `${commit}`
+as that full commit. The requested release version remains the updater's
+expected result. The verifier rechecks HEAD before accepting the family and
+retains `source_ref`, `source_commit`, `go_ldflags` and `go_resolved_ldflags`
+inside `go_source`. Local working edits remain permitted: this HEAD observation
+does not authenticate a clean release snapshot. Host plans freeze the exact
+linker policy, and the controller recomputes resolved flags from the returned
+commit before accepting a worker result. Invalid or mismatched policy refuses
+before the updater runs or its result is accepted.
 Go verification uses the closest `go.work` between the project and `local_path`,
 including workspaces with no root `go.mod`. A nested command can use its parent
 module. Without a repository workfile the check uses module mode. The verifier
