@@ -67,7 +67,7 @@ upgrade_verify_tool() (
 
     local binary_name
     binary_name=$(_upgrade_tool_binary_name "$tool_name")
-    local built=false build_planned=false output="" exit_code=null latest_version="" platform source_go_tags=null bash_source=null go_source=null
+    local built=false build_planned=false output="" exit_code=null latest_version="" platform source_go_tags=null bash_source=null go_source=null bun_source=null
     platform="$(uname -s | tr '[:upper:]' '[:lower:]')/$(uname -m)"
 
     # Both public output modes report the same attempt. A check that never
@@ -75,15 +75,17 @@ upgrade_verify_tool() (
     _upgrade_result() {
         local verdict="$1" error="${2:-}"
         $structured || return 0
-        # Linker evidence can contain two full bounded arrays. Stream it
-        # alongside updater output instead of exceeding a single argv limit.
-        { printf '%s\n' "$go_source"; printf '%s' "$output"; } | jq -Rsc --arg tool "$tool_name" --arg binary "$binary_name" \
+        # Stream family/linker evidence alongside updater output instead of
+        # exceeding a single argv limit for a complete source receipt.
+        { printf '%s\n' "$go_source" "$bun_source"; printf '%s' "$output"; } | jq -Rsc --arg tool "$tool_name" --arg binary "$binary_name" \
             --arg platform "$platform" --arg status "$verdict" --arg error "$error" \
             --arg expected "${version#v}" --arg latest "$latest_version" \
             --argjson dry_run "$dry_run" --argjson built "$built" \
             --argjson plan "$build_planned" --argjson code "$exit_code" --argjson go_tags "$source_go_tags" --argjson bash_source "$bash_source" '
             index("\n") as $boundary | . as $payload |
             ($payload[:$boundary] | fromjson) as $go_source | $payload[$boundary+1:] |
+            index("\n") as $boundary | . as $payload |
+            ($payload[:$boundary] | fromjson) as $bun_source | $payload[$boundary+1:] |
             {tool:$tool, binary:$binary, platform:$platform, status:$status,
              dry_run:$dry_run, built_from_source:$built, build_planned:$plan,
              found_asset:($status == "passed"), exit_code:$code,
@@ -92,6 +94,7 @@ upgrade_verify_tool() (
              + (if $built and $go_tags != null then {go_tags:$go_tags} else {} end)
              + (if $built and $bash_source != null then {bash_source:$bash_source} else {} end)
              + (if $built and $go_source != null then {go_source:$go_source} else {} end)
+             + (if $built and $bun_source != null then {bun_source:$bun_source} else {} end)
              + (if $error == "" then {} else {error:$error} end)'
     }
 
@@ -139,7 +142,8 @@ upgrade_verify_tool() (
             if ((build_status == 0)); then
                 bin_path=$(jq -er .path <<< "$build_result") &&
                     bash_source=$(jq -c .bash_source <<< "$build_result") &&
-                    go_source=$(jq -c .go_source <<< "$build_result") || build_status=6
+                    go_source=$(jq -c .go_source <<< "$build_result") &&
+                    bun_source=$(jq -c .bun_source <<< "$build_result") || build_status=6
             fi
 
             if [[ "$build_status" != 0 || -z "$bin_path" || ! -f "$bin_path" ||
@@ -211,6 +215,8 @@ upgrade_verify_tool() (
         command=(env -u BASH_ENV -u ENV "PATH=$built_tmpdir:$PATH" "$BASH" --noprofile --norc -p -- "$bin_path" "${check_args[@]}")
     elif [[ "$go_source" != null ]]; then
         command=(env "PATH=$built_tmpdir:$PATH" "${command[@]}")
+    elif [[ "$bun_source" != null ]]; then
+        command=(env -u NODE_OPTIONS -u BUN_OPTIONS "PATH=$built_tmpdir:$PATH" "${command[@]}")
     fi
     output=$(run_with_timeout "$UPGRADE_VERIFY_TIMEOUT" "${command[@]}" 2>&1) || exit_code=$?
     latest_version=$(_upgrade_extract_latest_version "$output")
@@ -654,63 +660,63 @@ _upgrade_find_repo_dir() {
     return 1
 }
 
-# Build the primary Bun executable with the same entry, lockfile and workspace
+# Build the selected Bun family with the same entries, lockfile and workspace
 # admission used by generated source installers. This checks a local checkout;
 # it does not install a compiler, replace an installed tool or attest a release.
 _upgrade_build_bun_tool() (
-    local tool_name="$1" repo_dir="$2" binary_name="$3" tmpdir="$4"
-    local config_file="${ACT_REPOS_DIR:-${DSR_CONFIG_DIR:-$HOME/.config/dsr}/repos.d}/$tool_name.yaml"
-    local source_dir configuration subdir entry language tree output built status=0
-    local _ISB_CHECKOUT_ROOT _ISB_INSTALL_TOOLCHAIN=false
-    local limit="${DSR_BUILD_TIMEOUT:-3600}"
-    command -v jq >/dev/null && command -v yq >/dev/null &&
+    local configuration="$1" root="$2" tree="$3" binary_name="$4" entry="$5" work="$6" limit="$7"
+    local language platform libc='' family names selected output built status=0 index name path digest relative
+    local _ISB_CHECKOUT_ROOT="$root" _ISB_INSTALL_TOOLCHAIN=false
+    local -a binaries=() entries=() outputs=()
+    command -v jq >/dev/null &&
         command -v git >/dev/null && command -v ps >/dev/null || return 3
     [[ "$limit" =~ ^[1-9][0-9]{0,4}$ ]] || return 4
-    source_dir="${_DSR_UPGRADE_VERIFY_DIR:-}"
-    [[ "$source_dir" == /* && -d "$source_dir" && ! -L "$source_dir" ]] || return 3
-    # shellcheck source=SCRIPTDIR/install_source.sh
-    source "$source_dir/install_source.sh" || return 3
-    _isb_name "$binary_name" && [[ "$binary_name" != *..* ]] || return 4
-    [[ -f "$config_file" && ! -L "$config_file" ]] || return 4
-    if ! declare -F _config_read_single_mapping_json >/dev/null; then
-        # shellcheck source=SCRIPTDIR/config.sh
-        source "$source_dir/config.sh" || return 3
+    language=$(jq -er '.language | select(. == "bun" or . == "typescript")' <<< "$configuration") || return 4
+    platform=$(_upgrade_host_platform) || return 4
+    if [[ "$platform" == linux/* ]] &&
+       jq -e '.workspace_binaries_by_target | type == "object"' <<< "$configuration" >/dev/null; then
+        # shellcheck source=SCRIPTDIR/toolchain_detect.sh
+        source "$_DSR_UPGRADE_VERIFY_DIR/toolchain_detect.sh" || return 3
+        libc=$(_tc_bootstrap_linux_libc 2>/dev/null) || status=$?
+        if ((status == 5 || status == 124 || status >= 129)); then return 5; fi
+        ((status == 0)) || libc=''
     fi
-    configuration=$(_config_read_single_mapping_json "$config_file") || return $?
-    configuration=$(jq -ce '
-        {language:.language,
-         subdir:(if has("source_subdir") then .source_subdir else "." end),
-         entry:(if has("source_entry") then .source_entry else "" end),
-         package:(if has("source_package") then .source_package else "" end)} |
-        select((.language == "bun" or .language == "typescript") and
-               (.subdir|type == "string" and length > 0) and
-               (.entry|type == "string") and .package == "")
-    ' <<< "$configuration") || return 4
-    language=$(jq -r .language <<< "$configuration") || return 4
-    subdir=$(jq -r .subdir <<< "$configuration") || return 4
-    entry=$(jq -r .entry <<< "$configuration") || return 4
-    _ISB_CHECKOUT_ROOT=$(cd "$repo_dir" && pwd -P) || return 4
-    _isb_path_in_tree "$_ISB_CHECKOUT_ROOT" "$subdir" || return 4
-    [[ -z "$entry" ]] || _isb_relative_path "$entry" || return 4
-    tree="$_ISB_CHECKOUT_ROOT"
-    [[ "$subdir" == . ]] || tree+="/$subdir"
-    [[ -d "$tree" ]] || return 4
-    output="$tmpdir/.build"
+    family=$(_upgrade_source_family "$platform" "$libc" "$binary_name" <<< "$configuration") || return 4
+    names=$(jq -er '.[]' <<< "$family") || return 4
+    mapfile -t binaries <<< "$names"
+    selected=$(_isb_source_entries "$language" "$tree" "$binary_name" "$entry" "${binaries[@]}") || return $?
+    mapfile -t entries <<< "$selected"
+    [[ "${#entries[@]}" == "${#binaries[@]}" ]] || return 4
+    output="$work/.build"
     mkdir "$output" || return 1
-    built=$(_isb_compile "$language" "$tree" "$output" "$binary_name" "$entry" '' "$limit") || status=$?
+    status=0
+    built=$(_isb_compile "$language" "$tree" "$output" "$binary_name" "$entry" '' "$limit" "${binaries[@]}") || status=$?
     if ((status != 0)); then
         log_error "Bun source verification build failed; diagnostics: $output"
         local log
-        for log in "$output/compiler.log" "$output/bun-project.log" "$output/dependencies.log" "$output/build.log"; do
+        for log in "$output/compiler.log" "$output/bun-project.log" "$output/dependencies.log" "$output/build.log" "$output"/build-*.log; do
             [[ ! -f "$log" || -L "$log" ]] || tail -n 20 "$log" >&2
         done
         return "$status"
     fi
-    [[ "$built" == "$output/bin/$(_isb_binary_name "$binary_name")" && -f "$built" &&
-       -s "$built" && -x "$built" && ! -L "$built" ]] || return 6
-    # The public verifier owns this whole attempt directory. Keep its primary
-    # at the existing cleanup boundary, while compiler logs stay in build/.
-    cp -p -- "$built" "$tmpdir/$binary_name" || return 1
+    mapfile -t outputs <<< "$built"
+    [[ "${#outputs[@]}" == "${#binaries[@]}" ]] || return 6
+    for index in "${!binaries[@]}"; do
+        name=${binaries[index]}
+        path="$output/bin/$(_isb_binary_name "$name")" || return 4
+        [[ "${outputs[index]}" == "$path" && -f "$path" && -s "$path" &&
+           -x "$path" && ! -L "$path" ]] || return 6
+        # Keep every command at the public verifier's existing cleanup
+        # boundary so the updater can resolve its fresh companions by name.
+        mv -- "$path" "$work/$name" || return 1
+        digest=$(_isb_sha256 "$work/$name") || return 6
+        relative=${entries[index]}
+        [[ "$tree" == "$root" ]] || relative="${tree#"$root"/}/$relative"
+        jq -nc --arg name "$name" --arg entry "$relative" --arg sha "$digest" \
+            '{name:$name,entry:$entry,sha256:$sha}' >> "$output/providers.jsonl" || return 1
+    done
+    jq -nc --arg libc "$libc" --slurpfile entries "$output/providers.jsonl" \
+        '{libc:$libc,entries:$entries}'
 )
 
 # Read Cargo feature options without evaluating configuration as shell source.
@@ -1002,7 +1008,7 @@ _upgrade_build_tool() (
     local binary_name="${3:-$tool_name}"
     local source_dir configuration='{}' selection config_file root tree subdir entry package language
     local cargo_arguments limit="${DSR_BUILD_TIMEOUT:-3600}" status=0 log_file selected go_tags_json go_tags_text go_tag_list
-    local bash_evidence=null go_evidence=null
+    local bash_evidence=null go_evidence=null bun_evidence=null
     local -a cargo_options=() go_tags=() go_options=()
     command -v jq >/dev/null && command -v ps >/dev/null || return 3
     [[ "$limit" =~ ^[1-9][0-9]{0,4}$ ]] || return 4
@@ -1112,7 +1118,7 @@ _upgrade_build_tool() (
         bash_evidence=$(_upgrade_build_bash_tool "$configuration" "$binary_name" "$root" "$tree" "$entry" "$tmpdir" "$limit") || return $?
     elif [[ "$language" == bun || "$language" == typescript ]]; then
         log_debug "Building Bun/TypeScript project..."
-        _upgrade_build_bun_tool "$tool_name" "$repo_dir" "$binary_name" "$tmpdir" || return $?
+        bun_evidence=$(_upgrade_build_bun_tool "$configuration" "$root" "$tree" "$binary_name" "$entry" "$tmpdir" "$limit") || return $?
     elif [[ "$language" == go ]]; then
         command -v go >/dev/null || return 3
         if [[ -z "$go_work" && -z "$go_mod" ]]; then
@@ -1180,8 +1186,8 @@ _upgrade_build_tool() (
 
     if ((status == 0)) && [[ -f "$bin_path" && -s "$bin_path" && -x "$bin_path" && ! -L "$bin_path" ]]; then
         if [[ "${4:-}" == --report ]]; then
-            printf '%s\n' "$go_evidence" | jq -c --arg path "$bin_path" --argjson bash_source "$bash_evidence" \
-                '{path:$path,bash_source:$bash_source,go_source:.}' || return 1
+            printf '%s\n' "$go_evidence" "$bun_evidence" | jq -cs --arg path "$bin_path" --argjson bash_source "$bash_evidence" \
+                '{path:$path,bash_source:$bash_source,go_source:.[0],bun_source:.[1]}' || return 1
         else
             printf '%s\n' "$bin_path"
         fi

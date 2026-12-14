@@ -4769,10 +4769,22 @@ Bun/TypeScript requires an installed Bun compiler and
 uses the source installer's entry, frozen-lock and workspace rules: `source_subdir`
 selects the project, `source_entry` selects the primary entry when present, and
 otherwise the exact `binary_name` entry or scalar `bin` in `package.json` applies.
+`workspace_binaries` and the selected `workspace_binaries_by_target` override
+define the complete executable family. The primary may use `source_entry`;
+each companion must have its own exact name in the package's `bin` map. Every
+provider is admitted before dependency installation, one frozen install serves
+the family, and every selected command must compile successfully before the
+updater runs. The staged directory leads the updater's `PATH`, so companion
+commands resolve to their freshly built executables even after a directory
+change. Ambient `NODE_OPTIONS` and `BUN_OPTIONS` are cleared for the updater.
 The selected package manifest and `bun.lock` or `bun.lockb` must be committed and
 unchanged. A nested workspace uses its admitted root lock and selected member.
 Missing or unsafe entries, changed or inconsistent locks and compilation errors
 fail verification before executing the update command.
+Successful source builds report `bun_source.libc` and ordered
+`bun_source.entries`, each with the configured `name`, checkout-relative
+`entry`, and staged executable `sha256`. This is local verification evidence;
+it does not attest a release snapshot.
 
 Source dependency installation, Go package inspection and compilation use
 `DSR_BUILD_TIMEOUT` (default 3600 seconds per operation). A stopped or timed-out
@@ -4850,14 +4862,21 @@ particular host. An unmapped `local_path` is interpreted on that host.
 Unix workers use that checkout to build Go, Rust or Bun/TypeScript executables
 or to stage the selected Bash scripts. Windows source verification supports
 Go, Rust, Bun and TypeScript, including the selected source subdirectory/entry,
-Cargo package, binary and features. Bun selects an explicit `source_entry`,
-the exact configured binary in a `package.json` bin map, or a scalar bin entry.
+Cargo package, binary and features. Bun builds the selected complete executable
+family using an explicit `source_entry` for the primary, its exact name in a
+`package.json` bin map, or a scalar bin entry. Companions require their own bin
+map entries. Windows names retain their configured spelling in receipts; the
+`.exe` suffix is removed only for provider lookup and added to output files.
 It requires installed Bun/Git and committed unchanged manifest, lock and entry
 files; ancestor workspace locks require genuine workspace membership. Dependency
 installation is frozen, ambient Node/Bun preloads are cleared, compilation uses
 fresh output, and selected source inputs are rechecked before updater execution.
 Native Windows Bun output selects the x64 baseline or ARM64 target to match the
-observed operating system architecture. Windows source paths
+observed operating system architecture. Frozen host plans retain the complete
+family selection. The controller rejects successful source receipts with
+missing, extra, reordered or renamed family members, unsafe or out-of-package
+entry paths, a mismatched explicit primary entry, or malformed output hashes.
+Windows source paths
 must be drive-qualified absolute paths such as `C:/projects/ntm`.
 Builds use the host's installed compiler and a fresh temporary output directory.
 No installed executable is replaced.

@@ -386,9 +386,27 @@ function Assert-DsrUpgradeBunInputs {
     }
 }
 
-function Build-DsrUpgradeBunExecutable {
+function Build-DsrUpgradeBunExecutables {
     param([string]$Root, [string]$Tree, [string]$Entry, [string]$Name, [string]$Output,
-        [string]$Work, [Diagnostics.Stopwatch]$Clock, [int]$Timeout)
+        [string]$Work, [Diagnostics.Stopwatch]$Clock, [int]$Timeout, [object[]]$Names)
+    # The controller selects the platform/variant family. Direct worker calls
+    # retain their conventional primary when no family was supplied.
+    if ($null -eq $Names -or $Names.Count -eq 0) {
+        Stop-DsrUpgradeVerification 'Missing Bun executable family' 4
+    }
+    $members = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $family = foreach ($configuredName in $Names) {
+        if ($configuredName -isnot [string]) { Stop-DsrUpgradeVerification 'Invalid Bun executable name' 4 }
+        $member = $configuredName -replace '(?i)\.exe$', ''
+        if ($member -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._+-]{0,254}\z' -or $member.Contains('..') -or
+            $member.EndsWith('.') -or $member.EndsWith('.sha256', [StringComparison]::OrdinalIgnoreCase) -or
+            $member -match '^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)' -or
+            ($member.Length + 4) -gt 255 -or -not $members.Add($member)) {
+            Stop-DsrUpgradeVerification 'Invalid or duplicate Bun executable name' 4
+        }
+        @{ name = $configuredName; member = $member }
+    }
+    if (-not $members.Contains($Name)) { Stop-DsrUpgradeVerification 'Missing primary Bun executable' 4 }
     $compiler = Find-DsrUpgradeApplication bun
     $git = Find-DsrUpgradeApplication git
     if (-not $compiler -or -not $git) { Stop-DsrUpgradeVerification 'Bun source verification requires installed Bun and Git' 3 }
@@ -413,21 +431,27 @@ function Build-DsrUpgradeBunExecutable {
     $manifestFile = Get-DsrUpgradeBunFile $build $Tree 'package.json'
     $evidence.Add($manifestFile)
     $manifest = Read-DsrUpgradeBunManifest $manifestFile.path
-    if (-not $Entry) {
-        $bins = $manifest['bin']
-        $selectedEntry = $null
-        if ($bins -is [Collections.IDictionary]) {
-            $matches = @($bins.Keys | Where-Object { $_ -ceq $Name })
-            if ($matches.Count -eq 1) { $selectedEntry = $bins[$matches[0]] }
-        } elseif ($bins -is [string]) { $selectedEntry = $bins }
-        if ($selectedEntry -isnot [string] -or -not $selectedEntry) {
-            Stop-DsrUpgradeVerification 'Select a Bun primary entry with source_entry or its exact package.json bin' 4
+    # Resolve every requested provider before dependency code or a compiler
+    # can run. A scalar bin supplies only the primary, never its companions.
+    $plan = foreach ($selection in $family) {
+        $primary = $selection.member.Equals($Name, [StringComparison]::OrdinalIgnoreCase)
+        $selectedEntry = if ($primary -and $Entry) { $Entry } else { $null }
+        if ($null -eq $selectedEntry) {
+            $bins = $manifest['bin']
+            if ($bins -is [Collections.IDictionary]) {
+                $matches = @($bins.Keys | Where-Object { $_ -ceq $selection.member })
+                if ($matches.Count -eq 1) { $selectedEntry = $bins[$matches[0]] }
+            } elseif ($primary -and $bins -is [string]) { $selectedEntry = $bins }
         }
-        $Entry = $selectedEntry
+        if ($selectedEntry -isnot [string] -or -not $selectedEntry) {
+            Stop-DsrUpgradeVerification ('Select a Bun entry with source_entry for the primary or its exact package.json bin: ' + $selection.name) 4
+        }
+        if ($selectedEntry.StartsWith('./', [StringComparison]::Ordinal)) { $selectedEntry = $selectedEntry.Substring(2) }
+        $provider = Get-DsrUpgradeBunFile $build $Tree $selectedEntry
+        $evidence.Add($provider)
+        @{ name = $selection.name; entry = $provider.relative; operand = './' + $selectedEntry;
+            output = $(if ($primary) { $Output } else { [IO.Path]::Combine($Work, $selection.member + '.exe') }) }
     }
-    if (-not $Entry) { Stop-DsrUpgradeVerification 'Select a Bun primary entry with source_entry or its exact package.json bin' 4 }
-    if ($Entry.StartsWith('./', [StringComparison]::Ordinal)) { $Entry = $Entry.Substring(2) }
-    $evidence.Add((Get-DsrUpgradeBunFile $build $Tree $Entry))
     $comparison = if ([OperatingSystem]::IsWindows()) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
     $dependencyRoot = $Tree
     while ($true) {
@@ -477,11 +501,22 @@ function Build-DsrUpgradeBunExecutable {
         }
         $arguments += '--target=' + $target
     }
-    $arguments += @('--outfile', $Output, ('./' + $Entry))
-    $null = Invoke-DsrUpgradeBunOperation $build $compiler $arguments $Tree 'Bun verification compilation' 6 $environment
-    Assert-DsrUpgradeBunInputs $build $evidence.ToArray()
-    try { $null = Resolve-DsrUpgradeSourcePath $Work ([IO.Path]::GetFileName($Output)) }
-    catch { Stop-DsrUpgradeVerification 'Bun compilation did not produce a regular executable' 6 }
+    foreach ($job in $plan) {
+        $null = Invoke-DsrUpgradeBunOperation $build $compiler ($arguments + @('--outfile', $job.output, $job.operand)) $Tree 'Bun verification compilation' 6 $environment
+        Assert-DsrUpgradeBunInputs $build $evidence.ToArray()
+    }
+    # Capture the complete family after the last compilation. A later build
+    # cannot leave an earlier member missing or replace it with a linked file.
+    $receipts = foreach ($job in $plan) {
+        try { $artifact = Resolve-DsrUpgradeSourcePath $Work ([IO.Path]::GetFileName($job.output)) }
+        catch { Stop-DsrUpgradeVerification 'Bun compilation did not produce a regular executable' 6 }
+        if ((Get-Item -LiteralPath $artifact -Force).Length -le 0) {
+            Stop-DsrUpgradeVerification 'Bun build produced an empty executable' 6
+        }
+        @{ name = $job.name; entry = $job.entry;
+            sha256 = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant() }
+    }
+    return @{ libc = ''; entries = @($receipts) }
 }
 
 # The installer module is definitions-only. Transport bundles it when this
@@ -762,7 +797,16 @@ function Build-DsrUpgradeExecutable {
         if ($package -or $Config.Contains('source_features') -or $Config.Contains('source_no_default_features')) {
             Stop-DsrUpgradeVerification 'Cargo source selections cannot be used for Bun or TypeScript' 4
         }
-        Build-DsrUpgradeBunExecutable $root $tree $entry $name $output $Work $clock $Timeout
+        if ($Config.Contains('bun_updater_names')) {
+            if ($Config.bun_updater_names -isnot [array] -or $Config.bun_updater_names.Count -eq 0) {
+                Stop-DsrUpgradeVerification 'Missing Bun executable family' 4
+            }
+            $bunNames = @($Config.bun_updater_names)
+        } elseif ($Config.Contains('workspace_binaries') -or $Config.Contains('workspace_binaries_by_target')) {
+            Stop-DsrUpgradeVerification 'Bun workspace verification requires the selected executable family' 4
+        } else { $bunNames = @($Binary) }
+        $bunEvidence = Build-DsrUpgradeBunExecutables $root $tree $entry $name $output $Work $clock $Timeout $bunNames
+        if ($null -ne $BuildEvidence) { $BuildEvidence['bun_source'] = $bunEvidence }
     } else {
         Stop-DsrUpgradeVerification 'Windows source verification supports Go, Rust, Bun and TypeScript' 3
     }
@@ -847,11 +891,15 @@ function Invoke-DsrUpgradeRequest {
             $result.built_from_source = $true
             if ($buildEvidence.Contains('go_tags')) { $result['go_tags'] = @($buildEvidence.go_tags) }
             if ($buildEvidence.Contains('go_source')) { $result['go_source'] = $buildEvidence.go_source }
+            if ($buildEvidence.Contains('bun_source')) { $result['bun_source'] = $buildEvidence.bun_source }
         }
         $checkEnvironment = @{}
-        if ($result.Contains('go_source')) { $checkEnvironment['PATH'] = $work + [IO.Path]::PathSeparator + $env:PATH }
+        if ($result.Contains('go_source') -or $result.Contains('bun_source')) {
+            $checkEnvironment['PATH'] = $work + [IO.Path]::PathSeparator + $env:PATH
+        }
         if ($result.built_from_source -and $config['language'] -cin @('bun', 'typescript')) {
-            $checkEnvironment = @{ NODE_OPTIONS = $null; BUN_OPTIONS = $null }
+            $checkEnvironment['NODE_OPTIONS'] = $null
+            $checkEnvironment['BUN_OPTIONS'] = $null
         }
         $checked = Invoke-DsrUpgradeCommand $application $arguments $work $work $Request.check_timeout -Environment $checkEnvironment
         $result.exit_code = $checked.exit_code

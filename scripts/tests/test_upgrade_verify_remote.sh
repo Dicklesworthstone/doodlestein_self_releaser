@@ -6,14 +6,20 @@
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P) || exit 1
-for dependency in bash jq yq python3 go; do
+compiler=go
+[[ ${1:-} != --bun-family-only ]] || compiler=bun
+for dependency in bash jq yq python3 "$compiler"; do
     command -v "$dependency" >/dev/null || { printf 'SKIP: %s is required\n' "$dependency"; exit 0; }
 done
 if ! deadline=$(command -v timeout || command -v gtimeout); then
     printf 'SKIP: timeout or gtimeout is required\n'
     exit 0
 fi
-go version >/dev/null 2>&1 || { printf 'SKIP: an executable Go compiler is required\n'; exit 0; }
+if [[ "$compiler" == go ]]; then
+    go version >/dev/null 2>&1 || { printf 'SKIP: an executable Go compiler is required\n'; exit 0; }
+else
+    bun --version >/dev/null 2>&1 || { printf 'SKIP: an executable Bun compiler is required\n'; exit 0; }
+fi
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/dsr-upgrade-hosts.XXXXXXXX") || exit 1
 WORK=$(cd "$WORK" && pwd -P) || exit 1
 printf 'Fixtures: %s\n' "$WORK"
@@ -118,14 +124,16 @@ func main() {
 }
 EOF
 }
-make_source "$WORK/local-source" local || exit 1
-make_source "$WORK/remote-source" remote || exit 1
-make_source "$WORK/installed-source" installed || exit 1
-# Warm the genuine compiler once and install a fixture executable. Later
-# --build-from-source checks must ignore these installed bytes.
-if ! (cd "$WORK/installed-source/module" && go build -o "$WORK/bin/upgrade-demo" ./cmd/upgrader) > "$WORK/compiler.log" 2>&1; then
-    cat "$WORK/compiler.log" >&2
-    exit 1
+if [[ "$compiler" == go ]]; then
+    make_source "$WORK/local-source" local || exit 1
+    make_source "$WORK/remote-source" remote || exit 1
+    make_source "$WORK/installed-source" installed || exit 1
+    # Warm the genuine compiler once and install a fixture executable. Later
+    # --build-from-source checks must ignore these installed bytes.
+    if ! (cd "$WORK/installed-source/module" && go build -o "$WORK/bin/upgrade-demo" ./cmd/upgrader) > "$WORK/compiler.log" 2>&1; then
+        cat "$WORK/compiler.log" >&2
+        exit 1
+    fi
 fi
 export PATH="$WORK/transport:$WORK/bin:$ORIGINAL_PATH"
 
@@ -194,6 +202,34 @@ if [[ "${DSR_UPGRADE_FIXTURE_TRANSPORT:-normal}" == wrong-go-tags ]]; then
     printf '%s\n' "$result" | jq -c '.go_tags=["changed.in.transit"]' || exit 64
     exit "$status"
 fi
+if [[ "${DSR_UPGRADE_FIXTURE_TRANSPORT:-normal}" == capture-bun ]]; then
+    status=0
+    bash --noprofile --norc -c "$*" > "$DSR_UPGRADE_FIXTURE_BUN_RECEIPT" || status=$?
+    cat "$DSR_UPGRADE_FIXTURE_BUN_RECEIPT"
+    exit "$status"
+fi
+if [[ "${DSR_UPGRADE_FIXTURE_TRANSPORT:-normal}" == bun-receipt-* ]]; then
+    # Reuse only the real completed worker result above. These mutations test
+    # controller admission without repeating two costly native compilations.
+    cat >/dev/null
+    case "$DSR_UPGRADE_FIXTURE_TRANSPORT" in
+        bun-receipt-valid) filter='.' ;;
+        bun-receipt-missing) filter='del(.bun_source.entries[1])' ;;
+        bun-receipt-extra) filter='.bun_source.entries += [.bun_source.entries[1]]' ;;
+        bun-receipt-reordered) filter='.bun_source.entries |= reverse' ;;
+        bun-receipt-renamed) filter='.bun_source.entries[1].name="unselected-helper"' ;;
+        bun-receipt-primary) filter='.bun_source.entries[0].entry="packages/tool/src/default.ts"' ;;
+        bun-receipt-outside) filter='.bun_source.entries[1].entry="packages/other/helper.ts"' ;;
+        bun-receipt-parent) filter='.bun_source.entries[1].entry="packages/tool/../other/helper.ts"' ;;
+        bun-receipt-hash) filter='.bun_source.entries[1].sha256="not-a-hash"' ;;
+        bun-receipt-libc) filter='.bun_source.libc="unknown"' ;;
+        bun-receipt-absent) filter='del(.bun_source)' ;;
+        bun-receipt-installed) filter='.built_from_source=false' ;;
+        *) exit 64 ;;
+    esac
+    jq -c "$filter" "$DSR_UPGRADE_FIXTURE_BUN_RECEIPT" || exit 64
+    exit 0
+fi
 exec bash --noprofile --norc -c "$*"
 EOF
 chmod +x "$WORK/transport/ssh" || exit 1
@@ -228,6 +264,121 @@ run_prepared_plan() {
         upgrade_verify_hosts_plan "$plan" --json
     ' _ "$ROOT" "$1" > "$CASE/stdout" 2> "$CASE/stderr" || STATUS=$?
 }
+
+test_bun_family() {
+    local source="$WORK/bun-source" plan="$WORK/bun-plan.json" fault
+    export DSR_UPGRADE_FIXTURE_REAL_BUN DSR_UPGRADE_FIXTURE_BUN_RECEIPT="$WORK/bun-worker.json"
+    export DSR_UPGRADE_FIXTURE_BUN_INSTALLS="$WORK/bun-installs.log" DSR_UPGRADE_FIXTURE_BUN_BUILDS="$WORK/bun-builds.log"
+    export DSR_UPGRADE_FIXTURE_DECOY="$WORK/ambient-helper.log" DSR_UPGRADE_FIXTURE_CHDIR="$WORK"
+    DSR_UPGRADE_FIXTURE_REAL_BUN=$(command -v bun) || return 1
+    mkdir -p "$source/packages/tool/src" || return 1
+    printf '{"name":"host-family-root","private":true,"workspaces":["packages/*"]}\n' > "$source/package.json"
+    cat > "$source/packages/tool/package.json" <<'EOF'
+{"name":"bun-host-family","version":"1.0.0","bin":{"bun-updater":"src/default.ts","bun-helper":"./src/helper.ts"}}
+EOF
+    cat > "$source/packages/tool/src/updater.ts" <<'EOF'
+import { appendFileSync } from "node:fs";
+process.chdir(process.env.DSR_UPGRADE_FIXTURE_CHDIR!);
+const child = Bun.spawnSync(["bun-helper"], { env: process.env });
+const helper = child.stdout.toString().trim();
+if (child.exitCode !== 0 || helper !== "fresh-bun-helper") process.exit(64);
+if (process.argv.slice(2).join(" ") !== "update --check") process.exit(65);
+appendFileSync(process.env.DSR_UPGRADE_FIXTURE_LOG!, JSON.stringify({ helper, cwd: process.cwd() }) + "\n");
+console.log("Latest version: 1.2.3\nUpdate available");
+EOF
+    printf 'console.log("fresh-bun-helper");\n' > "$source/packages/tool/src/helper.ts"
+    printf 'process.exit(91);\n' > "$source/packages/tool/src/default.ts"
+    (cd "$source" && "$DSR_UPGRADE_FIXTURE_REAL_BUN" install --ignore-scripts) > "$WORK/bun-lock.log" 2>&1 || return 1
+    git -C "$source" init -q || return 1
+    git -C "$source" add package.json bun.lock packages/tool/package.json packages/tool/src || return 1
+    git -C "$source" -c user.name='DSR fixture' -c user.email='fixture@example.invalid' commit -qm 'Bun updater family fixture' || return 1
+    cat > "$WORK/bin/bun-helper" <<'EOF'
+#!/usr/bin/env bash
+printf 'ambient helper ran\n' >> "$DSR_UPGRADE_FIXTURE_DECOY"
+exit 79
+EOF
+    cat > "$WORK/bin/bun" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+    install) printf '%s\n' "$*" >> "$DSR_UPGRADE_FIXTURE_BUN_INSTALLS" ;;
+    build) printf '%s\n' "$*" >> "$DSR_UPGRADE_FIXTURE_BUN_BUILDS" ;;
+esac
+exec "$DSR_UPGRADE_FIXTURE_REAL_BUN" "$@"
+EOF
+    chmod +x "$WORK/bin/bun" "$WORK/bin/bun-helper" || return 1
+    jq -n --arg source "$source" --arg platform "$PLATFORM" '{
+        language:"typescript",binary_name:"bun-updater",local_path:$source,
+        source_subdir:"packages/tool",source_entry:"src/updater.ts",upgrade_check_args:["update","--check"],
+        workspace_binaries:["bun-updater","bun-helper","unused-helper"],
+        workspace_binaries_by_target:{($platform):["bun-updater","bun-helper"]}
+    }' > "$ACT_REPOS_DIR/bun-demo.yaml" || return 1
+
+    new_case bun-family-plan
+    run_module bun-demo --host remote --version 1.2.3 --build-from-source --prepare-plan
+    check 'Bun family plan preserves all selected-family fields' report_is \
+        '.checks[0].request.config | .workspace_binaries == ["bun-updater","bun-helper","unused-helper"] and
+            (.workspace_binaries_by_target | length == 1) and .source_entry == "src/updater.ts"'
+    check 'Bun family planning does not execute a host or updater' no_execution
+    [[ "$STATUS" == 0 ]] || return 1
+    cp "$CASE/stdout" "$plan" || return 1
+    printf '{"language":"bun","binary_name":"changed","workspace_binaries":"invalid"}\n' > "$ACT_REPOS_DIR/bun-demo.yaml"
+
+    new_case bun-family-frozen
+    DSR_UPGRADE_FIXTURE_TRANSPORT=capture-bun run_prepared_plan "$plan"
+    check 'frozen host plan builds and executes the real complete Bun family' test "$STATUS" -eq 0
+    check 'fresh Bun helper resolves through private PATH after changing directory' jq -es \
+        'length == 1 and .[0].helper == "fresh-bun-helper"' "$CASE/updater.jsonl"
+    check 'ambient installed helper is never invoked' test ! -e "$DSR_UPGRADE_FIXTURE_DECOY"
+    check 'one frozen dependency install serves both compiled commands' bash -c \
+        '[[ $(wc -l < "$1") -eq 1 && $(cat "$1") == "install --frozen-lockfile" && $(wc -l < "$2") -eq 2 ]]' \
+        _ "$DSR_UPGRADE_FIXTURE_BUN_INSTALLS" "$DSR_UPGRADE_FIXTURE_BUN_BUILDS"
+    check 'host receipt binds configured names to distinct source entries and output hashes' report_is \
+        '.summary.passed == 1 and .checks[0].built_from_source == true and
+         (.checks[0].bun_source.entries | map({name,entry})) == [
+           {name:"bun-updater",entry:"packages/tool/src/updater.ts"},
+           {name:"bun-helper",entry:"packages/tool/src/helper.ts"}] and
+         (.checks[0].bun_source.entries | all(.[]; .sha256 | test("^[0-9a-f]{64}$")))'
+    [[ "$STATUS" == 0 ]] || return 1
+
+    new_case bun-receipt-control
+    DSR_UPGRADE_FIXTURE_TRANSPORT=bun-receipt-valid run_prepared_plan "$plan"
+    check 'unchanged completed worker evidence passes controller admission' test "$STATUS" -eq 0
+    for fault in missing extra reordered renamed primary outside parent hash libc absent installed; do
+        new_case "bun-receipt-$fault"
+        DSR_UPGRADE_FIXTURE_TRANSPORT="bun-receipt-$fault" run_prepared_plan "$plan"
+        check "Bun $fault receipt cannot certify the selected family" test "$STATUS" -ne 0
+        check "Bun $fault receipt returns an explicit transport evidence failure" report_is \
+            '.summary.passed == 0 and .checks[0].phase == "transport"'
+    done
+
+    new_case bun-family-invalid-plan
+    jq '.checks[0].request.config.workspace_binaries_by_target |= with_entries(.value=["bun-updater","bun-updater"])' \
+        "$plan" > "$CASE/plan.json" || return 1
+    run_prepared_plan "$CASE/plan.json"
+    check 'duplicate Bun family members refuse retained-plan admission' test "$STATUS" -eq 4
+    check 'invalid retained Bun family starts no worker' no_execution
+
+    new_case bun-family-windows-selection
+    jq '.checks[0].request | .expected_platform="windows/amd64" |
+        .config.workspace_binaries=["Bun-Updater.exe","bun-helper.exe"] |
+        .config.binary_name="Bun-Updater.exe" | .config.workspace_binaries_by_target={}' "$plan" > "$CASE/request.json" || return 1
+    bash -c 'source "$1/src/upgrade_verify_remote.sh" || exit 3;
+        _upgrade_host_windows_program "$(cat "$2")"' _ "$ROOT" "$CASE/request.json" > "$CASE/program.ps1" || return 1
+    python3 - "$CASE/program.ps1" <<'PY'
+import base64, json, pathlib, re, sys
+program = pathlib.Path(sys.argv[1]).read_text()
+payload = re.search(r"FromBase64String\('([^']+)'\)", program).group(1)
+request = json.loads(base64.b64decode(payload))
+assert request["config"]["bun_updater_names"] == ["Bun-Updater.exe", "bun-helper.exe"]
+PY
+    check 'Windows worker transport freezes exact configured executable identities' test "$?" -eq 0
+}
+
+if [[ "${1:-}" == --bun-family-only ]]; then
+    test_bun_family || exit $?
+    printf 'Bun family host verification: %s checks, %s failures\n' "$checks" "$failures"
+    [[ $failures -eq 0 ]]; exit $?
+fi
 
 # The SSH boundary adapter still executes the complete bundled worker and real
 # Go compiler. Distinct conditional source bytes prove tags cross the request,

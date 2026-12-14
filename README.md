@@ -2847,8 +2847,9 @@ standalone PowerShell worker and do not need Bash, jq, yq, or an installed DSR.
 The runner checks the observed OS/architecture against the selected host before
 running the updater. An unavailable host never falls back to checking locally.
 
-With `--build-from-source`, the worker compiles the configured primary
-executable in a temporary output directory. It uses that host's checkout and
+With `--build-from-source`, the worker compiles fresh executables in a temporary
+output directory. Go, Bun and TypeScript build the complete configured
+`workspace_binaries` family, including the selected target override. It uses that host's checkout and
 compiler, including the configured source subdirectory, entry, Cargo package
 and features. Map different checkout locations in the tool recipe:
 
@@ -2866,8 +2867,13 @@ checkout; it does not attest that checkout as the source of a published asset.
 Windows source checks support Go, Rust, Bun and TypeScript. Bun checks require
 installed Bun and Git, committed unchanged manifests/entry files, and a
 committed `bun.lock` or `bun.lockb`. The worker checks workspace membership,
-installs frozen dependencies, compiles the configured primary entry into fresh
-output, and rechecks its selected source inputs. Native Windows commands run
+installs frozen dependencies once, compiles every selected family member into
+fresh output, and rechecks its selected source inputs. Bun companions require
+their own `package.json` bin entries; `source_entry` overrides only the primary.
+The updater receives a private `PATH` containing its freshly built companions.
+Receipts retain each configured name, source entry and output hash, and the
+host controller checks that the result covers the entire frozen family.
+Native Windows commands run
 inside a JobObject so completion, deadlines, and worker exit retire their
 remaining child processes.
 

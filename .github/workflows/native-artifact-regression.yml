@@ -609,6 +609,11 @@ jobs:
           timeout 120 bash scripts/tests/test_generated_workspace_installer.sh --go-ldflags-only \
             2>&1 | tee "$RUNNER_TEMP/collector-evidence/go-source-linker-stamps.log"
           timeout 120 bash scripts/tests/test_upgrade_verify.sh --bun-source-only 2>&1 | tee "$RUNNER_TEMP/collector-evidence/bun-source-upgrade.log"
+          timeout 120 bash scripts/tests/test_upgrade_verify.sh --bun-family-only 2>&1 | tee "$RUNNER_TEMP/collector-evidence/bun-family-upgrade.log"
+          timeout 120 bash scripts/tests/test_upgrade_verify_remote.sh --bun-family-only 2>&1 | tee "$RUNNER_TEMP/collector-evidence/bun-family-hosts.log"
+          timeout 120 pwsh -NoLogo -NoProfile -NonInteractive \
+            -File scripts/tests/test_upgrade_verify_windows.ps1 -BunFamilyOnly \
+            2>&1 | tee "$RUNNER_TEMP/collector-evidence/bun-family-windows.log"
           test -z "$(git status --porcelain)"
       - name: Validate explicit Rust source feature selection
         if: runner.os == 'Linux'

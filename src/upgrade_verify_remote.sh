@@ -54,7 +54,7 @@ _upgrade_host_recipe() {
                              else ["upgrade","--check"] end)} |
         reduce (["language","source_subdir","source_entry","source_package",
                 "source_features","source_no_default_features","source_go_tags","source_go_ldflags"] +
-                (if $source.language | IN("go","bash")
+                (if $source.language | IN("go","bash","bun","typescript")
                  then ["workspace_binaries","workspace_binaries_by_target","target_triples"] else [] end) +
                 (if $source.language == "go"
                  then ["main_package","workspace_binary_packages","targets"] else [] end))[] as $field
@@ -286,6 +286,11 @@ _upgrade_host_windows_program() {
             primary=$(jq -er .binary_name <<< "$config") || return 4
         policy=$(_upgrade_go_providers "$platform" '' "$primary" "$config") || return 4
         request=$(jq -ce --argjson policy "$policy" '.config.go_updater_providers = $policy.providers' <<< "$request") || return 4
+    elif jq -e '.config.language | IN("bun","typescript")' <<< "$request" >/dev/null; then
+        platform=$(jq -er .expected_platform <<< "$request") && config=$(jq -ce .config <<< "$request") &&
+            primary=$(jq -er .binary_name <<< "$config") || return 4
+        policy=$(_upgrade_source_family "$platform" '' "$primary" <<< "$config") || return 4
+        request=$(jq -ce --argjson names "$policy" '.config.bun_updater_names = $names' <<< "$request") || return 4
     fi
     encoded=$(printf '%s' "$request" | base64 | tr -d '\r\n') || return 3
     printf '$DsrUpgradeRequest = ConvertFrom-Json -AsHashtable -InputObject ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\x27%s\x27)))\n' "$encoded"
@@ -304,7 +309,7 @@ _upgrade_host_windows_program() {
 _upgrade_host_execute() (
     local host="$1" config="$2" request="$3" host_timeout="$4"
     local platform connection destination program result status=0 diagnostics work code remote_command
-    local bash_providers=null go_providers=null go_linker=null libc recipe='' source_commit
+    local bash_providers=null go_providers=null go_linker=null bun_family=null libc recipe='' source_commit
     local -a runner=()
     platform=$(jq -r .platform <<< "$config") || return 4
     connection=$(jq -r .connection <<< "$config") || return 4
@@ -364,10 +369,24 @@ _upgrade_host_execute() (
                 go_linker=$(_upgrade_go_linker_selection "$recipe" "$source_commit") || go_linker=null
         fi
     fi
+    if jq -e '.config.language | IN("bun","typescript")' <<< "$request" >/dev/null &&
+       jq -e '.built_from_source == true' <<< "$result" >/dev/null 2>&1; then
+        libc=$(jq -er --arg platform "$platform" '.bun_source.libc | strings |
+            select(if $platform | startswith("linux/") then IN("","gnu","musl") else . == "" end)' <<< "$result") &&
+            recipe=$(jq -ce .config <<< "$request") &&
+            bun_family=$(_upgrade_source_family "$platform" "$libc" "$(jq -r .binary_name <<< "$recipe")" <<< "$recipe") || bun_family=null
+    fi
     # Accept only the selected tool, platform and version, and require the
     # worker process status to agree with its receipt. A stale or malformed
     # stdout record cannot turn a transport failure into successful checking.
-    if ! result=$(jq -ces --argjson request "$request" --argjson code "$status" --argjson providers "$bash_providers" --argjson go "$go_providers" --argjson linker "$go_linker" '
+    if ! result=$(jq -ces --argjson request "$request" --argjson code "$status" --argjson providers "$bash_providers" --argjson go "$go_providers" --argjson linker "$go_linker" --argjson bun "$bun_family" '
+        def source_path: type == "string" and length > 0 and
+            (if $request.expected_platform | startswith("windows/") then
+                (test("[\\\\:<>\"|?*[:cntrl:]]") | not)
+             else test("\\A[A-Za-z0-9_][A-Za-z0-9._+/-]*\\z") end) and
+            (split("/") | all(.[]; . != "" and . != "." and . != ".." and (ascii_downcase != ".git")));
+        def identity: if $request.expected_platform | startswith("windows/")
+            then ascii_downcase | sub("\\.exe$"; "") else . end;
         select(length == 1) | .[0] |
         select(type == "object" and .tool == $request.tool and
             .binary == $request.config.binary_name and .verification_exit_code == $code and
@@ -401,6 +420,19 @@ _upgrade_host_execute() (
                  (.bash_source.entries | map({name,entry}) == $providers and
                     all(.[]; .mode=="100755" and (.sha256 | test("\\A[0-9a-f]{64}\\z")))))
               else ($request.build_from_source | not) end))) |
+        select(.status != "passed" or ($request.config.language | IN("bun","typescript") | not) or
+            (if .built_from_source == true then
+                ($request.config.source_subdir // ".") as $base |
+                ($request.config.source_entry // "") as $primary_entry |
+                $bun != null and (.bun_source.entries as $entries | ($entries | type) == "array" and
+                    ($entries | map(.name)) == $bun and all($entries[];
+                        (.entry | source_path) and
+                        ($base == "." or (.entry | startswith($base + "/"))) and
+                        (if (.name | identity) == ($request.config.binary_name | identity) and $primary_entry != "" then
+                            .entry == ((if $base == "." then "" else $base + "/" end) + $primary_entry)
+                         else true end) and
+                        (.sha256 | type == "string" and test("\\A[0-9a-f]{64}\\z"))))
+             else .built_from_source == false and ($request.build_from_source | not) end)) |
         select($code != 0 or .status == "passed" or .status == "skipped") |
         select(if $code == 5 then .status == "interrupted" else .status != "interrupted" end)
     ' <<< "$result" 2>/dev/null); then
@@ -557,12 +589,13 @@ _upgrade_host_family_valid() {
     case "$language" in
         bash) _upgrade_bash_entries "$platform" '' "$primary" <<< "$config" >/dev/null ;;
         go) _upgrade_go_providers "$platform" '' "$primary" "$config" >/dev/null ;;
+        bun|typescript) _upgrade_source_family "$platform" '' "$primary" <<< "$config" >/dev/null ;;
     esac
 }
 
 _upgrade_source_plan_valid() {
     local policies request platform
-    policies=$(jq -c '.checks[].request | select((.config.language | IN("bash","go")) or (.config | has("source_go_ldflags")))') || return 4
+    policies=$(jq -c '.checks[].request | select((.config.language | IN("bash","go","bun","typescript")) or (.config | has("source_go_ldflags")))') || return 4
     [[ -n "$policies" ]] || return 0
     while IFS= read -r request; do
         platform=$(jq -er .expected_platform <<< "$request") || return 4

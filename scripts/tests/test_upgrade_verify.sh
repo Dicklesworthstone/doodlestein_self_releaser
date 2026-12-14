@@ -1314,6 +1314,250 @@ SH
     done
 }
 
+# Compile actual Bun families through the public CLI. The updater resolves its
+# companion by name, so a primary-only build cannot pass through an ambient
+# helper. The recorder delegates every compiler operation to the real Bun.
+test_bun_source_family() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    local dependency
+    for dependency in bun jq yq git python3; do
+        if ! command -v "$dependency" >/dev/null; then
+            skip "Bun source family verification requires $dependency"
+            return 0
+        fi
+    done
+    TEST_NAME=bun-upgrade-family harness_setup
+    setup_module
+    # shellcheck source=../../src/platforms.sh
+    source "$PROJECT_ROOT/src/platforms.sh"
+    local real_bun platform libc='' status=0
+    real_bun=$(command -v bun)
+    platform=$(_upgrade_host_platform) || {
+        fail "Bun source family verification requires an observable host platform"
+        harness_teardown
+        return 0
+    }
+    if [[ "$platform" == linux/* ]]; then
+        source "$PROJECT_ROOT/src/toolchain_detect.sh"
+        libc=$(_tc_bootstrap_linux_libc 2>/dev/null) || libc=''
+    fi
+    python3 - "$PROJECT_ROOT" "$TEST_TMPDIR" "$real_bun" "$platform" "$libc" <<'PY' || status=$?
+import json
+import os
+import pathlib
+import subprocess
+import sys
+
+project, temporary, compiler = map(pathlib.Path, sys.argv[1:4])
+platform, libc = sys.argv[4:6]
+compiler = compiler.resolve()
+primary, companion, unselected = 'dsr-bun-primary', 'dsr-bun-companion', 'dsr-bun-unselected'
+failures = []
+scenarios = ('family', 'explicit-entry', 'workspace-target', 'missing-companion',
+             'missing-bin', 'unsafe-companion', 'failing-companion', 'duplicate-family', 'dry-run')
+
+def write(path, value, executable=False):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(value)
+    if executable:
+        path.chmod(0o700)
+
+def run(arguments, directory, environment):
+    result = subprocess.run([str(value) for value in arguments], cwd=directory, env=environment,
+                            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    assert result.returncode == 0, (arguments, result.returncode, result.stdout, result.stderr)
+    return result
+
+primary_source = r'''import { appendFileSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
+if (JSON.stringify(process.argv.slice(2)) !== JSON.stringify(["update", "--check"])) process.exit(23);
+if (process.env.NODE_OPTIONS !== undefined || process.env.BUN_OPTIONS !== undefined) process.exit(24);
+appendFileSync(process.env.DSR_BUN_FAMILY_RUNS!, JSON.stringify({
+  name: "dsr-bun-primary", path: process.execPath,
+  sha256: createHash("sha256").update(readFileSync(process.execPath)).digest("hex")
+}) + "\n");
+const helper = spawnSync("dsr-bun-companion", ["--release"], { encoding: "utf8" });
+if (helper.status !== 0 || helper.stdout.trim() !== "1.2.3") process.exit(25);
+console.log("Current version: 1.2.2\nLatest version: " + helper.stdout.trim() + "\nUpdate available");
+'''
+companion_source = r'''import { appendFileSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { latest } from "family-messages";
+if (JSON.stringify(process.argv.slice(2)) !== JSON.stringify(["--release"])) process.exit(26);
+if (process.env.NODE_OPTIONS !== undefined || process.env.BUN_OPTIONS !== undefined) process.exit(27);
+appendFileSync(process.env.DSR_BUN_FAMILY_RUNS!, JSON.stringify({
+  name: "dsr-bun-companion", path: process.execPath,
+  sha256: createHash("sha256").update(readFileSync(process.execPath)).digest("hex")
+}) + "\n");
+console.log(latest);
+'''
+
+for scenario in scenarios:
+    case = temporary / scenario
+    source = case / 'source checkout'
+    package = 'packages/cli' if scenario == 'workspace-target' else '.'
+    tree = source / package
+    config_dir, commands, work = case / 'config/repos.d', case / 'bin', case / 'tmp'
+    for directory in (tree, config_dir, commands, work):
+        directory.mkdir(parents=True, exist_ok=True)
+    environment = dict(os.environ, DSR_CONFIG_DIR=str(case / 'config'),
+                       ACT_REPOS_DIR=str(config_dir), DSR_STATE_DIR=str(case / 'state'),
+                       DSR_CACHE_DIR=str(case / 'cache'), TMPDIR=str(work),
+                       DSR_BUILD_TIMEOUT='40', UPGRADE_VERIFY_TIMEOUT='10',
+                       DSR_BUN_FAMILY_REAL=str(compiler), DSR_BUN_FAMILY_RUNS=str(case / 'executed.jsonl'),
+                       DSR_BUN_FAMILY_CALLS=str(case / 'compiler.calls'),
+                       DSR_BUN_FAMILY_INSTALLS=str(case / 'installs'),
+                       DSR_BUN_FAMILY_BUILDS=str(case / 'builds'),
+                       DSR_BUN_FAMILY_PRELOAD=str(case / 'preload.calls'),
+                       GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
+                       GIT_TERMINAL_PROMPT='0')
+    for key in list(environment):
+        if key in ('NODE_OPTIONS', 'BUN_OPTIONS', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR',
+                   'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+                   'GIT_CONFIG', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT', 'GIT_TEMPLATE_DIR') or \
+                key.startswith(('GIT_CONFIG_KEY_', 'GIT_CONFIG_VALUE_')):
+            environment.pop(key)
+    messages = source / ('packages/messages' if package != '.' else 'messages')
+    write(messages / 'package.json', json.dumps({'name': 'family-messages', 'version': '1.0.0',
+                                                'exports': './index.ts'}))
+    write(messages / 'index.ts', 'export const latest = "1.2.3";\n')
+    write(tree / 'src/main.ts', primary_source)
+    write(tree / 'src/companion.ts', companion_source)
+    write(tree / 'src/broken.ts', 'const broken = ;\n')
+    bins = {primary: 'src/main.ts', companion: './src/companion.ts', unselected: 'src/broken.ts'}
+    entry = ''
+    if scenario == 'explicit-entry':
+        entry = 'src/custom.ts'
+        write(tree / entry, primary_source)
+        bins[primary] = 'src/broken.ts'
+    elif scenario == 'missing-companion':
+        bins[companion] = 'src/absent.ts'
+    elif scenario == 'missing-bin':
+        bins.pop(companion)
+    elif scenario == 'unsafe-companion':
+        bins[companion] = '../outside.ts'
+        write(case / 'outside.ts', companion_source)
+    elif scenario == 'failing-companion':
+        write(tree / 'src/companion.ts', 'const broken = ;\n')
+    manifest = {'name': 'family-cli', 'bin': bins,
+                'dependencies': {'family-messages': 'workspace:*' if package != '.' else 'file:./messages'}}
+    write(tree / 'package.json', json.dumps(manifest))
+    if package != '.':
+        write(source / 'package.json', json.dumps({'name': 'family-workspace', 'private': True,
+                                                  'workspaces': ['packages/*']}))
+    result = None
+    try:
+        run([compiler, 'install', '--lockfile-only', '--ignore-scripts'], source, environment)
+        run(['git', '-c', 'core.hooksPath=' + str(case / 'no-hooks'), 'init', '-q', '-b', 'main'], source, environment)
+        run(['git', 'add', '--', '.'], source, environment)
+        run(['git', '-c', 'core.hooksPath=' + str(case / 'no-hooks'), '-c', 'user.name=DSR test',
+             '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'Bun family fixture'], source, environment)
+        locks = {path: path.read_bytes() for path in (source / 'bun.lock', source / 'bun.lockb') if path.is_file()}
+        assert locks, scenario + ': genuine Bun did not produce a lockfile'
+        selected = [companion, primary]
+        if scenario in ('failing-companion', 'missing-companion', 'missing-bin', 'unsafe-companion'):
+            selected = [primary, companion]
+        config = {'tool_name': 'bun-family', 'binary_name': primary,
+                  'language': 'typescript' if scenario in ('explicit-entry', 'workspace-target') else 'bun',
+                  'local_path': str(source), 'source_subdir': package, 'source_entry': entry,
+                  'workspace_binaries': selected, 'upgrade_check_args': ['update', '--check']}
+        expected_libc = ''
+        if scenario == 'workspace-target':
+            config['workspace_binaries'] = [primary, unselected]
+            config['workspace_binaries_by_target'] = {platform: selected}
+            if platform.startswith('linux/'):
+                expected_libc = libc
+                if libc in ('gnu', 'musl'):
+                    arch = {'amd64': 'x86_64', 'arm64': 'aarch64'}.get(platform.split('/')[1])
+                    assert arch, 'Bun fixture requires an available native compiler architecture'
+                    triples = [arch + '-unknown-linux-gnu', arch + '-unknown-linux-musl']
+                    config['target_triples'] = {platform: triples}
+                    config['workspace_binaries_by_target'][platform] = [primary, unselected]
+                    config['workspace_binaries_by_target'][platform + '@' + arch + '-unknown-linux-' + libc] = selected
+        elif scenario == 'duplicate-family':
+            config['workspace_binaries'] = [primary, companion, companion]
+        write(config_dir / 'bun-family.yaml', json.dumps(config))
+        write(commands / 'bun', r'''#!/usr/bin/env bash
+printf '%s\n' "${1:-}" >> "$DSR_BUN_FAMILY_CALLS"
+if [[ -n "${NODE_OPTIONS+x}" || -n "${BUN_OPTIONS+x}" ]]; then
+    printf 'Compiler inherited ambient preloads\n' >&2
+    exit 98
+fi
+case "${1:-}" in
+    install) printf '%s\n' "$PWD" >> "$DSR_BUN_FAMILY_INSTALLS" ;;
+    build) printf '%s\n' "${@: -1}" >> "$DSR_BUN_FAMILY_BUILDS" ;;
+esac
+exec "$DSR_BUN_FAMILY_REAL" "$@"
+''', True)
+        write(commands / primary, '#!/usr/bin/env bash\nprintf "installed-primary\\n" >> "$DSR_BUN_FAMILY_RUNS"\nexit 97\n', True)
+        write(commands / companion, '#!/usr/bin/env bash\nprintf "ambient-companion\\n" >> "$DSR_BUN_FAMILY_RUNS"\nprintf "9.9.9\\n"\n', True)
+        write(case / 'preload.cjs', 'require("node:fs").appendFileSync(process.env.DSR_BUN_FAMILY_PRELOAD, "preload\\n"); process.exit(96);\n')
+        installed = {path: path.read_bytes() for path in (commands / primary, commands / companion)}
+        environment.update(PATH=str(commands) + os.pathsep + os.environ['PATH'],
+                           NODE_OPTIONS='--require=' + str(case / 'preload.cjs'),
+                           BUN_OPTIONS='--preload=' + str(case / 'preload.cjs'))
+        arguments = [str(project / 'dsr'), '--json', 'verify', 'upgrade', 'bun-family',
+                     '--build-from-source', '--version', 'v1.2.3']
+        if scenario == 'dry-run':
+            arguments.append('--dry-run')
+        result = subprocess.run(arguments, cwd=case, env=environment, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+        success = scenario in ('family', 'explicit-entry', 'workspace-target')
+        expected = 0 if success or scenario == 'dry-run' else 1
+        assert result.returncode == expected, (scenario, 'exit', result.returncode, expected)
+        envelope = json.loads(result.stdout)
+        assert envelope['command'] == 'verify-upgrade' and envelope['exit_code'] == expected, scenario + ': wrong envelope'
+        row = envelope['details']
+        installs = (case / 'installs').read_text().splitlines() if (case / 'installs').exists() else []
+        builds = (case / 'builds').read_text().splitlines() if (case / 'builds').exists() else []
+        assert not (case / 'preload.calls').exists(), scenario + ': ambient preload executed'
+        assert all(path.read_bytes() == data for path, data in installed.items()), scenario + ': installed commands changed'
+        assert all(path.read_bytes() == data for path, data in locks.items()), scenario + ': frozen lock changed'
+        if success:
+            assert row['built_from_source'] is True and row['status'] == 'passed' and row['latest_version'] == '1.2.3', row
+            receipt = row['bun_source']
+            prefix = '' if package == '.' else package + '/'
+            entries = {primary: prefix + (entry or 'src/main.ts'), companion: prefix + 'src/companion.ts'}
+            assert receipt['libc'] == expected_libc, receipt
+            assert [item['name'] for item in receipt['entries']] == selected, receipt
+            assert [item['entry'] for item in receipt['entries']] == [entries[name] for name in selected], receipt
+            executed = [json.loads(line) for line in (case / 'executed.jsonl').read_text().splitlines()]
+            assert [item['name'] for item in executed] == [primary, companion], executed
+            observed = {item['name']: item for item in executed}
+            assert all(item['sha256'] == observed[item['name']]['sha256'] for item in receipt['entries']), receipt
+            directories = {str(pathlib.Path(item['path']).parent) for item in executed}
+            assert len(directories) == 1 and str(commands) not in directories, executed
+            assert len(installs) == 1 and pathlib.Path(installs[0]).resolve() == source.resolve(), installs
+            assert builds == ['./' + (entry or 'src/main.ts') if name == primary else './src/companion.ts'
+                              for name in selected], builds
+        else:
+            assert row['built_from_source'] is False and 'bun_source' not in row and row['exit_code'] is None, row
+            assert not (case / 'executed.jsonl').exists(), scenario + ': updater ran before complete family admission'
+            if scenario == 'failing-companion':
+                assert len(installs) == 1 and builds == ['./src/main.ts', './src/companion.ts'], (installs, builds)
+            else:
+                assert not installs and not builds, (scenario, installs, builds)
+            if scenario == 'dry-run':
+                assert row['build_planned'] is True and row['status'] == 'planned', row
+        print('PASS: real Bun source family ' + scenario, flush=True)
+    except (AssertionError, subprocess.TimeoutExpired, OSError, ValueError) as error:
+        failures.append(scenario)
+        print('FAIL: real Bun source family ' + scenario + ': ' + str(error), file=sys.stderr, flush=True)
+        if result is not None:
+            print(result.stdout, file=sys.stderr)
+            print(result.stderr, file=sys.stderr)
+print('Bun source family cases: %d passed, %d failed' % (len(scenarios) - len(failures), len(failures)), flush=True)
+sys.exit(bool(failures))
+PY
+    if [[ "$status" == 0 ]]; then
+        pass "Real Bun/TypeScript source families execute selected companions and refuse incomplete builds"
+    else
+        fail "Bun/TypeScript source family verification failed"
+    fi
+    harness_teardown
+}
+
 # Compile a dependency-free Rust updater through the public CLI. Its runtime
 # verdict proves which cfg features actually reached rustc; a transparent Cargo
 # recorder also checks the literal build argv and private artifact output policy.
@@ -2219,6 +2463,12 @@ if [[ "${1:-}" == --bun-source-only ]]; then
         "$TESTS_RUN" "$TESTS_PASSED" "$TESTS_SKIPPED" "$TESTS_FAILED"
     [[ "$TESTS_FAILED" -eq 0 ]]; exit $?
 fi
+if [[ "${1:-}" == --bun-family-only ]]; then
+    test_bun_source_family
+    printf 'Bun source family groups: %s; passed: %s; skipped: %s; failed: %s\n' \
+        "$TESTS_RUN" "$TESTS_PASSED" "$TESTS_SKIPPED" "$TESTS_FAILED"
+    [[ "$TESTS_FAILED" -eq 0 ]]; exit $?
+fi
 if [[ "${1:-}" == --source-layouts-only || "${1:-}" == --go-workspaces-only || "${1:-}" == --go-tags-only ]]; then
     if [[ "$1" == --go-tags-only ]]; then test_source_recipe_layouts go-tags
     elif [[ "$1" == --go-workspaces-only ]]; then test_source_recipe_layouts go-workspaces
@@ -2270,6 +2520,7 @@ test_cli_dry_run_runs_and_builds_nothing
 test_cli_all_selection_and_options
 test_module_json_inventory_does_not_build_missing_tools
 test_bun_source_upgrade
+test_bun_source_family
 test_rust_source_features
 test_source_recipe_layouts
 test_source_recipe_layouts go-workspaces

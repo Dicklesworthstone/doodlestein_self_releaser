@@ -1,7 +1,8 @@
 # Native Windows tests exercise real CreateProcess/JobObject custody. On other
 # PowerShell 7.4+ hosts only the platform observation is explicitly substituted;
 # that portable lane does not qualify Windows process or filesystem behavior.
-param([switch]$RequireNative, [switch]$RequireCompilers, [switch]$GoTagsOnly, [switch]$GoFamilyOnly)
+param([switch]$RequireNative, [switch]$RequireCompilers, [switch]$GoTagsOnly, [switch]$GoFamilyOnly,
+    [switch]$BunFamilyOnly)
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath([IO.Path]::Combine($PSScriptRoot, '..', '..'))
 . ([IO.Path]::Combine($root, 'src', 'upgrade_verify_windows.ps1'))
@@ -23,6 +24,7 @@ $pwsh = (Get-Command pwsh -CommandType Application -ErrorAction Stop).Source
 $environmentNames = @('DSR_TEST_UPGRADE_CALLS', 'DSR_TEST_UPGRADE_CHILD', 'DSR_TEST_UPGRADE_PID',
     'DSR_TEST_UPGRADE_LATE', 'DSR_TEST_UPGRADE_PROGRAM', 'DSR_TEST_UPGRADE_SOURCE_CALLS',
     'DSR_TEST_BUN_CALLS', 'DSR_TEST_BUN_INSTALLS', 'DSR_TEST_BUN_PREPARE', 'NODE_OPTIONS', 'BUN_OPTIONS',
+    'DSR_TEST_BUN_FAMILY_CALLS', 'DSR_TEST_BUN_FAMILY_INSTALLS', 'DSR_TEST_BUN_FAMILY_DECOYS', 'DSR_TEST_BUN_FAMILY_CWD',
     'GOOS', 'GOARCH', 'GOFLAGS', 'GOWORK', 'GOENV', 'GOTOOLCHAIN', 'CARGO_NET_OFFLINE',
     'CARGO_BUILD_TARGET', 'RCH_REQUIRE_REMOTE')
 $savedEnvironment = @{}
@@ -241,7 +243,209 @@ func main() {
     }
 }
 
+function Test-UpgradeBunFamily {
+    $bun = Find-DsrUpgradeApplication bun
+    $git = Find-DsrUpgradeApplication git
+    if (-not $bun -or -not $git) {
+        if ($RequireCompilers -or $BunFamilyOnly) { throw 'Bun family qualification requires real Bun and Git' }
+        $script:skipped++; Write-Host 'SKIP: Bun family verification requires Bun and Git.'; return
+    }
+    $source = [IO.Path]::Combine($work, 'bun-family-source')
+    $ambient = [IO.Path]::Combine($work, 'bun-family-ambient')
+    foreach ($relative in @('packages/tool/src', 'packages/messages')) {
+        $null = [IO.Directory]::CreateDirectory([IO.Path]::Combine($source, $relative))
+    }
+    $null = [IO.Directory]::CreateDirectory($ambient)
+    $env:DSR_TEST_BUN_FAMILY_CALLS = [IO.Path]::Combine($work, 'bun-family-calls.jsonl')
+    $env:DSR_TEST_BUN_FAMILY_INSTALLS = [IO.Path]::Combine($work, 'bun-family-installs.txt')
+    $env:DSR_TEST_BUN_FAMILY_DECOYS = [IO.Path]::Combine($work, 'bun-family-decoys.txt')
+    $env:DSR_TEST_BUN_FAMILY_CWD = [IO.Path]::Combine($source, 'packages/tool')
+    $fixtureEnvironment = @{ NODE_OPTIONS = $null; BUN_OPTIONS = $null;
+        GIT_CONFIG_NOSYSTEM = '1'; GIT_TERMINAL_PROMPT = '0';
+        GIT_CONFIG_GLOBAL = $(if ($native) { 'NUL' } else { '/dev/null' }) }
+    foreach ($key in @('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE',
+        'GIT_CONFIG', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT', 'GIT_TEMPLATE_DIR',
+        'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES')) { $fixtureEnvironment[$key] = $null }
+    $gitArguments = @('-c', 'user.name=DSR upgrade fixture', '-c', 'user.email=fixture@example.invalid',
+        '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', '-c', "core.hooksPath=$work")
+    function Invoke-BunFamilyTool {
+        param([string]$Executable, [string[]]$Arguments, [string]$Directory)
+        $result = Invoke-DsrUpgradeCommand $Executable $Arguments $Directory $work 60 -Maximum 33554432 -Environment $fixtureEnvironment
+        if ($result.timed_out -or $result.exit_code -ne 0) {
+            throw ('Real Bun family command failed: ' + $Executable + ' ' + ($Arguments -join ' ') + ': ' + $result.stderr)
+        }
+        return $result.stdout
+    }
+    function Commit-BunFamily {
+        $null = Invoke-BunFamilyTool $git ($gitArguments + @('add', '--', '.')) $source
+        $null = Invoke-BunFamilyTool $git ($gitArguments + @('commit', '--quiet', '-m', 'Selected Bun executable family')) $source
+    }
+    function Read-BunFamilyLines {
+        param([string]$Path)
+        if ([IO.File]::Exists($Path)) { return @([IO.File]::ReadAllLines($Path)) }
+        return @()
+    }
+    $rootManifest = @{ name = 'bun-family-workspace'; private = $true; workspaces = @('packages/*');
+        scripts = @{ postinstall = 'bun run ./prepare.ts' } }
+    $manifest = @{ name = 'bun-family-cli'; version = '1.0.0';
+        bin = @{ 'dsr-family-desk' = './src/default.ts'; 'dsr-family-helper' = './src/helper.ts' };
+        dependencies = @{ 'family-messages' = 'workspace:*' } }
+    $manifestPath = [IO.Path]::Combine($source, 'packages/tool/package.json')
+    [IO.File]::WriteAllText([IO.Path]::Combine($source, '.gitignore'), 'node_modules/' + [Environment]::NewLine)
+    [IO.File]::WriteAllText([IO.Path]::Combine($source, 'package.json'), ($rootManifest | ConvertTo-Json -Depth 10))
+    [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 10))
+    [IO.File]::WriteAllText([IO.Path]::Combine($source, 'packages/messages/package.json'),
+        '{"name":"family-messages","version":"1.0.0","main":"index.ts"}')
+    [IO.File]::WriteAllText([IO.Path]::Combine($source, 'packages/messages/index.ts'),
+        'export const latest = "2.4.1-rc.2+build.7";')
+    [IO.File]::WriteAllText([IO.Path]::Combine($source, 'prepare.ts'), @'
+import { appendFileSync } from "node:fs";
+if ("NODE_OPTIONS" in process.env || "BUN_OPTIONS" in process.env) process.exit(97);
+appendFileSync(process.env.DSR_TEST_BUN_FAMILY_INSTALLS!, "install\n");
+'@)
+    [IO.File]::WriteAllText([IO.Path]::Combine($source, 'packages/tool/src/default.ts'),
+        'console.log("Latest version: v0.0.1");')
+    [IO.File]::WriteAllText([IO.Path]::Combine($source, 'packages/tool/src/override with spaces.ts'), @'
+import { appendFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+if ("NODE_OPTIONS" in process.env || "BUN_OPTIONS" in process.env) process.exit(96);
+const args = process.argv.slice(2);
+if (JSON.stringify(args) !== JSON.stringify(["upgrade", "--check", "literal ; $(never-executed) value"])) process.exit(95);
+appendFileSync(process.env.DSR_TEST_BUN_FAMILY_CALLS!, JSON.stringify({ member: "primary", args }) + "\n");
+// The worker's scratch is initially cwd. Leave it so helper resolution must
+// use the staged family's PATH instead of a platform's current-directory rule.
+process.chdir(process.env.DSR_TEST_BUN_FAMILY_CWD!);
+process.stdout.write(execFileSync("dsr-family-helper.exe", ["version"], { encoding: "utf8" }));
+'@)
+    [IO.File]::WriteAllText([IO.Path]::Combine($source, 'packages/tool/src/helper.ts'), @'
+import { appendFileSync } from "node:fs";
+import { latest } from "family-messages";
+if ("NODE_OPTIONS" in process.env || "BUN_OPTIONS" in process.env) process.exit(96);
+if (process.argv.slice(2).join("|") !== "version") process.exit(95);
+appendFileSync(process.env.DSR_TEST_BUN_FAMILY_CALLS!, JSON.stringify({ member: "helper" }) + "\n");
+console.log("Latest version: v" + latest);
+'@)
+    [IO.File]::WriteAllText([IO.Path]::Combine($source, 'packages/tool/src/single.ts'), @'
+import { appendFileSync } from "node:fs";
+if ("NODE_OPTIONS" in process.env || "BUN_OPTIONS" in process.env) process.exit(96);
+appendFileSync(process.env.DSR_TEST_BUN_FAMILY_CALLS!, JSON.stringify({ member: "single" }) + "\n");
+console.log("Latest version: v2.4.1-rc.2+build.7");
+'@)
+    [IO.File]::WriteAllText([IO.Path]::Combine($source, 'packages/tool/src/broken.ts'),
+        'const = invalid TypeScript;')
+    $null = Invoke-BunFamilyTool $git ($gitArguments + @('init', '--quiet')) $source
+    $null = Invoke-BunFamilyTool $bun @('install', '--lockfile-only', '--ignore-scripts') $source
+    Commit-BunFamily
+    $lockPath = [IO.Path]::Combine($source, 'bun.lock')
+    $lockHash = (Get-FileHash -LiteralPath $lockPath -Algorithm SHA256).Hash
+
+    # A real compiled decoy proves ambient companion lookup would be wrong.
+    $decoyEntry = [IO.Path]::Combine($ambient, 'decoy.ts')
+    [IO.File]::WriteAllText($decoyEntry, @'
+import { appendFileSync } from "node:fs";
+appendFileSync(process.env.DSR_TEST_BUN_FAMILY_DECOYS!, "decoy\n");
+console.log("Latest version: v9.9.9");
+'@)
+    $decoy = [IO.Path]::Combine($ambient, 'dsr-family-helper.exe')
+    $null = Invoke-BunFamilyTool $bun @('build', '--compile', '--outfile', $decoy, $decoyEntry) $ambient
+    $decoyResult = Invoke-BunFamilyTool $decoy @('version') $ambient
+    Assert-Upgrade 'ambient Bun helper control is executable and reports the wrong release' (
+        $decoyResult -match '9.9.9' -and @(Read-BunFamilyLines $env:DSR_TEST_BUN_FAMILY_DECOYS).Count -eq 1)
+    $savedPath = $env:PATH
+    try {
+        $env:PATH = $ambient + [IO.Path]::PathSeparator + $savedPath
+        $env:NODE_OPTIONS = '--require ./unexpected-node-preload.js'
+        $env:BUN_OPTIONS = '--preload ./unexpected-bun-preload.ts'
+        $request = New-UpgradeRequest; $request.build_from_source = $true
+        $request.config = @{ binary_name = 'dsr-family-desk.EXE'; local_path = $source; language = 'typescript';
+            source_subdir = 'packages/tool'; source_entry = './src/override with spaces.ts';
+            upgrade_check_args = @('upgrade', '--check', 'literal ; $(never-executed) value');
+            workspace_binaries = @('dsr-family-desk', 'dsr-family-helper', 'unselected-invalid-command');
+            bun_updater_names = @('dsr-family-helper.exe', 'dsr-family-desk.EXE') }
+        $row = Invoke-UpgradeFixture $request 0
+        $calls = @(Read-BunFamilyLines $env:DSR_TEST_BUN_FAMILY_CALLS | ForEach-Object {
+            ConvertFrom-Json -AsHashtable -InputObject $_
+        })
+        Assert-Upgrade 'real TypeScript updater invokes its freshly compiled workspace companion through PATH' (
+            $row.built_from_source -and $row.latest_version -ceq $expected -and
+            (($calls | ForEach-Object { $_.member }) -join ',') -ceq 'primary,helper' -and
+            @(Read-BunFamilyLines $env:DSR_TEST_BUN_FAMILY_DECOYS).Count -eq 1)
+        Assert-Upgrade 'one frozen dependency install builds the entire selected family and preserves its lock' (
+            @(Read-BunFamilyLines $env:DSR_TEST_BUN_FAMILY_INSTALLS).Count -eq 1 -and
+            (Get-FileHash -LiteralPath $lockPath -Algorithm SHA256).Hash -ceq $lockHash)
+        Assert-Upgrade 'Bun family evidence retains configured order, literal provider paths and every executable hash' (
+            $row.bun_source.libc -ceq '' -and $row.bun_source.entries -is [array] -and
+            (($row.bun_source.entries | ForEach-Object { $_.name }) -join ',') -ceq 'dsr-family-helper.exe,dsr-family-desk.EXE' -and
+            (($row.bun_source.entries | ForEach-Object { $_.entry }) -join ',') -ceq
+                'packages/tool/src/helper.ts,packages/tool/src/override with spaces.ts' -and
+            @($row.bun_source.entries | Where-Object { $_.sha256 -cnotmatch '^[0-9a-f]{64}$' }).Count -eq 0)
+
+        $request.config.language = 'bun'
+        $request.config.source_entry = 'src/single.ts'
+        $request.config.bun_updater_names = @('dsr-family-desk.EXE')
+        $row = Invoke-UpgradeFixture $request 0
+        Assert-Upgrade 'a selected singleton omits unselected companions and retains an array receipt' (
+            $row.built_from_source -and $row.bun_source.entries -is [array] -and $row.bun_source.entries.Count -eq 1 -and
+            $row.bun_source.entries[0].name -ceq 'dsr-family-desk.EXE' -and
+            $row.bun_source.entries[0].entry -ceq 'packages/tool/src/single.ts')
+        $beforeCalls = @(Read-BunFamilyLines $env:DSR_TEST_BUN_FAMILY_CALLS).Count
+        $beforeInstalls = @(Read-BunFamilyLines $env:DSR_TEST_BUN_FAMILY_INSTALLS).Count
+        foreach ($selection in @(
+            'null', '"dsr-family-desk"', '[]', '["dsr-family-helper.exe"]',
+            '["dsr-family-desk","dsr-family-helper","DSR-FAMILY-HELPER.exe"]',
+            '["dsr-family-desk","CON"]', '["dsr-family-desk","../helper"]',
+            '["dsr-family-desk","missing-helper"]'
+        )) {
+            $request.config.bun_updater_names = ConvertFrom-Json -InputObject $selection -NoEnumerate
+            $row = Invoke-UpgradeFixture $request 4
+            Assert-Upgrade ('invalid or incomplete family cannot install dependencies or run an updater: ' + $selection) (
+                -not $row.built_from_source -and -not $row.Contains('bun_source') -and
+                @(Read-BunFamilyLines $env:DSR_TEST_BUN_FAMILY_CALLS).Count -eq $beforeCalls -and
+                @(Read-BunFamilyLines $env:DSR_TEST_BUN_FAMILY_INSTALLS).Count -eq $beforeInstalls)
+        }
+        $null = $request.config.Remove('bun_updater_names')
+        $row = Invoke-UpgradeFixture $request 4
+        Assert-Upgrade 'an unprojected workspace recipe cannot silently verify only its primary' (
+            $row.error -match 'selected executable family' -and -not $row.built_from_source)
+        $request.config.bun_updater_names = @('dsr-family-desk.EXE', 'dsr-family-helper.exe')
+        foreach ($entry in @('../messages/index.ts', 'src/absent.ts')) {
+            $manifest.bin['dsr-family-helper'] = $entry
+            [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 10))
+            Commit-BunFamily
+            $row = Invoke-UpgradeFixture $request 4
+            Assert-Upgrade ('unsafe or missing companion provider refuses before dependency execution: ' + $entry) (
+                -not $row.built_from_source -and @(Read-BunFamilyLines $env:DSR_TEST_BUN_FAMILY_CALLS).Count -eq $beforeCalls -and
+                @(Read-BunFamilyLines $env:DSR_TEST_BUN_FAMILY_INSTALLS).Count -eq $beforeInstalls)
+        }
+        $manifest.bin = './src/single.ts'
+        [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 10))
+        Commit-BunFamily
+        $row = Invoke-UpgradeFixture $request 4
+        Assert-Upgrade 'a scalar Bun bin cannot supply a requested companion' (
+            $row.error -match 'exact package.json bin' -and -not $row.built_from_source -and
+            @(Read-BunFamilyLines $env:DSR_TEST_BUN_FAMILY_INSTALLS).Count -eq $beforeInstalls)
+
+        $manifest.bin = @{ 'dsr-family-desk' = './src/default.ts'; 'dsr-family-helper' = './src/broken.ts' }
+        [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 10))
+        $null = Invoke-BunFamilyTool $bun @('install', '--lockfile-only', '--ignore-scripts') $source
+        Commit-BunFamily
+        $row = Invoke-UpgradeFixture $request 6
+        Assert-Upgrade 'a real later companion compiler failure prevents executing the built primary' (
+            $row.error -match 'verification compilation' -and $row.error -match 'broken.ts' -and
+            -not $row.built_from_source -and -not $row.Contains('bun_source') -and
+            @(Read-BunFamilyLines $env:DSR_TEST_BUN_FAMILY_CALLS).Count -eq $beforeCalls -and
+            @(Read-BunFamilyLines $env:DSR_TEST_BUN_FAMILY_INSTALLS).Count -eq $beforeInstalls + 1)
+        Assert-Upgrade 'refused family attempts never execute the ambient helper' (
+            @(Read-BunFamilyLines $env:DSR_TEST_BUN_FAMILY_DECOYS).Count -eq 1)
+    } finally { $env:PATH = $savedPath }
+}
+
 try {
+    if ($BunFamilyOnly) {
+        Test-UpgradeBunFamily
+        Write-Host ("Windows Bun family checks: $script:passed passed, $script:skipped skipped")
+        exit 0
+    }
     if ($GoFamilyOnly) {
         Test-UpgradeGoFamily
         Write-Host ("Windows Go family checks: $script:passed passed")
@@ -700,6 +904,7 @@ await new Promise(resolve => setTimeout(resolve, 30000));
     } elseif ($RequireCompilers) { throw 'Native source qualification requires Bun and Git' }
     else { $script:skipped++; Write-Host 'SKIP: Bun/TypeScript source execution requires installed Bun and Git.' }
 
+    Test-UpgradeBunFamily
     if ($native) {
         $request = New-UpgradeRequest 'orphan'
         $row = Invoke-UpgradeFixture $request 0
