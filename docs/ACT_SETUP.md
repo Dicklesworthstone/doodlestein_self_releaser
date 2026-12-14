@@ -334,6 +334,14 @@ The connection timeout still governs the handshake. The build and sync
 deadlines still bound a stalled command on a responsive host. A lost connection
 does not confirm whether the remote command finished.
 
+During native artifact collection, SSH exit 255 and supervisor exits 124, 125
+and 137 stop transfers for that target. DSR refuses to try a different
+executable name or publish an incomplete family. The target reports collection
+failure (exit 7) and retains the original `transport_exit_code` separately
+from the compiler status. Other targets can continue. On Windows, a file-level
+failure can still trigger the bare-name retry for a conventional output path.
+An explicit output selected by the build command remains binding.
+
 ## Git-aware ordinary source synchronization
 
 For ordinary source directories inside a Git worktree, rsync exclusions come

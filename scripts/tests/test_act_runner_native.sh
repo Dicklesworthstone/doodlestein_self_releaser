@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # test_act_runner_native.sh - Unit tests for act_runner.sh native build SSH logic
 #
-# Usage: ./test_act_runner_native.sh [--cargo-profiles-only | --cargo-target-dirs-only | --cargo-target-dir-plans-only | --cargo-target-dir-builds-only | --go-outputs-only | --go-command-context-only | --go-paths-only | --go-chdir-only | --typed-companions-only | --typed-companion-preflight-only | --attempt-isolation-only | --large-inventory-only | --workspace-archives-only | --failure-evidence-only | --env-precedence-only | --archive-delivery-only | --zig-dispatch-only | --glibc-routing-only | --windows-launcher-transfer-only | --artifact-transfer-only | --artifact-cancellation-only]
+# Usage: ./test_act_runner_native.sh [--cargo-profiles-only | --cargo-target-dirs-only | --cargo-target-dir-plans-only | --cargo-target-dir-builds-only | --go-outputs-only | --go-command-context-only | --go-paths-only | --go-chdir-only | --typed-companions-only | --typed-companion-preflight-only | --attempt-isolation-only | --large-inventory-only | --workspace-archives-only | --failure-evidence-only | --env-precedence-only | --archive-delivery-only | --zig-dispatch-only | --glibc-routing-only | --windows-launcher-transfer-only | --artifact-transfer-only | --artifact-cancellation-only | --artifact-disconnect-only]
 #
 # Tests native build SSH command construction with mocks.
 # Covers: command construction, path handling, env vars, SCP, error handling.
@@ -2054,7 +2054,7 @@ def invoke(label, operation, mode='success', fault='payload.bin', family=False, 
         'local_path': str(source), 'binary_name': 'collect',
         'build_cmd': 'bun build --compile ./main.ts --outfile collect.exe',
         'host_paths': {'fixture': 'C:/fixture/source'}, 'targets': ['windows/amd64']}
-    if fault == 'collect':
+    if fault == 'collect' or sys.argv[2] == 'disconnect':
         # A literal Bun --outfile must never fall back to a different file.
         # Use a conventional output recipe to exercise the bare-name retry.
         recipe.update(language='python', build_cmd='python -m PyInstaller --onefile collect.py')
@@ -2125,6 +2125,42 @@ def stalled(label, operation, fault, family=False):
               if (case / 'build-events').exists() else False)
     return result
 
+
+if sys.argv[2] == 'disconnect':
+    # This alternate path holds a valid, different executable. Losing SSH
+    # while reading the requested file must not select this stale output.
+    primary = (inputs / 'collect.exe').read_bytes()
+    (inputs / 'collect').write_bytes(primary + b'old build')
+    for operation in ('ordinary', 'strict'):
+        for code, fault, expected in (
+            (255, 'collect.exe', ['collect.exe']),
+            (124, 'collect.exe', ['collect.exe']),
+            (125, 'NOTICE', ['collect.exe', 'NOTICE']),
+            (137, 'metadata.json', ['collect.exe', 'NOTICE', 'metadata.json']),
+        ):
+            label = operation + '-disconnect-' + str(code)
+            case, _, status, outer, _, records, live, receipt = invoke(
+                label, operation, 'exit:' + str(code), fault, True)
+            check(label + ': no alternate or later transfer after the failure',
+                  not outer and not live and [row['name'] for row in records] == expected)
+            check(label + ': failed target has no artifact authority',
+                  status == 7 and receipt.get('status') == 'failed' and
+                  receipt.get('exit_code') == 7 and receipt.get('artifact_paths') == [] and
+                  receipt.get('additional_artifacts') == [] and receipt.get('artifact_path') == '')
+            check(label + ': transfer and successful compiler observations are distinct',
+                  receipt.get('stage') == 'artifact_collection' and
+                  receipt.get('transport_exit_code') == code and
+                  receipt.get('native_execution', {}).get('command_exit_code') == 0)
+        # A file-level failure can still recover the legitimate bare name.
+        (inputs / 'collect.exe').rename(inputs / 'held.exe')
+        _, _, status, outer, _, records, live, receipt = invoke(
+            operation + '-missing-primary', operation, family=True)
+        (inputs / 'held.exe').rename(inputs / 'collect.exe')
+        check(operation + ': missing suffix remains recoverable',
+              not outer and not live and status == 0 and receipt.get('status') == 'success' and
+              [row['name'] for row in records] == ['collect.exe', 'collect', 'NOTICE', 'metadata.json'])
+    print(f'Native artifact disconnects: {checks-failures} passed, {failures} failed', flush=True)
+    sys.exit(1 if failures else 0)
 
 if cancellation_only:
     held = {}
@@ -2293,8 +2329,10 @@ sys.exit(1 if failures else 0)
 PY
 }
 
-if [[ "${1:-}" == --artifact-transfer-only || "${1:-}" == --artifact-cancellation-only ]]; then
-    if [[ "$1" == --artifact-cancellation-only ]]; then
+if [[ "${1:-}" == --artifact-transfer-only || "${1:-}" == --artifact-cancellation-only || "${1:-}" == --artifact-disconnect-only ]]; then
+    if [[ "$1" == --artifact-disconnect-only ]]; then
+        test_native_artifact_transfer_deadline disconnect
+    elif [[ "$1" == --artifact-cancellation-only ]]; then
         test_native_artifact_transfer_deadline cancellation
     else
         test_native_artifact_transfer_deadline

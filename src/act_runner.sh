@@ -100,6 +100,15 @@ _act_artifact_transfer_interrupted() {
     ((status >= 129 && status <= 192 && status != 137))
 }
 
+# The supervisor or SSH failed. Neither outcome establishes that an output
+# was missing or permits a different executable to satisfy the same build.
+_act_artifact_transport_failed() {
+    case "$1" in
+        124|125|137|255) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 # Preparation can stop before a private attempt log and full native receipt
 # exist. Emit only the observed interrupted phase, never partial cache stdout
 # or artifact authority. The caller retains the process status even when this
@@ -132,6 +141,11 @@ _act_collect_stream_exclusive() {
     local destination="$1"
     local mode="$2"
     shift 2
+    local transport_status=false
+    if [[ "${1:-}" == --transport-status ]]; then
+        transport_status=true
+        shift
+    fi
 
     local receipt producer_status
     receipt=$(
@@ -155,6 +169,9 @@ _act_collect_stream_exclusive() {
             else
                 local stream_status=$?
                 _act_artifact_transfer_interrupted "$stream_status" && exit "$stream_status"
+                if $transport_status && _act_artifact_transport_failed "$stream_status"; then
+                    exit "$stream_status"
+                fi
                 exit 7
             fi
             chmod "$mode" /dev/fd/9 || exit 4
@@ -18004,11 +18021,24 @@ EOF
     # Partial files and private stages remain available for explicit recovery.
     _act_stop_native_collection() {
         local transfer_status="$1"
-        _act_artifact_transfer_interrupted "$transfer_status" || return 1
-        local message="Native artifact collection interrupted on $host (exit $transfer_status)"
+        local message transport_code=null
+        if _act_artifact_transfer_interrupted "$transfer_status"; then
+            exit_code="$transfer_status"
+            message="Native artifact collection interrupted on $host (exit $transfer_status)"
+        elif [[ "${2:-}" == transfer ]] && _act_artifact_transport_failed "$transfer_status"; then
+            # The transport failure is terminal for this target, not a
+            # cancellation of unrelated targets. Keep the public collection
+            # failure (7) separate from SSH and the successful compiler.
+            exit_code=7
+            transport_code="$transfer_status"
+            message="Native artifact transfer failed on $host (transport exit $transfer_status)"
+        else
+            return 1
+        fi
         _log_error "$message"
         jq -nc --arg tool "$tool_name" --arg platform "$platform" --arg host "$host" \
-            --arg target_triple "$native_target_triple" --argjson code "$transfer_status" \
+            --arg target_triple "$native_target_triple" --argjson code "$exit_code" \
+            --argjson transport "$transport_code" \
             --argjson duration "$duration" --arg log_file "$log_file" --arg error "$message" \
             --arg phase "$native_execution_phase" --arg timeout "$native_execution_timeout" \
             --arg transport_timeout "$native_execution_transport_timeout" \
@@ -18024,7 +18054,8 @@ EOF
              native_execution:{phase:$phase, timeout_seconds:($timeout | seconds),
                  transport_timeout_seconds:($transport_timeout | seconds),
                  command_exit_code:$command_exit, failure_kind:null,
-                 build_program_dispatched:$dispatched}}' || true
+                 build_program_dispatched:$dispatched}} +
+            (if $transport == null then {} else {transport_exit_code:$transport} end)' || true
         # A failed diagnostic serializer must not erase known cancellation.
         return 0
     }
@@ -18134,18 +18165,19 @@ EOF
                     fi
                 elif _act_is_windows_host "$host"; then
                     collection_receipt=$(_act_collect_stream_exclusive \
-                        "$this_artifact_path" "$collection_mode" \
+                        "$this_artifact_path" "$collection_mode" --transport-status \
                         _act_stream_remote_windows_file \
                         "$host" "$remote_artifact_path") || { collection_status=$?; collection_receipt=""; }
                 else
                     collection_receipt=$(_act_collect_stream_exclusive \
-                        "$this_artifact_path" "$collection_mode" \
+                        "$this_artifact_path" "$collection_mode" --transport-status \
                         _act_stream_remote_unix_file \
                         "$ssh_destination" "$remote_artifact_path") || { collection_status=$?; collection_receipt=""; }
                 fi
-                if _act_stop_native_collection "$collection_status"; then return "$collection_status"; fi
+                if _act_stop_native_collection "$collection_status" transfer; then return "$exit_code"; fi
 
-                if [[ "$command_outputs" == null && -z "$collection_receipt" && "$remote_artifact_path" == *.exe ]] && \
+                if [[ "$command_outputs" == null && "$collection_status" == 7 &&
+                      -z "$collection_receipt" && "$remote_artifact_path" == *.exe ]] && \
                    ! _act_is_local_host "$host"; then
                     local fallback_dir alt_remote_artifact_path="${remote_artifact_path%.exe}"
                     if fallback_dir=$(mktemp -d "$artifact_dir/retry.XXXXXXXX") && \
@@ -18178,16 +18210,16 @@ EOF
                             _log_error "Cannot preserve failed collection before bare-name retry: $this_artifact_path"
                         elif _act_is_windows_host "$host"; then
                             collection_receipt=$(_act_collect_stream_exclusive \
-                                "$this_artifact_path" "$collection_mode" \
+                                "$this_artifact_path" "$collection_mode" --transport-status \
                                 _act_stream_remote_windows_file \
                                 "$host" "$alt_remote_artifact_path") || { collection_status=$?; collection_receipt=""; }
                         else
                             collection_receipt=$(_act_collect_stream_exclusive \
-                                "$this_artifact_path" "$collection_mode" \
+                                "$this_artifact_path" "$collection_mode" --transport-status \
                                 _act_stream_remote_unix_file \
                                 "$ssh_destination" "$alt_remote_artifact_path") || { collection_status=$?; collection_receipt=""; }
                         fi
-                        if _act_stop_native_collection "$collection_status"; then return "$collection_status"; fi
+                        if _act_stop_native_collection "$collection_status" transfer; then return "$exit_code"; fi
                         [[ -z "$collection_receipt" ]] || \
                             _log_info "Windows artifact lacks .exe suffix; streamed $alt_remote_artifact_path"
                     fi
@@ -18275,7 +18307,7 @@ EOF
                 fi
             else
                 collection_status=$?
-                if _act_stop_native_collection "$collection_status"; then return "$collection_status"; fi
+                if _act_stop_native_collection "$collection_status" transfer; then return "$exit_code"; fi
                 # Windows cross-compile fallback (symmetric with the local-host
                 # branch above): `go build -o <name> ./cmd/x` does NOT append
                 # `.exe` on any GOOS, so when act_get_remote_artifact_path
@@ -18307,7 +18339,7 @@ EOF
                         fallback_ok=true
                     else
                         collection_status=$?
-                        if _act_stop_native_collection "$collection_status"; then return "$collection_status"; fi
+                        if _act_stop_native_collection "$collection_status" transfer; then return "$exit_code"; fi
                         # Annotate the log with the fallback attempt for
                         # triageability; the primary error still wins the
                         # top-level "SCP error:" line.
@@ -18401,16 +18433,16 @@ EOF
                         _act_stream_local_file "$archive_file_remote") || { archive_file_status=$?; archive_file_receipt=""; }
                 elif _act_is_windows_host "$host"; then
                     archive_file_receipt=$(_act_collect_stream_exclusive \
-                        "$archive_file_local" "$archive_file_mode" \
+                        "$archive_file_local" "$archive_file_mode" --transport-status \
                         _act_stream_remote_windows_file \
                         "$host" "$archive_file_remote") || { archive_file_status=$?; archive_file_receipt=""; }
                 else
                     archive_file_receipt=$(_act_collect_stream_exclusive \
-                        "$archive_file_local" "$archive_file_mode" \
+                        "$archive_file_local" "$archive_file_mode" --transport-status \
                         _act_stream_remote_unix_file \
                         "$ssh_destination" "$archive_file_remote") || { archive_file_status=$?; archive_file_receipt=""; }
                 fi
-                if _act_stop_native_collection "$archive_file_status"; then return "$archive_file_status"; fi
+                if _act_stop_native_collection "$archive_file_status" transfer; then return "$exit_code"; fi
                 if [[ -n "$archive_file_receipt" ]] && \
                    { [[ -z "$workspace_binaries" ]] || \
                      workspace_member_receipt=$(_act_workspace_member_receipt \
@@ -18449,7 +18481,7 @@ EOF
                 [[ -z "$workspace_binaries" ]] || workspace_member_receipts+=("$archive_file_receipt")
             else
                 archive_file_status=$?
-                if _act_stop_native_collection "$archive_file_status"; then return "$archive_file_status"; fi
+                if _act_stop_native_collection "$archive_file_status" transfer; then return "$exit_code"; fi
                 _log_error "Failed to collect workspace archive member $archive_file from $host:$archive_file_remote"
                 download_failed=true
             fi
@@ -18498,14 +18530,14 @@ EOF
                         "$additional_remote") || { additional_status=$?; additional_receipt=""; }
                 elif _act_is_windows_host "$host"; then
                     additional_receipt=$(_act_collect_stream_exclusive \
-                        "$additional_local" "$additional_mode" _act_stream_remote_windows_file \
+                        "$additional_local" "$additional_mode" --transport-status _act_stream_remote_windows_file \
                         "$host" "$additional_remote") || { additional_status=$?; additional_receipt=""; }
                 else
                     additional_receipt=$(_act_collect_stream_exclusive \
-                        "$additional_local" "$additional_mode" _act_stream_remote_unix_file \
+                        "$additional_local" "$additional_mode" --transport-status _act_stream_remote_unix_file \
                         "$ssh_destination" "$additional_remote") || { additional_status=$?; additional_receipt=""; }
                 fi
-                if _act_stop_native_collection "$additional_status"; then return "$additional_status"; fi
+                if _act_stop_native_collection "$additional_status" transfer; then return "$exit_code"; fi
                 if [[ -z "$additional_receipt" ]]; then
                     _log_error "Failed to collect additional release artifact $additional_name from $host:$additional_remote"
                     download_failed=true
@@ -18533,7 +18565,7 @@ EOF
                     fi
                 fi
                 if [[ "$additional_status" -ne 0 ]]; then
-                    if _act_stop_native_collection "$additional_status"; then return "$additional_status"; fi
+                    if _act_stop_native_collection "$additional_status" transfer; then return "$exit_code"; fi
                     _log_error "Failed to collect additional release artifact $additional_name from $host:$additional_remote"
                     download_failed=true
                     continue
@@ -23836,7 +23868,7 @@ export -f _act_validate_strict_go_source_flags _act_validate_strict_go_command_s
 export -f _act_strict_bun_source_policy_json _act_validate_strict_bun_result
 export -f act_run_native_build act_orchestrate_build act_generate_manifest
 export -f _act_result_artifact_receipts _act_target_result_available
-export -f _act_backend_result_json _act_artifact_transfer_interrupted _act_native_preparation_interrupted
+export -f _act_backend_result_json _act_artifact_transfer_interrupted _act_artifact_transport_failed _act_native_preparation_interrupted
 export -f _act_interrupted_backend_result
 export -f _act_build_orchestration_target _act_run_target_worker
 export -f act_sync_sources
