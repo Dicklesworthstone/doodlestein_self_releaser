@@ -536,6 +536,7 @@ gh_api() (
                 # Keep the exact mktemp file and its private descriptor identity.
                 rm -f -- "$metadata_file" || return 8
                 trap - EXIT
+                _gh_log_debug "Retained draft creation response for $endpoint"
             fi
             echo "$response"
             return 0

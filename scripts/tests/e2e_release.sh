@@ -1271,6 +1271,47 @@ test_strict_release_uploads_exact_set_then_publishes() {
     harness_teardown
 }
 
+test_strict_release_ignores_stderr_diagnostics_on_create() {
+    ((TESTS_RUN++))
+    harness_setup
+    seed_strict_release_fixture
+    create_strict_github_mocks
+
+    GH_DEBUG=1 PATH="$TEST_TMPDIR/bin:$PATH" \
+        exec_run "$DSR_CMD" --json release test-tool v1.0.0 \
+        --artifacts "$STRICT_ARTIFACTS_DIR"
+    local status
+    status=$(exec_status)
+
+    local uploads expected_uploads reads
+    uploads=$(sed -n 's/^upload://p' "$STRICT_MUTATION_LOG" 2>/dev/null | sort)
+    expected_uploads=$(printf '%s\n' \
+        test-tool-darwin-arm64 \
+        test-tool-darwin-arm64.sha256 \
+        test-tool-linux-amd64 \
+        test-tool-linux-amd64.sha256 \
+        test-tool.sbom.json | sort)
+    reads=$(cat "$STRICT_READ_LOG" 2>/dev/null || true)
+
+    if [[ $status -eq 0 && "$uploads" == "$expected_uploads" ]] && \
+        exec_stdout | jq -e '.details.draft == false' >/dev/null 2>&1 && \
+        exec_stderr_contains "[github:debug] Retained draft creation response for repos/testuser/test-tool/releases" && \
+        [[ "$(grep -c '^create$' "$STRICT_MUTATION_LOG" 2>/dev/null)" -eq 1 ]] && \
+        [[ "$(grep -c '^publish$' "$STRICT_MUTATION_LOG" 2>/dev/null)" -eq 1 ]] && \
+        [[ "$reads" == $'release-get:true\nrelease-get:true\nrelease-get:true\nrelease-get:true\nrelease-get:false\nrelease-get:false' ]]; then
+        pass "strict release keeps create JSON stdout separate from stderr diagnostics (#27)"
+    else
+        fail "strict release must not merge stderr diagnostics into successful create JSON"
+        echo "status: $status"
+        echo "mutations: $(cat "$STRICT_MUTATION_LOG" 2>/dev/null || true)"
+        echo "reads: $reads"
+        echo "stderr: $(exec_stderr | tail -20)"
+    fi
+
+    remove_strict_github_mocks
+    harness_teardown
+}
+
 test_strict_release_rejects_unmanifested_raw_payload() {
     ((TESTS_RUN++))
     harness_setup
@@ -3131,6 +3172,7 @@ if [[ "${DSR_E2E_RELEASE_STRICT_ONLY:-0}" == "1" ]]; then
     test_diagnostic_native_cli_plan
     test_release_refuses_diagnostic_purpose
     test_strict_release_uploads_exact_set_then_publishes
+    test_strict_release_ignores_stderr_diagnostics_on_create
     test_strict_release_records_live_tag_ruleset_receipt
     test_strict_release_rejects_invalid_tag_ruleset_before_mutation
     test_strict_release_rejects_stale_ruleset_receipt_before_publish
@@ -3206,6 +3248,7 @@ test_release_missing_artifacts_dir
 echo ""
 echo "Strict Release Contract Tests (mocked GitHub):"
 test_strict_release_uploads_exact_set_then_publishes
+test_strict_release_ignores_stderr_diagnostics_on_create
 test_strict_release_rejects_unmanifested_raw_payload
 test_strict_release_publishes_bound_build_manifest_names
 test_strict_release_refuses_substituted_build_manifest_copy
