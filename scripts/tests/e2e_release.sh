@@ -135,6 +135,41 @@ test_sha256_line() {
     fi
 }
 
+_strict_go_build_env_row() {
+    local target="$1" host="$2" git_sha="$3" tag="$4"
+    local go_os="${target%%/*}" go_arch="${target##*/}"
+    jq -nc \
+        --arg target "$target" \
+        --arg host "$host" \
+        --arg git_sha "$git_sha" \
+        --arg tag "$tag" \
+        --arg go_os "$go_os" \
+        --arg go_arch "$go_arch" '{
+        target: $target,
+        method: "native",
+        host: $host,
+        build_influence_env: {
+            CDPATH: "",
+            DSR_GO_ENV_POLICY: "4",
+            DSR_GO_WORKFILE: "",
+            DSR_GO_WORKFILE_GIT_SHA: "",
+            DSR_GO_WORKFILE_SHA256: "",
+            DSR_RELEASE_GIT_REF: $tag,
+            DSR_RELEASE_GIT_SHA: $git_sha,
+            DSR_TARGET_ARCH: $go_arch,
+            DSR_TARGET_OS: $go_os,
+            DSR_TARGET_PLATFORM: $target,
+            GO111MODULE: "on",
+            GOARCH: $go_arch,
+            GOENV: "off",
+            GOFLAGS: "",
+            GOOS: $go_os,
+            GOTOOLCHAIN: "local",
+            GOWORK: "off"
+        }
+    }'
+}
+
 seed_strict_release_fixture() {
     local tool="test-tool"
     local tag="v1.0.0"
@@ -191,7 +226,10 @@ YAML
 
     printf 'linux release binary\n' > "$STRICT_ARTIFACTS_DIR/${tool}-linux-amd64"
     printf 'darwin release binary\n' > "$STRICT_ARTIFACTS_DIR/${tool}-darwin-arm64"
-    printf 'must not upload\n' > "$STRICT_ARTIFACTS_DIR/${tool}-alias"
+    # Keep an unselected metadata file in the artifacts dir to verify strict
+    # publication uploads only the exact contracted asset set (unmanifested raw
+    # payload files are intentionally refused by signing_validate_release_inventory).
+    printf '{"bomFormat":"CycloneDX","unselected":true}\n' > "$STRICT_ARTIFACTS_DIR/${tool}-unselected.sbom.json"
     printf '{"bomFormat":"CycloneDX"}\n' > "$STRICT_ARTIFACTS_DIR/${tool}.sbom.json"
 
     local linux_sha darwin_sha additional_sha linux_size darwin_size additional_size
@@ -202,6 +240,10 @@ YAML
     darwin_size=$(test_file_size "$STRICT_ARTIFACTS_DIR/${tool}-darwin-arm64")
     additional_size=$(test_file_size "$STRICT_ARTIFACTS_DIR/${tool}.sbom.json")
 
+    local linux_env darwin_env
+    linux_env=$(_strict_go_build_env_row "linux/amd64" "trj" "$STRICT_GIT_SHA" "$tag")
+    darwin_env=$(_strict_go_build_env_row "darwin/arm64" "mmini" "$STRICT_GIT_SHA" "$tag")
+
     jq -nc \
         --arg tool "$tool" \
         --arg tag "$tag" \
@@ -211,7 +253,9 @@ YAML
         --arg additional_sha "$additional_sha" \
         --argjson linux_size "$linux_size" \
         --argjson darwin_size "$darwin_size" \
-        --argjson additional_size "$additional_size" '
+        --argjson additional_size "$additional_size" \
+        --argjson linux_env "$linux_env" \
+        --argjson darwin_env "$darwin_env" '
         {
             schema_version: "1.0.0",
             tool: $tool,
@@ -223,6 +267,7 @@ YAML
             duration_ms: 1,
             status: "success",
             summary: {total: 2, success: 2, failed: 0},
+            build_environments: [$linux_env, $darwin_env],
             artifacts: [
                 {name: ($tool + "-linux-amd64"), target: "linux/amd64", sha256: $linux_sha, size_bytes: $linux_size, build_purpose: "release", publishable: true},
                 {name: ($tool + "-darwin-arm64"), target: "darwin/arm64", sha256: $darwin_sha, size_bytes: $darwin_size, build_purpose: "release", publishable: true},
@@ -325,8 +370,10 @@ enable_strict_minisign_contract() {
     export STRICT_GIT_SHA STRICT_MINISIGN_PUBLIC_KEY STRICT_MINISIGN_SECRET_KEY
     export DSR_MINISIGN_KEY="$STRICT_MINISIGN_SECRET_KEY"
 
-    jq --arg git_sha "$STRICT_GIT_SHA" '.source.git_sha = $git_sha' \
-        "$STRICT_MANIFEST_PATH" > "${STRICT_MANIFEST_PATH}.signed"
+    jq --arg git_sha "$STRICT_GIT_SHA" '
+        .source.git_sha = $git_sha |
+        (.build_environments[]? | .build_influence_env.DSR_RELEASE_GIT_SHA) = $git_sha
+    ' "$STRICT_MANIFEST_PATH" > "${STRICT_MANIFEST_PATH}.signed"
     mv "${STRICT_MANIFEST_PATH}.signed" "$STRICT_MANIFEST_PATH"
 
     cat > "$DSR_CONFIG_DIR/repos.d/${tool}.yaml" << YAML
@@ -417,9 +464,12 @@ dispatch:
   enabled: true
   repos: [testuser/downstream]
 YAML
+    local windows_env
+    windows_env=$(_strict_go_build_env_row "windows/amd64" "wlap" "$STRICT_GIT_SHA" "v1.0.0")
     jq --arg name "$windows_name" --arg sha "$windows_sha" \
-        --argjson size "$windows_size" '
+        --argjson size "$windows_size" --argjson windows_env "$windows_env" '
         .summary = {total: 3, success: 3, failed: 0} |
+        .build_environments = ((.build_environments // []) + [$windows_env]) |
         .artifacts = ([.artifacts[] | select(.target != "additional")] +
             [{name: $name, target: "windows/amd64", sha256: $sha, size_bytes: $size,
               build_purpose: "release", publishable: true}])
@@ -1205,7 +1255,7 @@ test_strict_release_uploads_exact_set_then_publishes() {
         exec_stdout | jq -e '.details.draft == false' >/dev/null 2>&1 && \
         [[ "$(grep -c '^create$' "$STRICT_MUTATION_LOG" 2>/dev/null)" -eq 1 ]] && \
         [[ "$(grep -c '^publish$' "$STRICT_MUTATION_LOG" 2>/dev/null)" -eq 1 ]] && \
-        [[ "$reads" == $'release-get:true\nrelease-get:true\nrelease-get:false' ]] && \
+        [[ "$reads" == $'release-get:true\nrelease-get:true\nrelease-get:true\nrelease-get:true\nrelease-get:false\nrelease-get:false' ]] && \
         [[ -f "$STRICT_ARTIFACTS_DIR/test-tool-linux-amd64.sha256" ]] && \
         [[ -f "$STRICT_ARTIFACTS_DIR/test-tool-darwin-arm64.sha256" ]]; then
         pass "strict release uploads only primaries, sidecars, and declared additions before publishing"
@@ -1214,6 +1264,41 @@ test_strict_release_uploads_exact_set_then_publishes() {
         echo "status: $status"
         echo "mutations: $(cat "$STRICT_MUTATION_LOG" 2>/dev/null || true)"
         echo "reads: $reads"
+        echo "stderr: $(exec_stderr | tail -20)"
+    fi
+
+    remove_strict_github_mocks
+    harness_teardown
+}
+
+test_strict_release_rejects_unmanifested_raw_payload() {
+    ((TESTS_RUN++))
+    harness_setup
+    seed_strict_release_fixture
+    printf 'unmanifested raw payload\n' > "$STRICT_ARTIFACTS_DIR/test-tool-alias"
+    create_strict_github_mocks
+
+    PATH="$TEST_TMPDIR/bin:$PATH" exec_run "$DSR_CMD" release test-tool v1.0.0 \
+        --artifacts "$STRICT_ARTIFACTS_DIR"
+    local status inv_status=0 inv_err=""
+    status=$(exec_status)
+    inv_err=$(
+        source "$PROJECT_ROOT/src/signing.sh"
+        signing_validate_release_inventory \
+            "$STRICT_ARTIFACTS_DIR/test-tool-v1.0.0-manifest.json" \
+            "$STRICT_ARTIFACTS_DIR" 2>&1
+    ) || inv_status=$?
+
+    if [[ $status -ne 0 && $inv_status -eq 4 ]] && \
+        ! grep -Eq '^(upload:|publish$)' "$STRICT_MUTATION_LOG" 2>/dev/null && \
+        exec_stderr_contains "0 uploaded" && \
+        [[ "$inv_err" == *"Release payload is absent from manifest: test-tool-alias"* ]]; then
+        pass "strict release rejects an unmanifested raw payload before any upload or publish"
+    else
+        fail "strict release admitted or mutated before refusing an unmanifested raw payload"
+        echo "status: $status inv_status: $inv_status"
+        echo "inv_err: $inv_err"
+        echo "mutations: $(cat "$STRICT_MUTATION_LOG" 2>/dev/null || true)"
         echo "stderr: $(exec_stderr | tail -20)"
     fi
 
@@ -1681,8 +1766,10 @@ test_strict_release_rejects_malformed_tagged_key_before_mutation() {
     git -C "$STRICT_REPO_DIR" tag -fa v1.0.0 -m v1.0.0 >/dev/null
     STRICT_GIT_SHA=$(git -C "$STRICT_REPO_DIR" rev-parse HEAD)
     export STRICT_GIT_SHA
-    jq --arg git_sha "$STRICT_GIT_SHA" '.source.git_sha = $git_sha' \
-        "$STRICT_MANIFEST_PATH" > "${STRICT_MANIFEST_PATH}.malformed-key"
+    jq --arg git_sha "$STRICT_GIT_SHA" '
+        .source.git_sha = $git_sha |
+        (.build_environments[]? | .build_influence_env.DSR_RELEASE_GIT_SHA) = $git_sha
+    ' "$STRICT_MANIFEST_PATH" > "${STRICT_MANIFEST_PATH}.malformed-key"
     mv "${STRICT_MANIFEST_PATH}.malformed-key" "$STRICT_MANIFEST_PATH"
     create_strict_github_mocks
 
@@ -1768,7 +1855,9 @@ test_strict_release_rejects_replacement_after_signed_download() {
 
     if [[ $status -ne 0 ]] && \
        [[ "$(grep -c '^publish$' "$STRICT_MUTATION_LOG" 2>/dev/null || true)" -eq 0 ]] && \
-       exec_stderr_contains "GitHub release changed during remote signature verification"; then
+       { exec_stderr_contains "GitHub release changed during remote signature verification" || \
+         { exec_stderr_contains "GitHub release metadata or embedded asset identities changed during inventory verification" && \
+           exec_stderr_contains "Could not re-fetch release after remote signature verification"; }; }; then
         pass "strict release rejects asset replacement after signed-byte download"
     else
         fail "strict release must re-fetch metadata after signed-byte download"
@@ -2042,7 +2131,7 @@ test_strict_release_requested_draft_is_not_published() {
     reads=$(cat "$STRICT_READ_LOG" 2>/dev/null || true)
 
     if [[ $status -eq 0 && "$draft_state" == "true" ]] && \
-       [[ "$reads" == $'release-get:true\nrelease-get:true' ]] && \
+       [[ "$reads" == $'release-get:true\nrelease-get:true\nrelease-get:true\nrelease-get:true' ]] && \
        exec_stdout | jq -e '.details.draft == true' >/dev/null 2>&1 && \
        ! grep -Eq '^(publish|redraft)$' "$STRICT_MUTATION_LOG" 2>/dev/null; then
         pass "strict --draft retains the exact verified release as a draft"
@@ -2325,7 +2414,7 @@ test_strict_publish_commit_then_error_is_observed() {
     reads=$(cat "$STRICT_READ_LOG" 2>/dev/null || true)
 
     if [[ $status -eq 0 && "$draft_state" == "false" ]] && \
-       [[ "$reads" == $'release-get:true\nrelease-get:true\nrelease-get:false' ]] && \
+       [[ "$reads" == $'release-get:true\nrelease-get:true\nrelease-get:true\nrelease-get:true\nrelease-get:false\nrelease-get:false' ]] && \
        [[ "$(grep -c '^publish$' "$STRICT_MUTATION_LOG" 2>/dev/null)" -eq 1 ]] && \
        exec_stdout | jq -e '.details.draft == false and .details.verification == "exact"' \
            >/dev/null 2>&1; then
@@ -2358,7 +2447,7 @@ test_strict_publish_error_without_commit_stays_draft() {
     reads=$(cat "$STRICT_READ_LOG" 2>/dev/null || true)
 
     if [[ $status -ne 0 && "$draft_state" == "true" ]] && \
-       [[ "$reads" == $'release-get:true\nrelease-get:true\nrelease-get:true\nrelease-get:true\nrelease-get:true' ]] && \
+       [[ "$reads" == $'release-get:true\nrelease-get:true\nrelease-get:true\nrelease-get:true\nrelease-get:true\nrelease-get:true\nrelease-get:true\nrelease-get:true' ]] && \
        [[ "$(grep -c '^publish-error$' "$STRICT_MUTATION_LOG" 2>/dev/null)" -eq 1 ]] && \
        ! grep -Eq '^(publish|redraft)$' "$STRICT_MUTATION_LOG" 2>/dev/null && \
        exec_stdout | jq -e '.details.draft == true and .details.verification == "incomplete"' \
@@ -2393,7 +2482,7 @@ test_strict_redraft_commit_then_error_is_observed() {
     reads=$(cat "$STRICT_READ_LOG" 2>/dev/null || true)
 
     if [[ $status -ne 0 && "$draft_state" == "true" ]] && \
-       [[ "$reads" == $'release-get:true\nrelease-get:true\nrelease-get:false\nrelease-get:false\nrelease-get:false\nrelease-get:true\nrelease-get:true' ]] && \
+       [[ "$reads" == $'release-get:true\nrelease-get:true\nrelease-get:true\nrelease-get:true\nrelease-get:false\nrelease-get:false\nrelease-get:false\nrelease-get:false\nrelease-get:true\nrelease-get:true' ]] && \
        [[ "$(grep -c '^publish$' "$STRICT_MUTATION_LOG" 2>/dev/null)" -eq 1 ]] && \
        [[ "$(grep -c '^redraft$' "$STRICT_MUTATION_LOG" 2>/dev/null)" -eq 1 ]] && \
        exec_stdout | jq -e '.details.draft == true and .details.verification == "incomplete"' \
@@ -2760,7 +2849,9 @@ test_diagnostic_native_cli_plan() {
     ((TESTS_RUN++))
     harness_setup
     seed_strict_release_fixture
-    printf '\nworkspace_additional_artifacts:\n  darwin/arm64: [test-tool.sbom.json]\n' \
+    yq -i '.release_contract.exact_additional_assets = ["NOTICE"]' \
+        "$DSR_CONFIG_DIR/repos.d/test-tool.yaml"
+    printf '\nworkspace_additional_artifacts:\n  darwin/arm64: [NOTICE]\n' \
         >> "$DSR_CONFIG_DIR/repos.d/test-tool.yaml"
     cat > "$DSR_CONFIG_DIR/hosts.yaml" <<'YAML'
 schema_version: "1.0.0"
@@ -3115,6 +3206,7 @@ test_release_missing_artifacts_dir
 echo ""
 echo "Strict Release Contract Tests (mocked GitHub):"
 test_strict_release_uploads_exact_set_then_publishes
+test_strict_release_rejects_unmanifested_raw_payload
 test_strict_release_publishes_bound_build_manifest_names
 test_strict_release_refuses_substituted_build_manifest_copy
 test_strict_release_records_live_tag_ruleset_receipt

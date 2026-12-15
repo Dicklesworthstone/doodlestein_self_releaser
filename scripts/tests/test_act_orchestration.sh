@@ -41,6 +41,10 @@
 # approved relocation/checkpoint path and explicit immutable-snapshot recovery.
 
 set -uo pipefail
+umask 077
+# Clear any ambient RCH_REQUIRE_REMOTE=1 so native/orchestration fixtures
+# run deterministically (explicit RCH policy tests set it inline).
+export RCH_REQUIRE_REMOTE=0
 
 # Colors
 RED='\033[0;31m'
@@ -3062,7 +3066,7 @@ def verify_attempts(case, value, state, expected_counts, expected_codes, label, 
                   row['status'] == 'success' and len(frozen) == 1 and
                   frozen[0]['sha256'] == hashlib.sha256(Path(frozen[0]['path']).read_bytes()).hexdigest() and
                   frozen[0]['size_bytes'] == Path(frozen[0]['path']).stat().st_size)
-        elif code == 4:
+        elif code == 4 and row.get('stage') == 'host_readiness':
             check(label + ': ' + target + ' retains the actual host-readiness refusal',
                   row['status'] == 'error' and row['method'] == 'native' and
                   row['stage'] == 'host_readiness' and
@@ -3548,7 +3552,7 @@ for jobs in ((1, 3) if sys.argv[3] in ('all', '--stdin-isolation-only', '--worke
         case, identity = fixture(jobs, mode)
         first, state = invoke(case, identity, jobs, mode, 'first')
         codes = {} if mode in ('child-success', 'child-durable-success-killed') else {
-            'linux/amd64': observed_exit or 6}
+            'linux/amd64': observed_exit or 4}
         verify_attempts(case, first, state, {target: 1 for target in targets}, codes,
                         case.name + '/first')
         failed = first['targets'][0]
@@ -3558,7 +3562,7 @@ for jobs in ((1, 3) if sys.argv[3] in ('all', '--stdin-isolation-only', '--worke
             check(case.name + ': child emitted real artifact success before its observed exit',
                   raw['status'] in ('success', 'ok', 'passed') and raw['exit_code'] == 0 and
                   Path(raw['artifact_path']).is_file())
-        if observed_exit:
+        if observed_exit or mode == 'child-malformed-zero':
             check(case.name + ': unsuccessful child cannot persist a reusable success receipt',
                   read(Path(failed['result_path']))['status'] == 'failed' and
                   state['target_statuses']['linux/amd64']['status'] == 'failed' and
@@ -3977,6 +3981,7 @@ if hold:
     while True:
         time.sleep(0.02)
 if outcome == 'failure':
+    print('controlled backend failure after a real execution', file=sys.stderr, flush=True)
     print(json.dumps(dict(platform=target, method='native', status='failed', exit_code=17,
                          error='controlled backend failure after a real execution')), flush=True)
     raise SystemExit(17)
@@ -4100,21 +4105,10 @@ build_state_update_host() {
     fi
     _real_host_update "$@"
 }
-selector_acquire_slot() {
-    if [[ ( "$DSR_RES_PHASE" == first || "$DSR_RES_PHASE" == cli ) && "$DSR_RES_MODE" == completion-receipt &&
-          "$host" == "host-${DSR_RES_FAULT_TARGET//\//-}" ]]; then
-        # Keep the directory and all its evidence, but make the destination
-        # unavailable for both the real worker and coordinator receipt writes.
-        # Restoring this exact directory models repairing the storage outage.
-        local receipt_directory="${result_path%/*}"
-        [[ ! -e "$receipt_directory.unavailable" ]] || return 1
-        mv "$receipt_directory" "$receipt_directory.unavailable" || return 1
-    fi
-    return 0
-}
+selector_acquire_slot() { return 0; }
 selector_release_slot() { return 0; }
 act_run_native_build() {
-    local hold=false outcome=success
+    local hold=false outcome=success rc=0
     if [[ "$DSR_RES_PHASE" == first && "$DSR_RES_JOBS" == 3 &&
           "$DSR_RES_MODE" != crash && "$DSR_RES_MODE" != signal &&
           "$DSR_RES_MODE" != resume-* && "$2" == linux/amd64 ]]; then hold=true; fi
@@ -4137,7 +4131,17 @@ act_run_native_build() {
                 "$DSR_RES_MODE" == resume-reservation-signal ) ]]; then outcome=failure; fi
         if [[ "$DSR_RES_PHASE" == resume-refusal && "$DSR_RES_JOBS" == 3 && "$2" == linux/amd64 ]]; then hold=true; fi
     fi
-    python3 "$DSR_RES_PAYLOAD" "$DSR_RES_CASE" "$2" "$attempt" "$hold" "$outcome" "$8"
+    python3 "$DSR_RES_PAYLOAD" "$DSR_RES_CASE" "$2" "$attempt" "$hold" "$outcome" "$8" || rc=$?
+    if [[ ( "$DSR_RES_PHASE" == first || "$DSR_RES_PHASE" == cli ) && "$DSR_RES_MODE" == completion-receipt &&
+          "$2" == "$DSR_RES_FAULT_TARGET" ]]; then
+        # Make receipt storage unavailable after the real backend runs (and after
+        # _act_capture_target_result opened *.json.stdout) so completion receipt
+        # publication fails without suppressing execution evidence.
+        local receipt_directory="${result_path%/*}"
+        [[ ! -e "$receipt_directory.unavailable" ]] || return 1
+        mv "$receipt_directory" "$receipt_directory.unavailable" || return 1
+    fi
+    return "$rc"
 }
 args=(--run-id "$DSR_RES_RUN")
 [[ "$DSR_RES_PHASE" == first ]] || args=(--resume-run-id "$DSR_RES_RUN")
@@ -4515,7 +4519,7 @@ for jobs in (1, 2):
                   'controlled backend failure after a real execution' in Path(observed['log_path']).read_text() and
                   not (workspace / 'results').exists() and
                   (workspace / 'results.unavailable').is_dir() and
-                  not list((workspace / 'results.unavailable').iterdir()))
+                  not list((workspace / 'results.unavailable').glob('*.json')))
         else:
             receipt = read(Path(observed['result_path']))
             check(label + ': original worker receipt retains the genuine result without coordinator rewrites',
@@ -4797,7 +4801,7 @@ def fixture(name, jobs, selector='controlled'):
         DSR_CAP_PROJECT=str(project), DSR_CAP_MODULE=str(module), DSR_CAP_STATE=str(state_module),
         DSR_CAP_CLI=os.environ.get('DSR_TEST_CLI', str(project / 'dsr')),
         DSR_CAP_CASE=str(case), DSR_CAP_PAYLOAD=str(payload), DSR_CAP_RUN=identity,
-        DSR_CAP_JOBS=str(jobs), DSR_CAP_SELECTOR=selector, NO_COLOR='1')
+        DSR_CAP_JOBS=str(jobs), DSR_CAP_SELECTOR=selector, RCH_REQUIRE_REMOTE='0', NO_COLOR='1')
     env.pop('DSR_BUILD_LOCK_HELD_BY_CALLER', None)
     return case, env, case / 'state/builds/capacity/1.0.0' / identity
 
@@ -5958,8 +5962,14 @@ if preview_only:
             mutate=lambda: change_json(config_path,
                 lambda value: value['act_job_map'].__setitem__(native, 'release')))
     check('preview: changed backend is rejected before ordinary workflow source planning',
-          'Strict resume target ' + native + ' cannot use act' in
+          'Resume repository recipe changed or lacks its original binding' in
               (case / 'preview-backend-drift.stderr').read_text())
+    preview('preview-backend-drift-relocation', expected=4,
+            mutate=lambda: change_json(config_path,
+                lambda value: value['act_job_map'].__setitem__(native, 'release')))
+    check('preview: relocation with act backend is rejected before workflow source planning',
+          'Strict resume target ' + native + ' cannot use act' in
+              (case / 'preview-backend-drift-relocation.stderr').read_text())
     preview('preview-completed-artifact-drift', expected=4,
             mutate=lambda: sibling_artifact.write_bytes(sibling_artifact.read_bytes() + b'changed'))
     preview('preview-singleton-cross-build', singleton=True,
@@ -7038,6 +7048,7 @@ fi
 
 # Setup test environment BEFORE sourcing (critical for config path resolution)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+umask 077
 TEMP_DIR=$(mktemp -d)
 
 # These MUST be set before sourcing act_runner.sh as it calculates paths at load time
@@ -7075,6 +7086,7 @@ source "$SCRIPT_DIR/src/logging.sh"
 source "$SCRIPT_DIR/src/config.sh"
 source "$SCRIPT_DIR/src/build_state.sh"
 source "$SCRIPT_DIR/src/act_runner.sh"
+host_health_is_ready() { return 0; }
 
 # Decode a `-EncodedCommand` payload back to the PowerShell text so mocks can
 # assert on the script the host would actually run.
@@ -7084,6 +7096,7 @@ _test_decode_remote_command() {
         inner="${command#*FromBase64String(\'}"
         inner="${inner%%\'*}"
         decoded=$(printf '%s' "$inner" | base64 -d 2>/dev/null | gzip -dc) || return 1
+        decoded="${decoded#\[Console\]::OutputEncoding=\[Text.UTF8Encoding\]::new\(\); }"
         printf '%s' "${decoded#\$ProgressPreference=\'SilentlyContinue\'; }"
         return 0
     fi
@@ -7096,6 +7109,7 @@ _test_decode_remote_command() {
             inner="${inner%%\'*}"
             decoded=$(printf '%s' "$inner" | base64 -d 2>/dev/null | gzip -dc) || return 1
         fi
+        decoded="${decoded#\[Console\]::OutputEncoding=\[Text.UTF8Encoding\]::new\(\); }"
         decoded="${decoded#\$ProgressPreference=\'SilentlyContinue\'; }"
         # A cmd.exe line wrapped by _act_windows_cmd_via_powershell: unwrap it
         # so assertions see the cmd line the host would run.
@@ -7415,7 +7429,7 @@ oversized_windows_script=$(awk 'BEGIN { srand(1); for (i=0;i<16000;i++) printf "
 for script_to_stage in "Write-Output 'small'; exit 37" "$large_windows_script" "$medium_windows_script"; do
     command_to_stage=$(_act_windows_encoded_powershell "$script_to_stage" pwsh)
     decoded_to_stage=$(_act_windows_command_script "$command_to_stage")
-    if [[ "$decoded_to_stage" == "\$ProgressPreference='SilentlyContinue'; $script_to_stage" ]]; then
+    if [[ "$decoded_to_stage" == "[Console]::OutputEncoding=[Text.UTF8Encoding]::new(); \$ProgressPreference='SilentlyContinue'; $script_to_stage" ]]; then
         pass "plain-file staging recovers exact original script bytes"
     else
         fail "plain-file staging changed the script"
@@ -7693,7 +7707,8 @@ artifact_path="$TEMP_DIR/artifacts/testool-linux-amd64.tar.gz"
 mkdir -p "$(dirname "$artifact_path")"
 echo "dummy artifact" > "$artifact_path"
 
-test_result=$(jq -nc --arg path "$artifact_path" '{
+testool_workflow_event=$(_act_workflow_event_plan_json "testool" "v1.0.0")
+test_result=$(jq -nc --arg path "$artifact_path" --argjson workflow_event "$testool_workflow_event" '{
   tool: "testool",
   version: "v1.0.0",
   run_id: "550e8400-e29b-41d4-a716-446655440010",
@@ -7708,6 +7723,7 @@ test_result=$(jq -nc --arg path "$artifact_path" '{
       method: "act",
       status: "success",
       artifact_path: $path,
+      workflow_event: $workflow_event,
       build_influence_env: {CARGO_TARGET_DIR: "/tmp/dsr-target"},
       cargo_isolation: {
         mode: "ephemeral-staged-source",
@@ -7726,11 +7742,12 @@ schema_ver=$(echo "$manifest" | jq -r '.schema_version')
 artifacts_count=$(echo "$manifest" | jq '.artifacts | length')
 
 if [[ "$schema_ver" == "1.0.0" ]] && [[ "$artifacts_count" -eq 1 ]] && \
-   jq -e '
+   jq -e --argjson workflow_event "$testool_workflow_event" '
        .build_environments == [{
          target: "linux/amd64",
          host: "trj",
          method: "act",
+         workflow_event: $workflow_event,
          build_influence_env: {CARGO_TARGET_DIR: "/tmp/dsr-target"},
          cargo_isolation: {
            mode: "ephemeral-staged-source",
@@ -7766,21 +7783,24 @@ mkdir -p "$TEMP_DIR/dup-artifacts/per-target/linux-arm64"
 mkdir -p "$TEMP_DIR/dup-artifacts/per-target/windows-amd64"
 mkdir -p "$TEMP_DIR/dup-artifacts/per-target/darwin-arm64"
 
-# Each per-target dir contains a full matrix output. Content varies per dir
-# so SHAs differ — this is what defeats the path-based seen_paths dedup.
+# Each per-target dir contains a full matrix output. Identical bytes across
+# distinct dirs must collapse to 4 unique names with canonical targets inferred
+# from each filename, while conflicting bytes under the same name MUST be
+# refused (#45).
 for d in linux-amd64 linux-arm64 windows-amd64 darwin-arm64; do
     base="$TEMP_DIR/dup-artifacts/per-target/$d"
-    echo "linux-amd64-binary-from-$d"   > "$base/testool-v1.0.0-linux_amd64.tar.gz"
-    echo "linux-arm64-binary-from-$d"   > "$base/testool-v1.0.0-linux_arm64.tar.gz"
-    echo "darwin-arm64-binary-from-$d"  > "$base/testool-v1.0.0-darwin_arm64.tar.gz"
-    echo "windows-amd64-binary-from-$d" > "$base/testool-v1.0.0-windows_amd64.tar.gz"
+    echo "linux-amd64-binary"   > "$base/testool-v1.0.0-linux_amd64.tar.gz"
+    echo "linux-arm64-binary"   > "$base/testool-v1.0.0-linux_arm64.tar.gz"
+    echo "darwin-arm64-binary"  > "$base/testool-v1.0.0-darwin_arm64.tar.gz"
+    echo "windows-amd64-binary" > "$base/testool-v1.0.0-windows_amd64.tar.gz"
 done
 
 dup_result=$(jq -nc \
   --arg d_la "$TEMP_DIR/dup-artifacts/per-target/linux-amd64" \
   --arg d_lr "$TEMP_DIR/dup-artifacts/per-target/linux-arm64" \
   --arg d_w  "$TEMP_DIR/dup-artifacts/per-target/windows-amd64" \
-  --arg d_d  "$TEMP_DIR/dup-artifacts/per-target/darwin-arm64" '{
+  --arg d_d  "$TEMP_DIR/dup-artifacts/per-target/darwin-arm64" \
+  --argjson workflow_event "$testool_workflow_event" '{
   tool: "testool",
   version: "v1.0.0",
   run_id: "550e8400-e29b-41d4-a716-446655440011",
@@ -7789,8 +7809,8 @@ dup_result=$(jq -nc \
   status: "success",
   summary: {total: 4, success: 4, failed: 0},
   targets: [
-    { platform: "linux/amd64",  host: "trj",   method: "act", status: "success", artifact_dir: $d_la },
-    { platform: "linux/arm64",  host: "trj",   method: "act", status: "success", artifact_dir: $d_lr },
+    { platform: "linux/amd64",  host: "trj",   method: "act", status: "success", artifact_dir: $d_la, workflow_event: $workflow_event },
+    { platform: "linux/arm64",  host: "trj",   method: "act", status: "success", artifact_dir: $d_lr, workflow_event: $workflow_event },
     { platform: "windows/amd64",host: "wlap",  method: "ssh", status: "success", artifact_dir: $d_w  },
     { platform: "darwin/arm64", host: "mmini", method: "ssh", status: "success", artifact_dir: $d_d  }
   ]
@@ -7800,7 +7820,7 @@ dup_total=$(echo "$dup_manifest" | jq '.artifacts | length')
 dup_unique=$(echo "$dup_manifest" | jq '.artifacts | map(.name) | unique | length')
 
 if [[ "$dup_total" -eq 4 ]] && [[ "$dup_unique" -eq 4 ]]; then
-    pass "act_generate_manifest dedupes same-basename across distinct dirs (broken-v0.1.45 scenario)"
+    pass "act_generate_manifest dedupes identical-byte same-basename across distinct dirs"
 else
     fail "act_generate_manifest emitted $dup_total entries with $dup_unique unique names (expected 4/4)"
 fi
@@ -7822,15 +7842,26 @@ else
     fail "act_generate_manifest mislabeled targets: linux_amd=$linux_amd_target linux_arm=$linux_arm_target windows=$windows_target darwin=$darwin_target"
 fi
 
+# Conflicting bytes under the same release name must fail closed (#45).
+echo "darwin-arm64-conflicting-bytes" > "$TEMP_DIR/dup-artifacts/per-target/windows-amd64/testool-v1.0.0-darwin_arm64.tar.gz"
+dup_conflict_status=0
+act_generate_manifest "$dup_result" "" > "$TEMP_DIR/dup-conflict.out" 2> "$TEMP_DIR/dup-conflict.stderr" || dup_conflict_status=$?
+if [[ "$dup_conflict_status" -eq 4 ]] && \
+   grep -Fq 'same release name and different bytes' "$TEMP_DIR/dup-conflict.stderr"; then
+    pass "act_generate_manifest refuses conflicting bytes under the same release name"
+else
+    fail "act_generate_manifest admitted conflicting duplicate bytes (status=$dup_conflict_status)"
+fi
+
 # The musl filename keeps the scheduling platform "linux/<arch>", while
 # target_triple preserves its configured libc identity in the receipt.
 mkdir -p "$TEMP_DIR/musl"
 echo "musl-amd64-binary" > "$TEMP_DIR/musl/testool-v1.0.0-linux_musl_amd64.tar.gz"
-musl_result=$(jq -nc --arg dir "$TEMP_DIR/musl" '{
+musl_result=$(jq -nc --arg dir "$TEMP_DIR/musl" --argjson workflow_event "$testool_workflow_event" '{
   tool: "testool", version: "v1.0.0", run_id: "550e8400-e29b-41d4-a716-446655440012",
   git_sha: "1111111111111111111111111111111111111111", git_ref: "v1.0.0",
   status: "success", summary: {total: 1, success: 1, failed: 0},
-  targets: [{ platform: "linux/amd64", host: "trj", method: "act", status: "success", artifact_dir: $dir }]
+  targets: [{ platform: "linux/amd64", host: "trj", method: "act", status: "success", artifact_dir: $dir, workflow_event: $workflow_event }]
 }')
 musl_status=0
 musl_manifest=$(act_generate_manifest "$musl_result" "" \
@@ -7847,7 +7878,9 @@ fi
 yq '.tool_name="musltestool" |
     .target_triples."linux/amd64"=["x86_64-unknown-linux-gnu","x86_64-unknown-linux-musl"]' \
     "$ACT_REPOS_DIR/testool.yaml" > "$ACT_REPOS_DIR/musltestool.yaml"
-musl_result=$(jq '.tool="musltestool"' <<< "$musl_result")
+musl_workflow_event=$(_act_workflow_event_plan_json "musltestool" "v1.0.0")
+musl_result=$(jq --argjson workflow_event "$musl_workflow_event" \
+    '.tool="musltestool" | .targets[0].workflow_event=$workflow_event' <<< "$musl_result")
 musl_status=0
 musl_manifest=$(act_generate_manifest "$musl_result" "") || musl_status=$?
 musl_target=$(jq -r '.artifacts[0].target' <<< "$musl_manifest")
@@ -8349,6 +8382,7 @@ for dirty_case in tracked untracked; do
                         printf '%s\n' "$contract_sha"
                         ;;
                     *"status --porcelain --untracked-files=all"*) printf '%s\n' "$dirty_line" ;;
+                    *"check-ref-format"*) command git "$@" ;;
                     *) return 1 ;;
                 esac
             }
@@ -8374,6 +8408,7 @@ noncanonical_root_result=$(
                     printf '%s\n' "$contract_sha"
                     ;;
                 *"status --porcelain --untracked-files=all"*) return 0 ;;
+                *"check-ref-format"*) command git "$@" ;;
                 *) return 1 ;;
             esac
         }
@@ -8411,6 +8446,7 @@ contract_result=$(
                     printf '%s\n' "$contract_sha"
                     ;;
                 *"status --porcelain --untracked-files=all"*) return 0 ;;
+                *"check-ref-format"*) command git "$@" ;;
                 *) return 1 ;;
             esac
         }
@@ -8535,8 +8571,10 @@ for binding_case in absent malformed missing-target extra-target missing-root ch
             --target-hosts-json "$binding_hosts" "${binding_resume_args[@]}"
     ) >/dev/null 2> "$binding_error_log" || binding_status=$?
     binding_reason_matches=true
-    if [[ "$binding_case" == "changed-resume-host" || "$binding_case" == "legacy-resume" ]]; then
-        grep -Fq "Resume target hosts do not match the strict snapshot" "$binding_error_log" || binding_reason_matches=false
+    if [[ "$binding_case" == "changed-resume-host" ]]; then
+        grep -Fq "Resume target result does not belong to its scheduled invocation" "$binding_error_log" || binding_reason_matches=false
+    elif [[ "$binding_case" == "legacy-resume" ]]; then
+        grep -Fq "Resume effective task host routes are invalid" "$binding_error_log" || binding_reason_matches=false
     fi
     if [[ "$binding_status" -eq 4 && ! -e "$binding_sentinel" && "$binding_reason_matches" == true ]]; then
         pass "strict $binding_case is rejected before selection or worker launch"
@@ -8936,6 +8974,7 @@ archive_manifest=$(
                     printf '%s\n' "$contract_sha"
                     ;;
                 *"status --porcelain --untracked-files=all"*) return 0 ;;
+                *"check-ref-format"*) command git "$@" ;;
                 *) return 1 ;;
             esac
         }
@@ -8981,6 +9020,7 @@ workspace_manifest=$(
                     printf '%s\n' "$contract_sha"
                     ;;
                 *"status --porcelain --untracked-files=all"*) return 0 ;;
+                *"check-ref-format"*) command git "$@" ;;
                 *) return 1 ;;
             esac
         }
@@ -9048,6 +9088,7 @@ extra_manifest=$(
                     printf '%s\n' "$contract_sha"
                     ;;
                 *"status --porcelain --untracked-files=all"*) return 0 ;;
+                *"check-ref-format"*) command git "$@" ;;
                 *) return 1 ;;
             esac
         }
@@ -9076,6 +9117,7 @@ missing_extra_input=$(jq -c '.targets[0].additional_artifacts = []' \
                 printf '%s\n' "$contract_sha"
                 ;;
             *"status --porcelain --untracked-files=all"*) return 0 ;;
+            *"check-ref-format"*) command git "$@" ;;
             *) return 1 ;;
         esac
     }
@@ -9252,6 +9294,7 @@ for dirty_case in tracked untracked; do
                     printf '%s\n' "$contract_sha"
                     ;;
                 *"status --porcelain --untracked-files=all"*) printf '%s\n' "$dirty_line" ;;
+                *"check-ref-format"*) command git "$@" ;;
                 *) return 1 ;;
             esac
         }
@@ -9272,6 +9315,7 @@ contract_manifest=$(
                     printf '%s\n' "$contract_sha"
                     ;;
                 *"status --porcelain --untracked-files=all"*) return 0 ;;
+                *"check-ref-format"*) command git "$@" ;;
                 *) return 1 ;;
             esac
         }
@@ -9314,6 +9358,7 @@ missing_dependency_status=0
                 printf '%s\n' "$contract_sha"
                 ;;
             *"status --porcelain --untracked-files=all"*) return 0 ;;
+            *"check-ref-format"*) command git "$@" ;;
             *) return 1 ;;
         esac
     }
@@ -9341,6 +9386,7 @@ revision_mismatch_status=0
                     printf '%s\n' "$contract_sha"
                     ;;
                 *"status --porcelain --untracked-files=all"*) return 0 ;;
+                *"check-ref-format"*) command git "$@" ;;
                 *) return 1 ;;
             esac
         fi
@@ -9367,6 +9413,7 @@ pinned_manifest=$(
                         printf '%s\n' "$dependency_sha"
                         ;;
                     *"status --porcelain --untracked-files=all"*) return 0 ;;
+                    *"check-ref-format"*) command git "$@" ;;
                     *) return 1 ;;
                 esac
             else
@@ -9375,6 +9422,7 @@ pinned_manifest=$(
                         printf '%s\n' "$contract_sha"
                         ;;
                     *"status --porcelain --untracked-files=all"*) return 0 ;;
+                    *"check-ref-format"*) command git "$@" ;;
                     *) return 1 ;;
                 esac
             fi
@@ -9401,6 +9449,7 @@ dirty_dependency_status=0
                     printf '%s\n' "$dependency_sha"
                     ;;
                 *"status --porcelain --untracked-files=all"*) printf '?? untracked-dependency-input\n' ;;
+                *"check-ref-format"*) command git "$@" ;;
                 *) return 1 ;;
             esac
         else
@@ -9409,6 +9458,7 @@ dirty_dependency_status=0
                     printf '%s\n' "$contract_sha"
                     ;;
                 *"status --porcelain --untracked-files=all"*) return 0 ;;
+                *"check-ref-format"*) command git "$@" ;;
                 *) return 1 ;;
             esac
         fi
@@ -9474,6 +9524,7 @@ shared_manifest=$(
                     printf '%s\n' "$contract_sha"
                     ;;
                 *"status --porcelain --untracked-files=all"*) return 0 ;;
+                *"check-ref-format"*) command git "$@" ;;
                 *) return 1 ;;
             esac
         }
@@ -9496,6 +9547,7 @@ strict_manifest_rejected() {
                     printf '%s\n' "$contract_sha"
                     ;;
                 *"status --porcelain --untracked-files=all"*) return 0 ;;
+                *"check-ref-format"*) command git "$@" ;;
                 *) return 1 ;;
             esac
         }
@@ -9582,6 +9634,7 @@ write_status=0
                 printf '%s\n' "$contract_sha"
                 ;;
             *"status --porcelain --untracked-files=all"*) return 0 ;;
+            *"check-ref-format"*) command git "$@" ;;
             *) return 1 ;;
         esac
     }
@@ -9606,6 +9659,7 @@ symlink_write_status=0
                 printf '%s\n' "$contract_sha"
                 ;;
             *"status --porcelain --untracked-files=all"*) return 0 ;;
+            *"check-ref-format"*) command git "$@" ;;
             *) return 1 ;;
         esac
     }
@@ -9712,10 +9766,11 @@ closure_metadata_command_status=0
 ) >/dev/null 2>&1 || closure_metadata_command_status=$?
 if [[ $closure_metadata_command_status -eq 0 ]] && \
    grep -Fq 'ancestor=${physical_source_root%/*}' "$closure_metadata_command_file" && \
-   grep -Fq "cd '$closure_source_root'" "$closure_metadata_command_file" && \
+   grep -Fq "physical_source_root=\$(cd '$closure_source_root' && pwd -P)" "$closure_metadata_command_file" && \
+   grep -Fq 'cd "$physical_source_root"' "$closure_metadata_command_file" && \
    grep -Fq 'export CARGO_HOME="$strict_home" RCH_DISABLED=1 RCH_CARGO_WRAPPER_BYPASS=1' \
         "$closure_metadata_command_file" && \
-   grep -Fq "cargo_argv + ['metadata', '--locked', '--offline', '--all-features'," \
+   grep -Fq "argv + ['metadata', '--locked', '--offline', '--all-features'," \
         "$closure_metadata_command_file"; then
     pass "strict Cargo metadata uses the build cwd while isolating ancestor config"
 else
@@ -9733,7 +9788,8 @@ printf '%s\n' \
     > "$closure_resume_source/Cargo.toml"
 printf '%s\n' 'pub fn proof() {}' > "$closure_resume_source/src/lib.rs"
 closure_resume_status=0
-if ! CARGO_HOME="$closure_resume_ambient" cargo generate-lockfile --offline \
+if ! RCH_DISABLED=1 RCH_CARGO_WRAPPER_BYPASS=1 RCH_CARGO_WRAPPER_ORIGIN=rch RCH_REQUIRE_REMOTE=0 \
+        CARGO_HOME="$closure_resume_ambient" cargo generate-lockfile --offline \
         --manifest-path "$closure_resume_source/Cargo.toml" >/dev/null 2>&1; then
     closure_resume_status=1
 fi
@@ -9761,8 +9817,14 @@ closure_windows_metadata_command_file="$TEMP_DIR/strict-cargo-windows-metadata-c
 closure_windows_metadata_command_status=0
 (
     _act_is_windows_host() { return 0; }
+    _act_windows_stage_build_script() {
+        printf '%s\n' "$3" >> "$closure_windows_metadata_command_file"
+        printf 'mock-staged-windows-metadata\n'
+    }
     _act_ssh_exec() {
-        printf '%s\n' "$(_test_decode_remote_command "$2")" >> "$closure_windows_metadata_command_file"
+        if [[ "$2" != "mock-staged-windows-metadata" ]]; then
+            printf '%s\n' "$(_test_decode_remote_command "$2")" >> "$closure_windows_metadata_command_file"
+        fi
         printf '%s\n{}\n' 'C:/build/source'
     }
     _act_validate_cargo_metadata_source_closure() { return 0; }
@@ -9770,11 +9832,12 @@ closure_windows_metadata_command_status=0
         "wlap" "C:/build/source" '[]'
 ) >/dev/null 2>&1 || closure_windows_metadata_command_status=$?
 if [[ $closure_windows_metadata_command_status -eq 0 ]] && \
-   grep -Fq "('Env:' + \$_.Name)" "$closure_windows_metadata_command_file" && \
+   grep -Fq 'Test-DsrCargoSanitizedEnvironmentName' "$closure_windows_metadata_command_file" && \
+   grep -Fq 'Invoke-DsrCargoContext -Context $dsrContext -Operation Metadata' "$closure_windows_metadata_command_file" && \
    ! grep -Fq '("Env:" + $_.Name)' "$closure_windows_metadata_command_file"; then
-    pass "strict Windows Cargo metadata preserves the Env provider path literal"
+    pass "strict Windows Cargo metadata sanitizes the process environment via the context runtime"
 else
-    fail "strict Windows Cargo metadata emitted a command-shell-broken Env path"
+    fail "strict Windows Cargo metadata omitted environment sanitization or context invocation"
 fi
 
 closure_alias_logical_root="/tmp/dsr-closure-snapshot/source"
@@ -9801,7 +9864,8 @@ if [[ $closure_alias_command_status -eq 0 ]] && \
         "$closure_alias_command_file" && \
    grep -Fq 'ancestor=${physical_source_root%/*}' "$closure_alias_command_file" && \
    grep -Fq 'cd "$physical_source_root"' "$closure_alias_command_file" && \
-   grep -Fq "'--manifest-path', str(pathlib.Path.cwd() / 'Cargo.toml')" \
+   grep -Fq 'pathlib.Path.cwd(), cargo_config_receipts' "$closure_alias_command_file" && \
+   grep -Fq "'--manifest-path', str(source_root / 'Cargo.toml')" \
         "$closure_alias_command_file"; then
     pass "strict Cargo metadata normalizes the macOS /tmp alias at the producer"
 else
@@ -9952,12 +10016,21 @@ git -C "$strict_gitlink_repo" add README.md
 git -C "$strict_gitlink_repo" -c user.name=DSR-Test -c user.email=dsr-test@example.invalid \
     commit -qm 'gitlink fixture'
 strict_gitlink_sha=$(git -C "$strict_gitlink_repo" rev-parse HEAD)
+strict_empty_gitlink_repo="$TEMP_DIR/strict-empty-gitlink-repo"
+mkdir -p "$strict_empty_gitlink_repo"
+git -C "$strict_empty_gitlink_repo" init -q
+git -C "$strict_empty_gitlink_repo" -c user.name=DSR-Test -c user.email=dsr-test@example.invalid \
+    commit --allow-empty -qm 'empty gitlink fixture'
+strict_empty_gitlink_sha=$(git -C "$strict_empty_gitlink_repo" rev-parse HEAD)
 mkdir -p "$strict_sync_repo"
 printf 'tracked release bytes\n' > "$strict_sync_repo/tracked.txt"
 printf 'tracked crlf bytes\r\nsecond line\r\n' > "$strict_sync_repo/crlf.txt"
 mkdir -p "$strict_sync_repo/site/functions/model"
 printf 'export async function onRequest() {}\n' > \
     "$strict_sync_repo/site/functions/model/[[path]].js"
+mkdir -p "$strict_sync_repo/site/dashboard"
+printf 'next 16 route segment payload\n' > \
+    "$strict_sync_repo/site/dashboard/__next.!KGRhc2hib2FyZCk.__PAGE__.txt"
 mkdir -p "$strict_sync_repo/vendor/git.sr.ht/~sbinet/gg"
 printf 'tilde namespace license\n' > \
     "$strict_sync_repo/vendor/git.sr.ht/~sbinet/gg/LICENSE.md"
@@ -9975,17 +10048,38 @@ printf 'ignored.cache\n' > "$strict_sync_repo/.gitignore"
 printf 'must never reach a strict builder\n' > "$strict_sync_repo/ignored.cache"
 git -C "$strict_sync_repo" init -q
 git -C "$strict_sync_repo" add tracked.txt crlf.txt .gitignore 'site/functions/model/[[path]].js' \
+    'site/dashboard/__next.!KGRhc2hib2FyZCk.__PAGE__.txt' \
     'vendor/git.sr.ht/~sbinet/gg/LICENSE.md' \
     'vendor/github.com/alecthomas/chroma/v2/lexers/embedded/c#.xml' \
     'vendor/harfbuzz/fonts/Mplus1p-Regular.660E,6975.ttf' \
     'vendor/harfbuzz/fonts/Roboto.wght=300,wdth=90.ttf' \
     'vendor/harfbuzz/fonts/fuzz-harfbuzz_fuzzer(1)'
+git clone -q "$strict_empty_gitlink_repo" "$strict_sync_repo/vendor/submodule"
 git -C "$strict_sync_repo" update-index --add \
-    --cacheinfo "160000,$strict_gitlink_sha,vendor/submodule"
-mkdir -p "$strict_sync_repo/vendor/submodule"
+    --cacheinfo "160000,$strict_empty_gitlink_sha,vendor/submodule"
 git -C "$strict_sync_repo" -c user.name=DSR-Test -c user.email=dsr-test@example.invalid \
     commit -qm 'strict sync fixture'
 strict_sync_sha=$(git -C "$strict_sync_repo" rev-parse HEAD)
+
+# Regression: uninitialized gitlinks without a child repository MUST still be refused.
+strict_uninit_gitlink_repo="$TEMP_DIR/strict-uninit-gitlink-repo"
+mkdir -p "$strict_uninit_gitlink_repo/vendor/submodule"
+printf 'tracked\n' > "$strict_uninit_gitlink_repo/tracked.txt"
+git -C "$strict_uninit_gitlink_repo" init -q
+git -C "$strict_uninit_gitlink_repo" add tracked.txt
+git -C "$strict_uninit_gitlink_repo" update-index --add \
+    --cacheinfo "160000,$strict_gitlink_sha,vendor/submodule"
+git -C "$strict_uninit_gitlink_repo" -c user.name=DSR-Test -c user.email=dsr-test@example.invalid \
+    commit -qm 'uninitialized gitlink fixture'
+strict_uninit_gitlink_sha=$(git -C "$strict_uninit_gitlink_repo" rev-parse HEAD)
+strict_uninit_gitlink_status=0
+_act_write_tracked_manifest "$strict_uninit_gitlink_repo" "$strict_uninit_gitlink_sha" \
+    "$TEMP_DIR/uninit-gitlink.manifest" >/dev/null 2>&1 || strict_uninit_gitlink_status=$?
+if [[ $strict_uninit_gitlink_status -eq 4 ]]; then
+    pass "strict manifest export refuses an uninitialized gitlink without child repository evidence"
+else
+    fail "strict manifest export accepted an uninitialized gitlink (status=$strict_uninit_gitlink_status)"
+fi
 
 cat > "$ACT_REPOS_DIR/synctest.yaml" << EOF
 tool_name: synctest
@@ -10025,8 +10119,17 @@ printf 'archive victim must remain unchanged\n' > "$archive_race_victim"
 archive_race_status=0
 (
     mktemp() { printf '%s\n' "$archive_race_evidence_dir"; }
+    _orig_act_source_archive_export=$(declare -f _act_source_archive_export)
+    eval "${_orig_act_source_archive_export/_act_source_archive_export/_real_act_source_archive_export}"
+    _act_source_archive_export() {
+        if [[ "$3" == "archive" && -f "$archive_race_path" && ! -L "$archive_race_path" ]]; then
+            mv "$archive_race_path" "$archive_race_path.opened" || return
+            ln -s "$archive_race_victim" "$archive_race_path" || return
+        fi
+        _real_act_source_archive_export "$@"
+    }
     git() {
-        if [[ "$*" == *" archive --format=tar "* ]]; then
+        if [[ "$*" == *" archive --format=tar "* && -f "$archive_race_path" && ! -L "$archive_race_path" ]]; then
             mv "$archive_race_path" "$archive_race_path.opened" || return
             ln -s "$archive_race_victim" "$archive_race_path" || return
         fi
@@ -10100,15 +10203,17 @@ if [[ $strict_sync_status -eq 0 && -n "$strict_sync_root" && \
       -d "$strict_sync_root/vendor/submodule" && \
       -z "$(find "$strict_sync_root/vendor/submodule" -mindepth 1 -print -quit)" && \
       -f "$strict_sync_root/site/functions/model/[[path]].js" && \
+      -f "$strict_sync_root/site/dashboard/__next.!KGRhc2hib2FyZCk.__PAGE__.txt" && \
       -f "$strict_sync_root/vendor/git.sr.ht/~sbinet/gg/LICENSE.md" && \
       -f "$strict_sync_root/vendor/github.com/alecthomas/chroma/v2/lexers/embedded/c#.xml" && \
       -f "$strict_sync_root/vendor/harfbuzz/fonts/Mplus1p-Regular.660E,6975.ttf" && \
       -f "$strict_sync_root/vendor/harfbuzz/fonts/Roboto.wght=300,wdth=90.ttf" && \
       -f "$strict_sync_root/vendor/harfbuzz/fonts/fuzz-harfbuzz_fuzzer(1)" && \
       -f "$strict_sync_root/crlf.txt" && \
-      "$strict_sync_object_count" == "25" ]] && \
-   grep -Fq "$strict_gitlink_sha"$'\t160000\tvendor/submodule' "$strict_sync_manifest" && \
+      "$strict_sync_object_count" == "27" ]] && \
+   grep -Fq "$strict_empty_gitlink_sha"$'\t160000\tvendor/submodule' "$strict_sync_manifest" && \
    grep -Fq $'\t100644\tsite/functions/model/[[path]].js' "$strict_sync_manifest" && \
+   grep -Fq $'\t100644\tsite/dashboard/__next.!KGRhc2hib2FyZCk.__PAGE__.txt' "$strict_sync_manifest" && \
    grep -Fq $'\t100644\tvendor/git.sr.ht/~sbinet/gg/LICENSE.md' "$strict_sync_manifest" && \
    grep -Fq $'\t100644\tvendor/github.com/alecthomas/chroma/v2/lexers/embedded/c#.xml' "$strict_sync_manifest" && \
    echo "$strict_sync_output" | jq -e \
@@ -10333,10 +10438,19 @@ strict_windows_gitlink_status=0
     _act_is_windows_host() { return 0; }
     _act_get_ssh_destination() { printf 'mock-windows\n'; }
     _act_run_with_timeout() { shift; "$@"; }
+    _act_windows_stage_build_script() {
+        printf '%s\n' "$3" > "$strict_windows_gitlink_command_file"
+        printf 'mock-staged-windows-verify\n'
+    }
     ssh() {
-        local remote_command manifest_digest; remote_command=$(_test_decode_remote_command "${!#}")
-        printf '%s\n' "$remote_command" > "$strict_windows_gitlink_command_file"
-        manifest_digest=$(printf '%s\n' "$remote_command" | grep -Eo '[0-9a-f]{64}' | head -1)
+        local remote_command manifest_digest
+        if [[ "${!#}" == "mock-staged-windows-verify" ]]; then
+            remote_command=$(cat "$strict_windows_gitlink_command_file")
+        else
+            remote_command=$(_test_decode_remote_command "${!#}")
+            printf '%s\n' "$remote_command" > "$strict_windows_gitlink_command_file"
+        fi
+        manifest_digest=$(printf '%s\n' "$remote_command" | sed -nE "s/.*-ExpectedManifestSha256 '([0-9a-f]{64})'.*/\1/p" | head -1)
         printf '%s %s\n' "$strict_windows_archive_digest" "$manifest_digest"
     }
     _act_verify_strict_checkout_snapshot \
@@ -10345,13 +10459,13 @@ strict_windows_gitlink_status=0
         "source.tar" "windows-gitlink"
 ) >/dev/null 2>&1 || strict_windows_gitlink_status=$?
 if [[ $strict_windows_gitlink_status -eq 0 ]] && \
-   grep -Fq "parts[1] -eq '160000'" "$strict_windows_gitlink_command_file" && \
-   grep -Fq '^[A-Za-z0-9_./+@~#,=()\[\] -]+$' "$strict_windows_gitlink_command_file" && \
-   grep -Fq 'hash-object --no-filters --stdin-paths' "$strict_windows_gitlink_command_file" && \
-   grep -Fq '$LASTEXITCODE -ne 0' "$strict_windows_gitlink_command_file" && \
-   grep -Fq '$hashes.Count -ne $expected.Count' "$strict_windows_gitlink_command_file" && \
-   grep -Fq 'Get-ChildItem -LiteralPath $node -Force' "$strict_windows_gitlink_command_file"; then
-    pass "strict Windows verification accepts safe namespace paths and requires empty gitlinks"
+   grep -Fq 'Assert-DsrWindowsSourceMember' "$strict_windows_gitlink_command_file" && \
+   grep -Fq '\A[A-Za-z0-9_./+@~#,=()\[\]! -]+\z' "$strict_windows_gitlink_command_file" && \
+   grep -Fq 'Get-DsrWindowsSourcePlan' "$strict_windows_gitlink_command_file" && \
+   grep -Fq 'Test-DsrWindowsSourceSnapshot' "$strict_windows_gitlink_command_file" && \
+   grep -Fq "Mode -ceq '160000'" "$strict_windows_gitlink_command_file" && \
+   grep -Fq '$seen.Count -ne $Plan.ObjectCount' "$strict_windows_gitlink_command_file"; then
+    pass "strict Windows verification accepts safe namespace paths and authenticates pinned gitlinks"
 else
     fail "strict Windows verification omitted the safe-path or gitlink contract"
 fi
@@ -10362,12 +10476,21 @@ strict_windows_verify_status=0
     _act_is_windows_host() { return 0; }
     _act_get_ssh_destination() { printf 'mock-windows\n'; }
     _act_run_with_timeout() { shift; "$@"; }
+    _act_windows_stage_build_script() {
+        printf '%s\n' "$3" > "$TEMP_DIR/strict-windows-extra-command"
+        printf 'mock-staged-windows-extra\n'
+    }
     ssh() {
-        local remote_command manifest_digest; remote_command=$(_test_decode_remote_command "${!#}")
-        if [[ "$remote_command" == *"Get-ChildItem"* && "$remote_command" == *'.Count -ne '* ]]; then
+        local remote_command manifest_digest
+        if [[ "${!#}" == "mock-staged-windows-extra" ]]; then
+            remote_command=$(cat "$TEMP_DIR/strict-windows-extra-command")
+        else
+            remote_command=$(_test_decode_remote_command "${!#}")
+        fi
+        if [[ "$remote_command" == *"Test-DsrWindowsSourceSnapshot"* && "$remote_command" == *'.Count -ne '* ]]; then
             return 20
         fi
-        manifest_digest=$(printf '%s\n' "$remote_command" | grep -Eo '[0-9a-f]{64}' | head -1)
+        manifest_digest=$(printf '%s\n' "$remote_command" | sed -nE "s/.*-ExpectedManifestSha256 '([0-9a-f]{64})'.*/\1/p" | head -1)
         printf '%s %s\n' "$strict_windows_archive_digest" "$manifest_digest"
     }
     _act_verify_strict_checkout_snapshot \
@@ -10387,12 +10510,21 @@ strict_windows_reparse_status=0
     _act_is_windows_host() { return 0; }
     _act_get_ssh_destination() { printf 'mock-windows\n'; }
     _act_run_with_timeout() { shift; "$@"; }
+    _act_windows_stage_build_script() {
+        printf '%s\n' "$3" > "$TEMP_DIR/strict-windows-reparse-command"
+        printf 'mock-staged-windows-reparse\n'
+    }
     ssh() {
-        local remote_command manifest_digest; remote_command=$(_test_decode_remote_command "${!#}")
+        local remote_command manifest_digest
+        if [[ "${!#}" == "mock-staged-windows-reparse" ]]; then
+            remote_command=$(cat "$TEMP_DIR/strict-windows-reparse-command")
+        else
+            remote_command=$(_test_decode_remote_command "${!#}")
+        fi
         if [[ "$remote_command" == *"ReparsePoint"* ]]; then
             return 21
         fi
-        manifest_digest=$(printf '%s\n' "$remote_command" | grep -Eo '[0-9a-f]{64}' | head -1)
+        manifest_digest=$(printf '%s\n' "$remote_command" | sed -nE "s/.*-ExpectedManifestSha256 '([0-9a-f]{64})'.*/\1/p" | head -1)
         printf '%s %s\n' "$strict_windows_archive_digest" "$manifest_digest"
     }
     _act_verify_strict_checkout_snapshot \
@@ -10444,6 +10576,10 @@ strict_windows_scp_status=0
     _act_is_windows_host() { return 0; }
     _act_get_ssh_destination() { printf 'mock-windows\n'; }
     _act_run_with_timeout() { shift; "$@"; }
+    _act_windows_stage_build_script() {
+        printf '%s\n' "$3" > "$TEMP_DIR/strict-windows-scp-staged"
+        printf 'mock-staged-windows-scp\n'
+    }
     scp() {
         local source_index=$(( $# - 1 )) source_path destination
         source_path="${!source_index}"
@@ -10458,9 +10594,16 @@ strict_windows_scp_status=0
         fi
     }
     ssh() {
-        local remote_command; remote_command=$(_test_decode_remote_command "${!#}")
+        local remote_command
+        if [[ "${!#}" == "mock-staged-windows-scp" ]]; then
+            remote_command=$(cat "$TEMP_DIR/strict-windows-scp-staged")
+        else
+            remote_command=$(_test_decode_remote_command "${!#}")
+        fi
         printf '%s\n' "$remote_command" >> "$strict_windows_ssh_log"
-        if [[ "$remote_command" == *'hash-object --no-filters --stdin-paths'* ]]; then
+        if [[ "$remote_command" == *'$null=Expand-DsrWindowsSourceSnapshot '* ]]; then
+            cat "$strict_windows_archive_digest_file"
+        elif [[ "$remote_command" == *'$null=Test-DsrWindowsSourceSnapshot '* ]]; then
             # Pre-build admission of the extracted checkout (issue #20).
             printf 'ADMISSION\n' >> "$strict_windows_ssh_log"
             printf '%s %s\n' "$(cat "$strict_windows_archive_digest_file")" \
@@ -10480,8 +10623,8 @@ if [[ $strict_windows_scp_status -eq 0 ]] && \
    [[ $(wc -l < "$strict_windows_scp_log") -eq 2 ]] && \
    grep -Fq '.source.tar' "$strict_windows_scp_log" && \
    grep -Fq '.source.manifest' "$strict_windows_scp_log" && \
-   ! grep -Fq 'OpenStandardInput' "$strict_windows_ssh_log" &&
-   grep -Fq "& (Join-Path \$env:SystemRoot 'System32\\tar.exe') -xf" "$strict_windows_ssh_log" && \
+   ! grep -Fq 'OpenStandardInput' "$strict_windows_ssh_log" && \
+   grep -Fq 'Expand-DsrWindowsSourceSnapshot' "$strict_windows_ssh_log" && \
    [[ "$(tail -1 "$strict_windows_ssh_log")" == "ADMISSION" ]]; then
     pass "strict mocked Windows sync uploads with SCP, then admits the extracted checkout"
 else
@@ -10869,10 +11012,17 @@ run_diagnostic_fixture() (
         [[ "$2" == darwin/arm64 && "$5" == "$diagnostic_root" &&
            "$6" == "$diagnostic_sha" && "$7" == v1.0.0 && "$8" == mmini ]] || return 99
         # A command's claim to be publishable is deliberately hostile input.
+        local diag_go_base_env diag_go_env diag_go_influence
+        diag_go_base_env=$(act_get_build_env diagnostictest darwin/arm64) || return 99
+        diag_go_env=$(_act_strict_go_build_env diagnostictest "$diagnostic_sha" v1.0.0 \
+            '/.dsr-go-receipt/source' "$diag_go_base_env" 'go build ./...') || return 99
+        diag_go_influence=$(_act_go_build_influence_json "$diag_go_env") || return 99
         with_collection_receipt "$(jq -nc --arg path "$diagnostic_payload" \
+            --argjson build_influence_env "$diag_go_influence" \
             '{platform: "darwin/arm64", host: "mmini", method: "native",
               status: "success", artifact_path: $path, artifact_paths: [$path],
-              build_purpose: "release", publishable: true}')" "$diagnostic_payload"
+              build_purpose: "release", publishable: true,
+              build_influence_env: $build_influence_env}')" "$diagnostic_payload"
     }
     act_orchestrate_build diagnostictest v1.0.0 "$@" \
         --git-sha "$diagnostic_sha" --git-ref v1.0.0 --run-id "$diagnostic_run" \

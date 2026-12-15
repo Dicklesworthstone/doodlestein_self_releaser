@@ -4237,6 +4237,7 @@ import tempfile
 import uuid
 
 project, module = map(Path, sys.argv[1:3])
+os.umask(0o077)
 work = Path(tempfile.mkdtemp(prefix='dsr-native-paths-',
                            dir=os.environ.get('DSR_NATIVE_ADMISSION_TEST_ROOT')))
 print('Retained native writable-path evidence:', work, flush=True)
@@ -4376,6 +4377,7 @@ def run_case(spec):
     recipe = dict(tool_name='tool', repo='fixture/tool', local_path=str(source),
                   binary_name='tool', build_cmd='printf compiler', language='go',
                   targets=[target], hosts={target: 'fixture'}, act_job_map={target: None})
+    real_home = Path.home()
     env = dict(os.environ, DSR_PATH_PROJECT=str(project), DSR_PATH_MODULE=str(module),
                DSR_PATH_OBSERVER=str(observer), DSR_PATH_CASE=str(case), DSR_PATH_MODE=route,
                DSR_PATH_FULL=str(full) if refused and route != 'drop' else '',
@@ -4386,6 +4388,8 @@ def run_case(spec):
                DSR_CACHE_DIR=str(case / 'cache'), DSR_STATE_DIR=str(case / 'state'),
                ACT_LOGS_DIR=str(case / 'logs'), ACT_ARTIFACTS_DIR=str(case / 'artifacts'),
                DSR_DISABLE_HOST_SELECTOR='1', RCH_REQUIRE_REMOTE='0', NO_COLOR='1')
+    if 'RUSTUP_HOME' not in env and (real_home / '.rustup').is_dir():
+        env['RUSTUP_HOME'] = str(real_home / '.rustup')
     for name in ['CARGO_HOME', 'CARGO_TARGET_DIR', 'CARGO_BUILD_BUILD_DIR', 'DSR_STRICT_BUILD_ROOT',
                  'DSR_NATIVE_OUTPUT_STAGE', 'DSR_CONFIG_LOADED', 'ACT_REPO_LOCAL_PATH']:
         env.pop(name, None)
@@ -4402,6 +4406,7 @@ def run_case(spec):
         recipe['env'] = {setting: str(selected)}
     if route in ['ordinary-rust', 'strict-rust', 'strict-overridden', 'drop']:
         recipe['language'] = 'rust'
+        recipe['build_cmd'] = 'cargo +stable build --release'
         expected = 'prepare:strict' if route.startswith('strict') else 'prepare:ordinary'
     if route.startswith('strict') and route != 'strict-sync':
         args[5] = str(case / 'strict/source')
@@ -5137,10 +5142,15 @@ log_test() { echo -e "\n${YELLOW}===${NC} $1 ${YELLOW}===${NC}"; }
 
 # Create mock directories
 MOCK_DIR=$(mktemp -d)
+export DSR_CONFIG_DIR="$MOCK_DIR"
+export DSR_CONFIG_FILE="$MOCK_DIR/config.yaml"
+export DSR_REPOS_FILE="$MOCK_DIR/repos.yaml"
+unset DSR_HOSTS_FILE
 export ACT_LOGS_DIR="$MOCK_DIR/logs"
 export ACT_ARTIFACTS_DIR="$MOCK_DIR/artifacts"
 export ACT_REPOS_DIR="$MOCK_DIR/repos.d"
 export ACT_CONFIG_DIR="$MOCK_DIR"
+export RCH_REQUIRE_REMOTE=0
 
 # State capture files (avoids subshell variable loss)
 SSH_ARGS_FILE="$MOCK_DIR/ssh_args.txt"
@@ -5788,6 +5798,7 @@ reset_state() {
     unset MOCK_WORKSPACE_ARCHIVE_FILES MOCK_WORKSPACE_ADDITIONAL_ARTIFACTS MOCK_WORKSPACE_ADDITIONAL_MAP
     unset MOCK_ADDITIONAL_TARGET_TRIPLES
     unset MOCK_COMPANION_NATIVE_TRIPLE
+    unset DSR_HOSTS_FILE MOCK_HOST_BUILD_ROOT
 
     # Defaults
     MOCK_LOCAL_PATH="/local/path/tool"
@@ -5914,7 +5925,9 @@ test_unix_rust_unsets_ambient_cargo_path_env() {
     local cmd
     cmd=$(get_ssh_cmd)
 
-    if [[ "$cmd" == *"unset CARGO_TARGET_DIR; unset CARGO_BUILD_TARGET;"* && \
+    if [[ "$cmd" == *"unset CARGO_TARGET_DIR;"* && \
+          "$cmd" == *"unset CARGO_BUILD_BUILD_DIR;"* && \
+          "$cmd" == *"unset CARGO_BUILD_TARGET;"* && \
           "$cmd" == *"export RCH_DISABLED=1; export RCH_CARGO_WRAPPER_BYPASS=1;"* && \
           "$cmd" == *"cargo build --release"* ]]; then
         log_pass "Unsets ambient Cargo paths and keeps native Rust compilation local"
@@ -6059,7 +6072,7 @@ test_unix_rust_singleton_rejects_stale_outputs() {
         # copies a format-valid fixture, while the two no-op producers emit
         # nothing. Keep all stages and exclude the operator's dependency cache.
         result=$(
-            _act_ssh_exec() { bash -c "$2"; }
+            _act_ssh_exec() { bash -s <<< "$2"; }
             _act_is_local_host() { return 0; }
             CARGO_HOME="$case_root/no-ambient-cache" DSR_KEEP_BUILD_STAGES=1 \
                 act_run_native_build tool linux/amd64 v1.0.0 ordinary-output-retry "" "" "" trj
@@ -6143,6 +6156,8 @@ test_unix_rust_isolation_executes_outside_operator_config() {
         > "$operator_home/.cargo/config.toml"
     mkdir -p "$operator_home/.cargo/git/checkouts/shared-mutable-checkout"
 
+    local mock_elf="$MOCK_DIR/isolation-tool-elf"
+    MOCK_ARTIFACT_KIND="elf-amd64" write_mock_artifact "$mock_elf" "GLIBC_2.28"
     MOCK_LOCAL_PATH="$source_root"
     MOCK_LANGUAGE="rust"
     MOCK_ARTIFACT_KIND="elf-amd64"
@@ -6151,14 +6166,15 @@ test_unix_rust_isolation_executes_outside_operator_config() {
     # This checks Cargo configuration isolation on the executing host. The
     # separately synthetic ELF collection fixture does not require installing
     # a Linux standard library on a Mac merely to check a two-function library.
-    MOCK_BUILD_CMD='git diff-index --quiet HEAD -- && cargo check --offline --quiet --target "$(rustc -vV | sed -n "s/^host: //p")" && if cargo operator-alias >/dev/null 2>&1; then exit 91; fi && printf "%s\n%s\n" "$PWD" "$CARGO_HOME" > "$DSR_PROBE_OUTPUT" && mkdir -p "$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET/release" && { printf "\177ELF\002\001\001"; head -c 9 /dev/zero; printf "\002\000\076\000\001\000\000\000\000\020\000\000\000\000\000\000"; head -c 32 /dev/zero; } > "$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET/release/tool" && chmod 755 "$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET/release/tool"'
+    MOCK_BUILD_CMD='git diff-index --quiet HEAD -- && cargo check --offline --quiet --target "$(rustc -vV | sed -n "s/^host: //p")" && if cargo operator-alias >/dev/null 2>&1; then exit 91; fi && printf "%s\n%s\n" "$PWD" "$CARGO_HOME" > "$DSR_PROBE_OUTPUT" && mkdir -p "$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET/release" && cp "$DSR_MOCK_ELF" "$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET/release/tool" && chmod 755 "$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET/release/tool"'
     MOCK_PLATFORM_ENV="CARGO_HOME=$operator_home/.cargo
 CARGO_TARGET_DIR=relative-operator-target
-DSR_PROBE_OUTPUT=$probe_output"
+DSR_PROBE_OUTPUT=$probe_output
+DSR_MOCK_ELF=$mock_elf"
 
     local result status=0
     result=$(
-        _act_ssh_exec() { bash -c "$2"; }
+        _act_ssh_exec() { bash -s <<< "$2"; }
         CARGO_HOME="$operator_home/.cargo" \
         RUSTC_WRAPPER="/definitely/ambient-wrapper" \
             act_run_native_build "tool" "linux/amd64" "v1.0.0" "isolation-run"
@@ -6338,8 +6354,9 @@ test_frankenterm_profile_override_rejection() {
 
 test_profile_overrides_preserve_ordinary_and_other_tools() {
     log_test "Ordinary FrankenTerm and strict other tools retain configured profile overrides"
+    reset_state
     local platform mode tool_name case_dir result status command remote_root run_id encoded_key
-    local MOCK_LANGUAGE=rust MOCK_BUILD_CMD=env MOCK_BUILD_PROFILE=release-interactive
+    local MOCK_LANGUAGE=rust MOCK_BUILD_CMD="cargo build --profile release-interactive" MOCK_BUILD_PROFILE=release-interactive
     local MOCK_BINARY_NAME=tool MOCK_LOCAL_PATH=/local/path/tool
     local MOCK_GLOBAL_ENV=CARGO_PROFILE_RELEASE_INTERACTIVE_OPT_LEVEL=3
     local MOCK_PLATFORM_ENV="" MOCK_SSH_STREAM_FILE
@@ -6862,7 +6879,7 @@ test_unix_strict_rust_executes_xwin_sanitizer_before_exports() {
     result=$(
         _act_ssh_exec() {
             printf '%s\n' "HOST:$1" "CMD:$2" > "$SSH_ARGS_FILE"
-            "$BASH" -c "$2"
+            "$BASH" -s <<< "$2"
         }
         act_run_native_build \
             "tool" "darwin/arm64" "v1.0.0" "run1" \
@@ -6924,7 +6941,7 @@ test_windows_strict_rust_forces_out_of_snapshot_target_dir() {
           "$cmd" == *'Assert-DsrCargoHome -Path $dsrStrictHome'* && \
           "$cmd" == *'New-DsrCargoContext -BuildCommand'* && \
           "$cmd" == *"Diagnostics.ProcessStartInfo"* && \
-          "$cmd" == *"^(CARGO_|RUST|XWIN_)"* && \
+          "$cmd" == *"^(CARGO_|RUST|XWIN_|GIT_)"* && \
           "$cmd" == *"EnvironmentVariables.Clear"* && \
           "$cmd" == *"FromBase64String"* && \
           "$cmd" == *"$first_xwin_value_b64"* && \
@@ -7021,15 +7038,14 @@ test_strict_native_source_binding() {
         # the real config reader and parser for this single-repository fixture,
         # preserving the host/source admission checks under test.
         export DSR_CONFIG_DIR="$MOCK_DIR" DSR_REPOS_FILE="$MOCK_DIR/repos.yaml"
-        local binding_repo="$MOCK_DIR/binding-source" binding_blob binding_tree binding_sha
+        local binding_repo="$MOCK_DIR/binding-source" binding_sha
         git init -q -b main "$binding_repo" || exit 1
         printf 'package main\nfunc main() {}\n' > "$binding_repo/main.go"
-        binding_blob=$(git -C "$binding_repo" hash-object -w -- main.go) || exit 1
-        binding_tree=$(printf '100644 blob %s\tmain.go\n' "$binding_blob" | \
-            git -C "$binding_repo" mktree) || exit 1
-        binding_sha=$(git -C "$binding_repo" -c user.name='DSR Fixture' \
+        git -C "$binding_repo" add main.go || exit 1
+        git -C "$binding_repo" -c user.name='DSR Fixture' \
             -c user.email='fixture@example.invalid' -c commit.gpgsign=false \
-            commit-tree "$binding_tree" -m 'Pinned source binding fixture') || exit 1
+            commit -qm 'Pinned source binding fixture' || exit 1
+        binding_sha=$(git -C "$binding_repo" rev-parse HEAD) || exit 1
         jq -nc --arg local_path "$binding_repo" \
             '{tool_name:"tool", repo:"owner/tool", local_path:$local_path,
               language:"go", binary_name:"tool", build_cmd:"go build", sibling_crates:[]}' \
@@ -7062,7 +7078,7 @@ test_unix_strict_validation_failure_stops_build() {
 
     local status=0
     (
-        _act_ssh_exec() { "$BASH" -c "$2"; }
+        _act_ssh_exec() { "$BASH" -s <<< "$2"; }
         act_run_native_build \
             "tool" "darwin/arm64" "v1.0.0" "run1" \
             "$strict_root/source" >/dev/null 2>&1
@@ -8795,11 +8811,12 @@ test_scp_rust_artifact_path_with_cargo_build_target() {
     reset_state
     MOCK_LANGUAGE="rust"
     MOCK_BINARY_NAME="mytool"
+    MOCK_ARTIFACT_KIND="macho-amd64"
     MOCK_LOCAL_PATH="/local/path/mytool"
     MOCK_PLATFORM_ENV=$'CARGO_TARGET_DIR=/Users/jemanuel/tmp/rch-target-dsr\nCARGO_BUILD_TARGET=x86_64-apple-darwin'
 
     local result target
-    result=$(act_run_native_build "tool" "darwin/amd64" "v1.0.0" "run1" 2>/dev/null)
+    result=$(act_run_native_build "tool" "darwin/amd64" "v1.0.0" "run1" "" "" "" "mmini" 2>/dev/null)
     target=$(jq -r '.cargo_isolation.target_dir' <<< "$result")
 
     local scp_args
@@ -8896,17 +8913,21 @@ test_host_detection_darwin() {
 }
 
 test_host_detection_windows() {
-    log_test "Host detection: windows/* -> wlap"
+    log_test "Host detection: windows/amd64 -> wlap; windows/arm64 requires explicit mapping"
     reset_state
 
-    local amd64_host arm64_host
+    local amd64_host arm64_implicit_host arm64_mapped_host
     amd64_host=$(act_get_native_host "windows/amd64")
-    arm64_host=$(act_get_native_host "windows/arm64")
+    arm64_implicit_host=$(act_get_native_host "windows/arm64" 2>/dev/null || true)
+    arm64_mapped_host=$(
+        config_get_host_for_platform() { [[ "$1" == "windows/arm64" ]] && printf 'wlap\n'; }
+        act_get_native_host "windows/arm64"
+    )
 
-    if [[ "$amd64_host" == "wlap" && "$arm64_host" == "wlap" ]]; then
-        log_pass "windows/amd64 and windows/arm64 -> wlap"
+    if [[ "$amd64_host" == "wlap" && -z "$arm64_implicit_host" && "$arm64_mapped_host" == "wlap" ]]; then
+        log_pass "windows/amd64 -> wlap, implicit windows/arm64 cross-arch refused, explicit mapping -> wlap"
     else
-        log_fail "Expected wlap but got: amd64=$amd64_host arm64=$arm64_host"
+        log_fail "Unexpected Windows host routing: amd64=$amd64_host implicit_arm64=$arm64_implicit_host mapped_arm64=$arm64_mapped_host"
     fi
 }
 
@@ -9700,7 +9721,8 @@ test_go_armv7_native_launch() {
     GOARM=6 act_run_native_build tool linux/armv7 v1.0.0 armv7-unix "" "" "" trj >/dev/null 2>&1
     local command
     command=$(get_ssh_capture)
-    if [[ "$command" == *'unset GOOS; unset GOARCH; unset GOARM;'* &&
+    if [[ "$command" == *'unset GOOS; unset GOARCH;'* &&
+          "$command" == *'unset GOARM;'* &&
           "$command" == *'export "GOARCH=arm"'* && "$command" == *'export "GOARM=7"'* ]]; then
         log_pass "Unix ARMv7 launcher replaces ambient GOARM with the requested ISA"
     else
@@ -9719,7 +9741,7 @@ test_go_armv7_native_launch() {
     fi
 
     local platform result
-    for platform in linux/arm linux/arm64; do
+    for platform in linux/386 linux/arm64; do
         reset_state
         MOCK_LANGUAGE=go
         MOCK_GLOBAL_ENV='GOARM=6'
@@ -9734,6 +9756,19 @@ test_go_armv7_native_launch() {
             log_fail "$platform GOARM policy changed: $result command=$command"
         fi
     done
+
+    reset_state
+    MOCK_LANGUAGE=go
+    MOCK_GLOBAL_ENV='GOARM=6'
+    MOCK_PLATFORM_ENV='GOARM=5'
+    local unsupported_status=0
+    GOARM=7 act_run_native_build tool linux/arm v1.0.0 unsupported-arm "" "" "" trj >/dev/null 2>&1 || unsupported_status=$?
+    command=$(get_ssh_capture)
+    if [[ "$unsupported_status" -eq 4 && -z "$command" ]]; then
+        log_pass "linux/arm is refused before dispatch under canonical platform validation"
+    else
+        log_fail "Expected linux/arm refusal (exit 4, no SSH), got status=$unsupported_status command=$command"
+    fi
 }
 
 test_go_rejects_conflicting_targets() {
@@ -10231,7 +10266,7 @@ test_rust_linux_glibc_floor_skips_operator_linker() {
     MOCK_PLATFORM_ENV=$'CARGO_BUILD_TARGET=aarch64-unknown-linux-gnu\nCARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc'
     MOCK_ARTIFACT_KIND="elf-arm64"
 
-    act_run_native_build "tool" "linux/arm64" "v1.0.0" "run1" >/dev/null 2>&1
+    act_run_native_build "tool" "linux/arm64" "v1.0.0" "run1" "" "" "" "trj" >/dev/null 2>&1
 
     local cmd
     cmd=$(get_ssh_capture)
