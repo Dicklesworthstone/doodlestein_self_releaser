@@ -7450,7 +7450,7 @@ _act_strict_symlink_target_is_contained() {
     [[ -n "$root_path" && -d "$root_path" && ! -L "$root_path" && \
        "$link_path" != /* && "$link_path" != *..* && \
        -n "$target" && "$target" != /* && \
-       "$target" =~ ^[][A-Za-z0-9_./+@~#,=()\ -]+$ ]] || return 1
+       "$target" =~ ^[][A-Za-z0-9_./+@~#,=()!\ -]+$ ]] || return 1
     if [[ "$link_path" == */* ]]; then
         IFS='/' read -r -a parts <<< "${link_path%/*}"
         for component in "${parts[@]}"; do
@@ -7528,7 +7528,7 @@ _act_write_tracked_manifest() {
                 kind="symlink"
             fi
             if [[ -z "$kind" || ! "$object_id" =~ ^[0-9a-f]{40}$ || \
-                  ! "$path" =~ ^[][A-Za-z0-9_./+@~#,=()\ -]+$ || "$path" == *..* ]] || \
+                  ! "$path" =~ ^[][A-Za-z0-9_./+@~#,=()!\ -]+$ || "$path" == *..* ]] || \
                { [[ "$kind" == "file" ]] && \
                  [[ ! -f "$repo_path/$path" || -L "$repo_path/$path" ]]; } || \
                { [[ "$kind" == "symlink" ]] && \
@@ -7556,7 +7556,7 @@ _act_tracked_manifest_object_count() {
         [[ "$object_id" =~ ^[0-9a-f]{40}$ && \
            ( "$mode" == "100644" || "$mode" == "100755" || "$mode" == "120000" || \
              "$mode" == "160000" ) && \
-           "$relative_path" =~ ^[][A-Za-z0-9_./+@~#,=()\ -]+$ && \
+           "$relative_path" =~ ^[][A-Za-z0-9_./+@~#,=()!\ -]+$ && \
            "$relative_path" != *..* && "$relative_path" != /* ]] || return 4
         if [[ "$mode" == "160000" ]]; then
             expected_objects["d:$relative_path"]=1
@@ -7595,7 +7595,7 @@ _act_verify_tracked_manifest_local() {
         [[ "$object_id" =~ ^[0-9a-f]{40}$ && \
            ( "$mode" == "100644" || "$mode" == "100755" || "$mode" == "120000" || \
              "$mode" == "160000" ) && \
-           "$relative_path" =~ ^[][A-Za-z0-9_./+@~#,=()\ -]+$ && \
+           "$relative_path" =~ ^[][A-Za-z0-9_./+@~#,=()!\ -]+$ && \
            "$relative_path" != *..* && "$relative_path" != /* ]] || return 4
         if [[ "$mode" == "160000" ]]; then
             # Descendants are individually authenticated manifest rows. The
@@ -9413,7 +9413,7 @@ test "\$manifest_digest" = '$expected_manifest_digest'
 LC_ALL=C awk -F '\\t' '
     NF != 3 || length(\$1) != 40 || \$1 ~ /[^0-9a-f]/ ||
     \$2 !~ /^(100644|100755|120000|160000)\$/ ||
-    \$3 !~ /^[][A-Za-z0-9_.\/+@~#,=() -]+\$/ ||
+    \$3 !~ /^[][A-Za-z0-9_.\/+@~#,=()! -]+\$/ ||
     substr(\$3,1,1) == "/" || index(\$3,"..") || seen[\$3]++ { bad=1; exit }
     END { if (bad || NR == 0) exit 21 }
 ' '$remote_manifest'
@@ -9437,7 +9437,7 @@ while IFS="\$tab" read -r object_id mode relative_path || test -n "\$relative_pa
         target=\$(readlink "\$node")
         test -n "\$target"
         case "\$target" in /*) exit 21;; esac
-        printf '%s\\n' "\$target" | grep -Eq '^[][A-Za-z0-9_./+@~#,=() -]+\$'
+        printf '%s\\n' "\$target" | grep -Eq '^[][A-Za-z0-9_./+@~#,=()! -]+\$'
         cursor='$remote_path'
         link_dir=\${relative_path%/*}
         test "\$link_dir" = "\$relative_path" && link_dir=
@@ -16623,19 +16623,6 @@ act_run_native_build() {
     local nonstrict_sibling_relatives=()
     if [[ "$language" == "rust" && -n "$remote_path_override" ]]; then
         strict_rust_build=true
-        if ! _act_is_windows_host "$host"; then
-            local explicit_zig_selection
-            explicit_zig_selection=$(_act_explicit_zigbuild_selection "$build_cmd" "$build_env") || return 4
-            if [[ "$explicit_zig_selection" != null ]]; then
-                rust_floor_triple=$(jq -er '.rust_target' <<< "$explicit_zig_selection") || return 4
-                rust_zig_target=$(jq -er '.zig_target' <<< "$explicit_zig_selection") || return 4
-                rust_glibc_floor=$(jq -er '.glibc_floor // ""' <<< "$explicit_zig_selection") || return 4
-                build_env+=$'\n'"DSR_RUST_TARGET=$rust_floor_triple"
-                build_env+=$'\n'"DSR_ZIG_TARGET=$rust_zig_target"
-                build_env+=$'\n'"DSR_LINUX_GLIBC_FLOOR=$rust_glibc_floor"
-                _log_info "Attesting explicit cargo zigbuild target $rust_zig_target with the generated Zig dispatcher"
-            fi
-        fi
         if [[ -n "$release_git_sha" || -n "$release_git_ref" ]]; then
             if [[ ! "$release_git_sha" =~ ^[0-9a-f]{40}$ || \
                   "$release_git_sha" =~ ^0{40}$ || \
@@ -16749,6 +16736,20 @@ act_run_native_build() {
                       stage:"host_readiness",error:"Native Cargo writable paths are not ready"} +
                      (if $triple == "" then {} else {target_triple:$triple} end)'
                 return 4
+            fi
+            local explicit_zig_selection
+            explicit_zig_selection=$(_act_explicit_zigbuild_selection "$build_cmd" "$build_env") || return 4
+            if [[ "$explicit_zig_selection" != null ]]; then
+                rust_floor_triple=$(jq -er '.rust_target' <<< "$explicit_zig_selection") || return 4
+                rust_zig_target=$(jq -er '.zig_target' <<< "$explicit_zig_selection") || return 4
+                rust_glibc_floor=$(jq -er '.glibc_floor // ""' <<< "$explicit_zig_selection") || return 4
+                build_env+=$'\n'"DSR_RUST_TARGET=$rust_floor_triple"
+                build_env+=$'\n'"DSR_ZIG_TARGET=$rust_zig_target"
+                build_env+=$'\n'"DSR_LINUX_GLIBC_FLOOR=$rust_glibc_floor"
+                strict_build_env+=$'\n'"DSR_RUST_TARGET=$rust_floor_triple"
+                strict_build_env+=$'\n'"DSR_ZIG_TARGET=$rust_zig_target"
+                strict_build_env+=$'\n'"DSR_LINUX_GLIBC_FLOOR=$rust_glibc_floor"
+                _log_info "Attesting explicit cargo zigbuild target $rust_zig_target with the generated Zig dispatcher"
             fi
         fi
         local strict_cargo_prepare_status=0
@@ -17700,8 +17701,9 @@ EOF
     fi
 
     local build_transport_timeout="$_ACT_BUILD_TIMEOUT"
+    local windows_build_script=""
     if _act_is_windows_host "$host"; then
-        local windows_build_script windows_build_guard
+        local windows_build_guard
         if [[ -n "$windows_build_body" ]]; then
             windows_build_script="$windows_build_body"
         else
@@ -17720,16 +17722,6 @@ EOF
         fi
         windows_build_guard=$(_act_windows_build_guard_script "$_ACT_BUILD_TIMEOUT" "$windows_build_script") || return 4
         windows_build_script="$windows_build_guard"
-        # Every guard needs its private launcher directory, including ordinary
-        # and non-Rust builds. remote_path still names the existing source;
-        # the future ordinary Cargo stage is prepared separately below.
-        local windows_stage_status=0
-        remote_cmd=$(_act_windows_stage_build_script "$host" "$remote_path" "$windows_build_script") || windows_stage_status=$?
-        if _act_native_preparation_interrupted "$windows_stage_status" \
-                "$tool_name" "$platform" "$host" "$native_target_triple" build_preparation null; then
-            return "$windows_stage_status"
-        fi
-        [[ $windows_stage_status -eq 0 ]] || return 4
         # Let the remote deadline retire its job before killing the transport.
         # This grace is not additional build time and never enables local work.
         build_transport_timeout=$((_ACT_BUILD_TIMEOUT + 60))
@@ -17884,6 +17876,26 @@ EOF
         fi
         if [[ $exit_code -ne 0 && -n "$toolchain_observation_raw" ]]; then
             printf '%s\n' "$toolchain_observation_raw" | tee -a "$log_file" >&2
+        fi
+    fi
+
+    # Stage the Windows build launcher only after pre-build preparation
+    # (private Cargo cache, source/toolchain checks) succeeds so a failed
+    # preparation never uploads or stages a compiler script on the worker.
+    if [[ $exit_code -eq 0 ]] && _act_is_windows_host "$host"; then
+        local windows_stage_status=0
+        remote_cmd=$(_act_windows_stage_build_script "$host" "$remote_path" "$windows_build_script") || windows_stage_status=$?
+        if _act_native_preparation_interrupted "$windows_stage_status" \
+                "$tool_name" "$platform" "$host" "$native_target_triple" build_preparation null; then
+            return "$windows_stage_status"
+        fi
+        if [[ $windows_stage_status -ne 0 ]]; then
+            exit_code=4
+            native_execution_phase=build_preparation
+            native_execution_timeout=null
+            native_execution_transport_timeout=null
+            native_execution_exit=null
+            native_execution_failure_kind=validation
         fi
     fi
 
@@ -20689,7 +20701,7 @@ _act_validate_source_sync_receipt() {
       def path: gsub("\\\\";"/") | if test("^[A-Za-z]:/") then ascii_downcase else . end;
       def submodule_name:
         type == "string" and (split("/") | length > 1 and
-          all(.[]; test("^[A-Za-z0-9_+@~#,=()\\[\\] .-]+$") and
+          all(.[]; test("^[A-Za-z0-9_+@~#,=()\\[\\]! .-]+$") and
             (startswith("-") | not) and (contains("..") | not) and . != "." and
             (ascii_downcase != ".git")));
       def sha: type == "string" and test("^[0-9a-f]{40}$") and . != ("0" * 40);
@@ -22055,6 +22067,9 @@ act_orchestrate_build() {
                     # Keep this verified sidecar even if checkpointing it
                     # fails. Recovery did not launch another target attempt.
                     final_results["$task_key"]="$recovered_result"
+                    if [[ "$recovered_status" == completed ]]; then
+                        dispatch_hosts[$dispatch_index]=$(jq -r '.host // ""' <<< "$persisted_entry")
+                    fi
                     if $state_available; then
                         local reconciled_extra
                         if ! reconciled_extra=$(jq -nc --argjson attempts "$prior_attempts" \

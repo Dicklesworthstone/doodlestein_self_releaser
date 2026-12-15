@@ -18,7 +18,8 @@
 
 set -uo pipefail
 
-# Log levels (numeric for comparison)
+# Log levels (numeric for comparison; retained for callers inspecting numeric levels)
+# shellcheck disable=SC2034
 declare -gA LOG_LEVELS=(
   [error]=0
   [warn]=1
@@ -107,11 +108,23 @@ log_init() {
   _log info "Session started" "\"pid\":$$"
 }
 
-# Check if level should be logged
+# Check if level should be logged.
+# Uses case instead of associative-array indexing so exported logging helpers
+# remain safe under `set -u` in child Bash shells (which cannot inherit arrays).
 _should_log() {
-  local level="$1"
-  local level_num="${LOG_LEVELS[$level]:-2}"
-  local current_num="${LOG_LEVELS[$LOG_LEVEL]:-2}"
+  local level="${1:-}" level_num=2 current_num=2
+  case "$level" in
+    error) level_num=0 ;;
+    warn)  level_num=1 ;;
+    info)  level_num=2 ;;
+    debug) level_num=3 ;;
+  esac
+  case "${LOG_LEVEL:-info}" in
+    error) current_num=0 ;;
+    warn)  current_num=1 ;;
+    info)  current_num=2 ;;
+    debug) current_num=3 ;;
+  esac
   [[ "$level_num" -le "$current_num" ]]
 }
 
@@ -157,7 +170,7 @@ _log() {
   # Use _json_escape_var to avoid subshell overhead (5 fewer forks per log call)
   local escaped_msg escaped_run_id escaped_cmd escaped_tool escaped_host
   _json_escape_var "$msg" escaped_msg
-  _json_escape_var "$DSR_RUN_ID" escaped_run_id
+  _json_escape_var "${DSR_RUN_ID:-}" escaped_run_id
   _json_escape_var "${DSR_CURRENT_CMD:-}" escaped_cmd
 
   local json="{"
@@ -182,21 +195,21 @@ _log() {
   json+="}"
 
   # Write to log file (if set)
-  if [[ -n "$LOG_FILE" ]]; then
+  if [[ -n "${LOG_FILE:-}" ]]; then
     echo "$json" >> "$LOG_FILE" 2>/dev/null || true
   fi
 
   # Human-readable stderr output
   local color prefix
   case "$level" in
-    error) color="$_LOG_RED";    prefix="ERROR" ;;
-    warn)  color="$_LOG_YELLOW"; prefix="WARN" ;;
-    info)  color="$_LOG_GREEN";  prefix="INFO" ;;
-    debug) color="$_LOG_GRAY";   prefix="DEBUG" ;;
-    *)     color="$_LOG_NC";     prefix="$level" ;;
+    error) color="${_LOG_RED:-}";    prefix="ERROR" ;;
+    warn)  color="${_LOG_YELLOW:-}"; prefix="WARN" ;;
+    info)  color="${_LOG_GREEN:-}";  prefix="INFO" ;;
+    debug) color="${_LOG_GRAY:-}";   prefix="DEBUG" ;;
+    *)     color="${_LOG_NC:-}";     prefix="$level" ;;
   esac
 
-  echo "${color}[${prefix}]${_LOG_NC} $msg" >&2
+  echo "${color}[${prefix}]${_LOG_NC:-} $msg" >&2
 }
 
 # Record how this session's command ended, in the run log only: `dsr status`

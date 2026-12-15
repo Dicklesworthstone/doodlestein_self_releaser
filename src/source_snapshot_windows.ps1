@@ -95,7 +95,7 @@ function Assert-DsrWindowsSourceMember {
     # constraints. It rejects alternate streams, device names and aliases that
     # would collapse distinct tracked paths on an ordinary NTFS directory.
     if (-not $Path -or $Path.Length -gt 32760 -or
-        $Path -cnotmatch '\A[A-Za-z0-9_./+@~#,=()\[\] -]+\z' -or
+        $Path -cnotmatch '\A[A-Za-z0-9_./+@~#,=()\[\]! -]+\z' -or
         $Path.StartsWith('/') -or $Path.Contains('..')) {
         throw ('Unsafe strict Windows source path: ' + $Path)
     }
@@ -159,7 +159,7 @@ function Get-DsrWindowsSourceStreamHash {
 function Get-DsrWindowsSourceLinkReferent {
     param([string]$Path, [string]$Target, $Rows, $Directories)
     if (-not $Target -or $Target.StartsWith('/') -or $Target.Length -gt 32760 -or
-        $Target -cnotmatch '\A[A-Za-z0-9_./+@~#,=()\[\] -]+\z') {
+        $Target -cnotmatch '\A[A-Za-z0-9_./+@~#,=()\[\]! -]+\z') {
         throw ('Unsafe tracked source link: ' + $Path + ' -> ' + $Target)
     }
     $parts=New-Object 'System.Collections.Generic.List[string]'

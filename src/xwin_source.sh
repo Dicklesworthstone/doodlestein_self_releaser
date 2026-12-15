@@ -366,7 +366,7 @@ def native_links(entries, links, tracked_directories):
     directories = {"", *tracked_directories}
     for origin, proof in links.items():
         target = proof["target"]
-        require(re.fullmatch(r"[A-Za-z0-9_./+@~#,=()\[\] -]+", target) is not None
+        require(re.fullmatch(r"[A-Za-z0-9_./+@~#,=()\[\]! -]+", target) is not None
                 and not target.startswith("/"), "unsafe native source symlink: " + origin)
         parts = origin.split("/")[:-1]
         for component in target.split("/"):
@@ -718,7 +718,7 @@ def materialized_repositories(project, commit):
 
     def verify_selected(selected, prefix=""):
         root = Path(selected["project"])
-        require(not prefix or (re.fullmatch(r"[A-Za-z0-9_./+@~#,=()\[\] -]+", prefix) is not None
+        require(not prefix or (re.fullmatch(r"[A-Za-z0-9_./+@~#,=()\[\]! -]+", prefix) is not None
                                and ".." not in prefix),
                 "private submodule path cannot be transported safely: " + prefix)
         # A private copy never depends on the developer's modules directory,
@@ -807,7 +807,7 @@ def native_export(project, commit, output_kind):
     collect(selection)
     require(rows, "empty native source manifest")
     for name, _, _ in rows:
-        require(re.fullmatch(r"[A-Za-z0-9_./+@~#,=()\[\] -]+", name) is not None and ".." not in name,
+        require(re.fullmatch(r"[A-Za-z0-9_./+@~#,=()\[\]! -]+", name) is not None and ".." not in name,
                 "native source path cannot be represented safely: " + name)
     if output_kind == "manifest":
         for name, mode, oid in sorted(rows):
@@ -873,7 +873,7 @@ def native_archive_check(project, commit):
         name = os.fsdecode(raw_name)
         require(kind == "blob" and mode in ("100644", "100755", "120000") and
                 re.fullmatch(r"[0-9a-f]{40}", oid) is not None and
-                re.fullmatch(r"[A-Za-z0-9_./+@~#,=()\[\] -]+", name) is not None and
+                re.fullmatch(r"[A-Za-z0-9_./+@~#,=()\[\]! -]+", name) is not None and
                 ".." not in name and not name.startswith("/") and name not in expected,
                 "unsupported or duplicate native Git tree entry: " + name)
         expected[name] = (mode, oid)

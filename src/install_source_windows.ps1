@@ -316,7 +316,7 @@ function Get-DsrSourceGitBlobHash {
 function Resolve-DsrSourceLinkReferent {
     param([string]$Path, [string]$Target, $Inventory, [string]$DisplayPath)
     if (-not $Target -or $Target.StartsWith('/') -or $Target.Length -gt 32760 -or
-        $Target -cnotmatch '\A[A-Za-z0-9_./+@~#,=()\[\] -]+\z') {
+        $Target -cnotmatch '\A[A-Za-z0-9_./+@~#,=()\[\]! -]+\z') {
         Stop-DsrInstall ('Unsafe tracked source link: ' + $DisplayPath) 4
     }
     $parts = [Collections.Generic.List[string]]::new()

@@ -762,12 +762,33 @@ sys.exit(0 if result.wasSuccessful() else 1)
 PY
 cat "$WORK/assert.err" >&2
 
+# Next.js 16 static export routes emit literal '!' characters in filenames
+# (e.g. __next.!KGRhc2hib2FyZCk.__PAGE__.txt). Verify the shared ASCII source
+# path grammar admits them across snapshot, manifest, archive, and git match.
+mkdir -p "$PROJECT/web/out"
+printf 'rsc payload\n' > "$PROJECT/web/out/__next.!KGRhc2hib2FyZCk.__PAGE__.txt"
+git -C "$PROJECT" add 'web/out/__next.!KGRhc2hib2FyZCk.__PAGE__.txt' && git -C "$PROJECT" commit -qm 'nextjs bang route' || exit 1
+BANG_SHA=$(git -C "$PROJECT" rev-parse HEAD)
+git -C "$PROJECT" tag v1.2.4
+assert 'snapshot admits exclamation-mark filenames (Next.js 16 static exports)' xwin_source_snapshot "$PROJECT" "$BANG_SHA" v1.2.4 owner/demo "$WORK/bang-snap" "$WORK/bang-snap.json"
+assert 'exclamation-mark snapshot revalidates cleanly' xwin_source_verify "$WORK/bang-snap" "$WORK/bang-snap.json"
+assert 'native manifest export admits exclamation-mark filenames' bash -c 'source "$1/src/xwin_source.sh"; source_archive_export "$2" "$3" manifest | grep -Fq "web/out/__next.!KGRhc2hib2FyZCk.__PAGE__.txt"' _ "$ROOT" "$PROJECT" "$BANG_SHA"
+BANG_PLAIN="$WORK/bang-plain"
+mkdir -p "$BANG_PLAIN/web/out"
+git -C "$BANG_PLAIN" init -q -b main || exit 1
+git -C "$BANG_PLAIN" config user.name 'DSR Test'
+git -C "$BANG_PLAIN" config user.email test@example.invalid
+printf 'rsc payload\n' > "$BANG_PLAIN/web/out/__next.!KGRhc2hib2FyZCk.__PAGE__.txt"
+git -C "$BANG_PLAIN" add 'web/out/__next.!KGRhc2hib2FyZCk.__PAGE__.txt' && git -C "$BANG_PLAIN" commit -qm 'plain bang route' || exit 1
+BANG_PLAIN_SHA=$(git -C "$BANG_PLAIN" rev-parse HEAD)
+assert 'native git archive match admits exclamation-mark filenames' source_archive_matches_git "$BANG_PLAIN" "$BANG_PLAIN_SHA"
+
 # The input Git tree itself must not contain an unbound escaping symlink.
 ln -s ../outside.rs "$PROJECT/linked-source"
 git -C "$PROJECT" add linked-source && git -C "$PROJECT" commit -qm linked || exit 1
 LINK_SHA=$(git -C "$PROJECT" rev-parse HEAD)
-git -C "$PROJECT" tag v1.2.4
-reject 'escaping committed symlinks are rejected before source creation' 4 xwin_source_snapshot "$PROJECT" "$LINK_SHA" v1.2.4 owner/demo "$WORK/linked" "$WORK/linked.json"
+git -C "$PROJECT" tag v1.2.5
+reject 'escaping committed symlinks are rejected before source creation' 4 xwin_source_snapshot "$PROJECT" "$LINK_SHA" v1.2.5 owner/demo "$WORK/linked" "$WORK/linked.json"
 assert 'unsafe Git tree left no release snapshot' test ! -e "$WORK/linked"
 printf '\nWindows ARM64 source admission: %s passed, %s failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" == 0 ]]

@@ -280,6 +280,17 @@ test_log_file_under_date_dir() {
     fi
 }
 
+test_exported_log_helpers_safe_under_set_u_child_shell() {
+    ((TESTS_RUN++))
+    local child_out="" child_rc=0
+    child_out=$(LOG_LEVEL=info bash -u -c 'log_debug "suppressed"; log_info "child-info-ok"' 2>&1) || child_rc=$?
+    if [[ "$child_rc" -eq 0 && "$child_out" == *"[INFO] child-info-ok"* && "$child_out" != *"suppressed"* ]]; then
+        pass "exported log helpers work safely in child set -u shells"
+    else
+        fail "exported log helpers failed in child set -u shell (rc=$child_rc, out=$child_out)"
+    fi
+}
+
 # Cleanup
 cleanup() {
     if [[ "${DSR_TEST_KEEP_TMP:-0}" == 1 ]]; then
@@ -307,6 +318,7 @@ test_json_escape
 test_log_get_run_id
 test_log_timed
 test_log_timed_backward_epoch
+test_exported_log_helpers_safe_under_set_u_child_shell
 
 echo ""
 echo "XDG Layout Tests:"
