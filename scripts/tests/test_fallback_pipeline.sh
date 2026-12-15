@@ -381,7 +381,7 @@ setup() {
     mkdir -p "$ACT_REPOS_DIR"
     printf 'language: go\nbinary_name: tool\n' > "$ACT_REPOS_DIR/tool.yaml"
     CALLS="$CASE/calls"; : > "$CALLS"
-    export DSR_STATE_DIR="$CASE/state"
+    export DSR_CONFIG_DIR="$CASE" DSR_STATE_DIR="$CASE/state"
     export JSON_MODE=true DRY_RUN=false
     INIT_RC=0 LOCK_RC=0 UNLOCK_RC=0 QUALITY_RC=0 BUILD_RC=0 SIGN_RC=0 RELEASE_RC=0 CONFIG_RC=0 THROTTLE_RC=1
     CONTRACT=null SIGN_ENABLED=true SIGN_WANTED=true MANIFEST_MODE=valid SIGNAL_PHASE=""
@@ -1848,17 +1848,24 @@ test_completed_ordinary_source_inputs() {
     git -C "$CASE/sibling" add src.txt .gitignore || return 1
     git -C "$CASE/sibling" -c user.name=Fixture -c user.email=fixture@example.invalid \
         commit -qm sibling || return 1
-    printf 'sibling_crates:\n  - local_path: %s\n    relative_path: sibling\n' \
-        "$CASE/sibling" >> "$ACT_REPOS_DIR/tool.yaml"
-    completed_fixture || return 1
-    local contexts inputs tasks checkpoint_before payload_before expected_rc=4
+    local sibling_sha
+    sibling_sha=$(git -C "$CASE/sibling" rev-parse HEAD) || return 1
+    printf 'workflow: .github/workflows/release.yml\nact_job_map:\n  linux/amd64: build\n  darwin/arm64: build\nsibling_crates:\n  - local_path: %s\n    relative_path: sibling\n    revision: %s\n' \
+        "$CASE/sibling" "$sibling_sha" >> "$ACT_REPOS_DIR/tool.yaml"
+    completed_fixture workflow || return 1
+    local contexts inputs tasks source_plan source_layout checkpoint_before payload_before expected_rc=4
     contexts=$(_act_export_ordinary_git_contexts "$ACT_REPOS_DIR/tool.yaml" \
         "$CASE/source" "$CASE/initial-source-contexts") || return 1
     inputs=$(_act_project_ordinary_sources "$ACT_REPOS_DIR/tool.yaml" "$contexts" \
         "$CASE/initial-source-contexts/selected-sources") || return 1
     tasks=$(_act_build_task_plan tool 1.2.3 '["linux/amd64","darwin/arm64"]' false) || return 1
-    jq --argjson inputs "$inputs" --argjson tasks "$tasks" \
-        '.context.source_sync={staged_ordinary:true,source_inputs:$inputs} | .context.build_tasks=$tasks' \
+    source_plan=$(_act_source_plan_for_tool tool linux/amd64) || return 1
+    _act_load_source_layout || return 1
+    source_layout=$(act_source_materialize "$source_plan" "$CASE/workflow-sources") || return 1
+    jq --argjson inputs "$inputs" --argjson tasks "$tasks" --argjson layout "$source_layout" \
+        '.context.source_sync={staged_ordinary:true,source_inputs:$inputs} | .context.build_tasks=$tasks |
+         .target_statuses=($tasks | map({key:.key,value:{status:"completed",result:
+             {status:"success",method:.method,platform:.platform,workflow_event:.workflow_event,source_layout:$layout}}}) | from_entries)' \
         "$CASE/checkpoint.json" > "$CASE/bound-state.json" || return 1
     mv "$CASE/bound-state.json" "$CASE/checkpoint.json" || return 1
     case "$1" in

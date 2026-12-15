@@ -292,6 +292,8 @@ _test_native_packaging() {
     local download_failed=false
 ''' + stop_collection_block + r'''
     workspace_binaries=$(_act_workspace_binaries_for_target "$config_file" "$platform") || return $?
+    local workspace_archive_files_json
+    workspace_archive_files_json=$(_act_workspace_archive_files_json "$config_file" "$platform") || return $?
     binary_name=$(jq -r '.binary_name' "$config_file") || return 4
     bin="$binary_name"
     [[ "$platform" != windows/* ]] || bin="${binary_name%.exe}.exe"

@@ -1818,7 +1818,7 @@ printf 'preserved installation\n' > "$TEMP/results/bootstrap-installed-no-consen
 prior=$(_isb_sha256 "$TEMP/results/bootstrap-installed-no-consent/install/app")
 INSTALLED_GO_MODE=old run_case bootstrap-installed-no-consent discovery-fail \
     --from-source --version v2.0.0 --yes --source-timeout 60
-check 'installed old compiler without bootstrap consent fails compilation' equal "$status" 6
+check 'installed old compiler without bootstrap consent fails Go requirement admission' equal "$status" 3
 check 'installed old compiler does not grant download consent' no_http
 check 'unconsented compiler failure preserves the installed application' equal "$prior" "$(_isb_sha256 "$CASE/install/app")"
 original_go=$(source_compiler_hash) || exit 1

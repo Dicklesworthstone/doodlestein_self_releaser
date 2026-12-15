@@ -336,7 +336,7 @@ check("cancelled verification cannot leave a writing descendant", not (cancel_di
 interpreter = bin_dir / "python3"
 interpreter.write_text("#!" + real_python + "\n" + '''
 import os, pathlib, signal, subprocess, sys, time
-real = os.environ["DSR_CLI_REAL_PYTHON"]
+real = os.environ.get("DSR_CLI_REAL_PYTHON", ''' + repr(real_python) + ''')
 if os.environ.get("DSR_CLI_HOLD_RESULT") and len(sys.argv) > 3 and sys.argv[1] == "-" and "--prefix" in sys.argv:
     result = subprocess.run([real, *sys.argv[1:]], input=sys.stdin.buffer.read(), capture_output=True)
     released = False
@@ -371,6 +371,10 @@ engine_result = json.loads(delivered.read_text())
 check("completed activation receipt survives late cancellation unchanged",
       {key: value for key, value in completed.items() if key != "action"} == engine_result and completed["activated"] is True)
 
+(work / "config/repos.d").mkdir(parents=True, exist_ok=True)
+(work / "config/repos.d/owned-fixture.yaml").write_text(
+    "tool_name: owned-fixture\nrepo: example/owned-fixture\nbinary_name: owned-fixture\nlanguage: go\n"
+)
 legacy = invoke("generate", ["owned-fixture", "--output-dir", outputs, "--dry-run"], label="legacy generation plan")
 check("legacy generation remains a registry-based installer plan",
       legacy["action"] == "generate" and legacy["dry_run"] is True and legacy["installers"][0]["tool"] == "owned-fixture")

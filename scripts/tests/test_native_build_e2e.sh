@@ -22,6 +22,7 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+export RCH_REQUIRE_REMOTE=0
 DSR_CMD="$PROJECT_ROOT/dsr"
 FIXTURES_DIR="$SCRIPT_DIR/fixtures"
 DARWIN_SSH_HOST="${DSR_E2E_DARWIN_SSH_HOST:-mmini}"
@@ -848,7 +849,7 @@ YAML
 
     if [[ "$exit_code" -eq 4 && -L "$output_link" && \
           "$(cat "$sentinel")" == "sentinel must survive" && \
-          "$output" == *"requires a fresh output directory"* ]]; then
+          "$output" == *"Build output must name a real directory"* ]]; then
         log_pass "Strict build rejected symlink output without changing its target"
     else
         log_fail "Strict build did not reject output symlink safely (exit: $exit_code, output: $output)"

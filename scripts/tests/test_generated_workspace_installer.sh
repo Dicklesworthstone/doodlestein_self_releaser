@@ -842,14 +842,26 @@ def rust_toolchain_requirements():
     executed = transport / "executed"
     initializer = transport / "rustup-init"
     initializer.write_text('''#!/usr/bin/env python3
-import os, shutil
+import os, shutil, sys
 from pathlib import Path
+if Path(sys.argv[0]).name == "rustup":
+    args = sys.argv[1:]
+    if args == ["set", "auto-self-update", "disable"]:
+        raise SystemExit(0)
+    if len(args) >= 2 and args[0] == "toolchain" and args[1] == "install" and "--no-self-update" in args:
+        raise SystemExit(0)
+    if len(args) >= 2 and args[0] == "which":
+        print(str(Path(os.environ["RUSTUP_HOME"]) / "toolchains/fixture/bin" / args[-1]))
+        raise SystemExit(0)
+    raise SystemExit(91)
 source = Path(os.environ["DSR_RUST_DISTRIBUTION_ROOT"])
 cargo = Path(os.environ["CARGO_HOME"])
 rustup = Path(os.environ["RUSTUP_HOME"])
 assert os.environ["RUSTUP_AUTO_INSTALL"] == "0"
 assert os.environ["RUSTUP_DIST_SERVER"] == "https://static.rust-lang.org"
 assert os.environ["RUSTUP_UPDATE_ROOT"] == "https://static.rust-lang.org/rustup"
+fallback = Path(os.environ["RUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS"])
+assert fallback.is_file() and not fallback.is_symlink() and fallback.stat().st_size == 0
 assert not cargo.exists() and not rustup.exists()
 destination = rustup / "toolchains" / "fixture"
 def copy(source, destination):
@@ -862,14 +874,7 @@ for name in ("rustc", "cargo"):
     entry.write_text('#!/usr/bin/env bash\\nexec "$RUSTUP_HOME/toolchains/fixture/bin/' + name + '" "$@"\\n')
     entry.chmod(0o755)
 manager = cargo / "bin/rustup"
-manager.write_text("""#!/usr/bin/env bash
-case "$1" in
-  default) [[ "$2" == stable ]] ;;
-  toolchain) [[ "$2" == install ]] ;;
-  which) printf '%s\\n' "$RUSTUP_HOME/toolchains/fixture/bin/${@: -1}" ;;
-  *) exit 91 ;;
-esac
-""")
+shutil.copy2(Path(__file__), manager)
 manager.chmod(0o755)
 with open(os.environ["DSR_RUST_BOOTSTRAP_EXECUTED"], "a") as output:
     output.write(str(destination) + "\\n")
@@ -940,7 +945,7 @@ else: raise SystemExit(22)
           not requests.exists() and "toolchain" not in receipt.get("source", {}))
     previous = snapshot(destination, inodes=True)
     failure = install("rust-old-without-consent", script, destination, version=None,
-                      extra=[*source_args, "--yes"], selected_env=old_env, success=False, expected_status=6)
+                      extra=[*source_args, "--yes"], selected_env=old_env, success=False, expected_status=3)
     check("old compiler without provisioning consent preserves the installed family",
           snapshot(destination, inodes=True) == previous and not requests.exists() and "source" not in failure)
     receipt = install("rust-old-private-recovery", script, destination, version=None,

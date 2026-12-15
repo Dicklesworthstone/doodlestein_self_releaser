@@ -1834,7 +1834,7 @@ test_strict_verify_scans_release_page_larger_than_arg_max() {
            ([.[] | select(.tag_name == "v1.0.0")][0].body | length > $arg_max)
        ' "$STRICT_VERIFY_RELEASE_PAGE_ONE_FILE" >/dev/null 2>&1 &&
        [[ "$release_list_calls" == $'repos/testuser/test-tool/releases?per_page=100&page=1\nrepos/testuser/test-tool/releases?per_page=100&page=2' ]] &&
-       [[ "$release_id_calls" == $'repos/testuser/test-tool/releases/123\nrepos/testuser/test-tool/releases/123' ]] &&
+       [[ "$release_id_calls" == $'repos/testuser/test-tool/releases/123\nrepos/testuser/test-tool/releases/123\nrepos/testuser/test-tool/releases/123' ]] &&
        jq -e '.details.verification.missing == 0 and .details.verification.extra == 0' \
            <<< "$output" >/dev/null 2>&1; then
         pass "strict release verify streams oversized release pages and retained matches"

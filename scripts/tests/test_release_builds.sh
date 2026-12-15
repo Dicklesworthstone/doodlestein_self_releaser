@@ -1280,7 +1280,7 @@ os.open, os.link = observe_open, publish_link
         ('producer-toolchain-input','xwin producer platform or toolchain target differs'),
         ('producer-triple-missing','xwin producer platform or toolchain target differs'),
         ('producer-environment-missing','xwin manifest must retain one selected build environment'),
-        ('producer-artifact-target','xwin output omits or changes selected executables'),
+        ('producer-artifact-target','xwin output omits or changes selected assets'),
         ('producer-artifact-triple','xwin artifact target triple differs from the build plan'),
         ('producer-artifact-triple-missing','xwin artifact target triple differs from the build plan'),
         ('receipt-target','xwin completion receipt does not bind its manifest'),
