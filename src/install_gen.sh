@@ -274,7 +274,7 @@ __WORKSPACE_BINARY_CASES__
 }
 
 _select_install_family() {
-    local platform="$1" names name normalized seen='' primary_key key
+    local platform="$1" names name normalized seen_keys='' primary_key key
     names=$(_workspace_binary_names "$platform${2:+@$2}") || return 4
     _INSTALL_PLATFORM="$platform"
     _INSTALL_NAMES=()
@@ -294,8 +294,8 @@ _select_install_family() {
             else normalized="$name.exe"; fi
             key="${key%.exe}.exe"
         fi
-        case "$seen" in *"|$key|"*) return 4 ;; esac
-        seen+="|$key|"
+        case "$seen_keys" in *"|$key|"*) return 4 ;; esac
+        seen_keys+="|$key|"
         if [[ "$key" == "$primary_key" ]]; then
             primary_found=true
             _PRIMARY_INSTALL_NAME="$normalized"
@@ -421,12 +421,36 @@ _cache_put() (
 # Copy evidence alongside staged bytes; never follow a supplied sidecar symlink.
 _copy_local_archive() {
     local source="$1" destination="$2" suffix
-    [[ -f "$source" && ! -L "$source" && -s "$source" ]] || return 1
-    cp -- "$source" "$destination" || return 1
+    if [[ -L "$source" ]]; then
+        _log_error "Refusing symlink local archive: $source"
+        return 1
+    fi
+    if [[ ! -e "$source" ]]; then
+        _log_error "Local archive not found: $source"
+        return 1
+    fi
+    if [[ ! -f "$source" ]]; then
+        _log_error "Local archive is not a regular file: $source"
+        return 1
+    fi
+    if [[ ! -s "$source" ]]; then
+        _log_error "Local archive is empty: $source"
+        return 1
+    fi
+    cp -- "$source" "$destination" || {
+        _log_error "Failed to stage local archive: $source"
+        return 1
+    }
     for suffix in .sha256 .minisig; do
         if [[ -e "$source$suffix" || -L "$source$suffix" ]]; then
-            [[ -f "$source$suffix" && ! -L "$source$suffix" ]] || return 1
-            cp -- "$source$suffix" "$destination$suffix" || return 1
+            if [[ -L "$source$suffix" || ! -f "$source$suffix" ]]; then
+                _log_error "Refusing non-regular or symlink archive sidecar: $source$suffix"
+                return 1
+            fi
+            cp -- "$source$suffix" "$destination$suffix" || {
+                _log_error "Failed to stage local archive sidecar: $source$suffix"
+                return 1
+            }
         fi
     done
 }
@@ -4871,7 +4895,7 @@ install_gen_create() {
         fi
 
         if [[ -n "$archive_root" ]]; then
-            skill_archive_b64=$(tar ${tar_options[@]+"${tar_options[@]}"} -czf - -C "$archive_root" "$archive_member" | base64 | tr -d '\n') || return 1
+            skill_archive_b64=$(COPYFILE_DISABLE=1 tar ${tar_options[@]+"${tar_options[@]}"} -czf - -C "$archive_root" "$archive_member" | base64 | tr -d '\n') || return 1
             [[ -n "$skill_archive_b64" ]] || return 1
         fi
         if [[ -n "$skill_archive_b64" ]]; then

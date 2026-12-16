@@ -447,30 +447,37 @@ test_offline_mode_fails_for_missing_archive() {
     ((TESTS_RUN++))
     harness_setup
 
-    # Run with non-existent archive using the real installer
-    local installer="$PROJECT_ROOT/installers/ntm/install.sh"
+    # Run with non-existent archive using all three committed public installers
+    local tool installer missing_path status all_ok=true
+    missing_path="$TEST_TMPDIR/nonexistent.tar.gz"
 
-    if [[ ! -f "$installer" ]]; then
-        skip "installer not found at $installer"
-        harness_teardown
-        return
-    fi
+    for tool in bv cass ntm; do
+        installer="$PROJECT_ROOT/installers/$tool/install.sh"
+        if [[ ! -f "$installer" ]]; then
+            skip "installer not found at $installer"
+            harness_teardown
+            return
+        fi
 
-    # Pin the version so the failure reaches archive admission, not latest discovery.
-    exec_run "$installer" --version v1.2.3 --offline "$TEST_TMPDIR/nonexistent.tar.gz" --non-interactive
-    local status
-    status=$(exec_status)
+        # Pin the version so the failure reaches archive admission, not latest discovery.
+        exec_run "$installer" --version v1.2.3 --offline "$missing_path" --non-interactive
+        status=$(exec_status)
 
-    # A startup failure (for example an unset template variable under nounset)
-    # also exits nonzero. Require evidence that argument handling and target
-    # selection completed before the missing archive was refused (GH #34).
-    if [[ "$status" -ne 0 ]] && exec_stderr_contains "Version: v1.2.3" &&
-       exec_stderr_contains "Target: " && ! exec_stderr_contains "unbound variable"; then
-        pass "offline mode fails for missing archive after argument handling"
-    else
-        fail "offline mode should fail at the missing archive, not before argument handling"
-        echo "status: $status"
-        echo "stderr: $(exec_stderr | tail -5)"
+        # Require argument handling, target selection, an explicit missing-archive
+        # diagnostic (not a silent exit), and no nounset startup failure (GH #34).
+        if [[ "$status" -eq 0 ]] || ! exec_stderr_contains "Version: v1.2.3" ||
+           ! exec_stderr_contains "Target: " || ! exec_stderr_contains "Local archive not found: $missing_path" ||
+           exec_stderr_contains "unbound variable"; then
+            all_ok=false
+            fail "offline mode ($tool) should report missing archive after argument handling"
+            echo "status: $status"
+            echo "stderr: $(exec_stderr | tail -5)"
+            break
+        fi
+    done
+
+    if $all_ok; then
+        pass "offline mode reports missing archive clearly across bv/cass/ntm installers"
     fi
 
     harness_teardown
