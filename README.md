@@ -41,6 +41,12 @@ When GitHub Actions queue times exceed 10 minutes, `dsr` takes over — reusing 
 | **Signed releases** | Minisign signatures + SBOM generation built in |
 | **Queue detection** | Monitors GH Actions queue time, triggers fallback automatically |
 
+### Companion skill
+
+The [dsr skill](https://jeffreys-skills.md/skills/dsr?utm_source=github&utm_campaign=doodlestein_self_releaser) on Jeffrey's Skills.md teaches Claude Code, Codex and other coding
+agents to build and publish releases with dsr when GitHub Actions is slow or unavailable.
+It needs a paid subscription; dsr works without it.
+
 ---
 
 ## Quick Example
