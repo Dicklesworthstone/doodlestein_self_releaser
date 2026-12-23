@@ -10966,9 +10966,17 @@ act_get_build_cmd() {
         else
             ((if $no_defaults then " --no-default-features" else "" end) +
              ($features | map(" --features " + .) | join(""))) as $flags |
+            # Cargo unifies features across everything one invocation selects.
+            # Mapped binaries therefore build from their own packages only.
             [($family | map(.profile) | unique[]) as $profile |
-             "cargo build --locked --message-format=json-render-diagnostics --profile " + $profile + " --workspace" +
-             $flags + ([$family[] | select(.profile == $profile) | " --bin " + .bin] | join(""))] | join(" && ")
+             [$family[] | select(.profile == $profile)] as $members |
+             (reduce ($members[] | .package // empty) as $name ([];
+                if index([$name]) then . else . + [$name] end)) as $packages |
+             "cargo build --locked --message-format=json-render-diagnostics --profile " + $profile +
+             (if ($packages | length) == 0 then " --workspace"
+              elif all($members[]; has("package")) then ($packages | map(" -p " + .) | join(""))
+              else error("workspace_binary_packages must map every binary built with Cargo profile " + $profile) end) +
+             $flags + ($members | map(" --bin " + .bin) | join(""))] | join(" && ")
         end' 3<<< "$family" <<< "$document" || return 4
 }
 
@@ -11255,15 +11263,21 @@ _act_generated_cargo_family() {
         def profile: type=="string" and test("\\A[A-Za-z0-9_][A-Za-z0-9_-]*\\z");
         def binary: type=="string" and test("\\A[A-Za-z0-9][A-Za-z0-9._+-]*\\z")
             and (contains("..")|not) and (ascii_downcase|endswith(".sha256")|not);
+        def package: type=="string" and test("\\A[A-Za-z0-9_][A-Za-z0-9_-]*\\z");
         (.build_profile // "release") as $default |
         (if has("workspace_binary_profiles") then .workspace_binary_profiles else {} end) as $profiles |
+        (if has("workspace_binary_packages") then .workspace_binary_packages else {} end) as $packages |
         ([.binary_name?, .workspace_binaries[]?, .workspace_binaries_by_target[]?[]?] |
             map(strings|sub("\\.exe$";"";"i")) | unique) as $known |
-        if ($default|profile) and ($profiles|type=="object" and all(to_entries[];
+        if ($packages|type=="object" and all(to_entries[];
+                (.key as $name | $known|index($name)!=null) and (.value|package)))|not then
+            error("workspace_binary_packages must map configured binary names to Cargo package names")
+        elif ($default|profile) and ($profiles|type=="object" and all(to_entries[];
                 (.key as $name | $known|index($name)!=null) and (.value|profile))) then
             [$names|split("\n")[] | . as $name |
              (if $platform|startswith("windows/") then sub("\\.exe$";"";"i") else . end) as $bin |
-             if $bin|binary then {name:$name,bin:$bin,profile:($profiles[$bin] // $default)}
+             if $bin|binary then {name:$name,bin:$bin,profile:($profiles[$bin] // $default)} +
+                (if $packages|has($bin) then {package:$packages[$bin]} else {} end)
              else error("invalid Cargo binary name") end]
         else error("invalid Cargo profile or workspace_binary_profiles entry") end' <<< "$document"
 }

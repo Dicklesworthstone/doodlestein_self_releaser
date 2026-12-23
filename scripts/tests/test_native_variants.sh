@@ -635,6 +635,104 @@ for invalid in '{"build_features":"cli"}' '{"build_features":["--all-features"]}
     act_get_build_cmd nativeworkspace "$PLATFORM" "$document" "$GNU_TRIPLE" > /dev/null 2>&1 || STATUS=$?
     check "generated Cargo recipe rejects invalid feature configuration $invalid" test "$STATUS" -eq 4
 done
+# Cargo unifies features over every package that one invocation selects. The
+# shared crate reports whether the full tool's feature reached the front end.
+ISOLATION="$WORK/isolation-source"
+mkdir -p "$ISOLATION/shared/src" "$ISOLATION/front/src" "$ISOLATION/full/src" || exit 1
+cp "$WORK/source/LICENSE" "$ISOLATION/LICENSE" || exit 1
+cat > "$ISOLATION/Cargo.toml" <<'TOML'
+[workspace]
+members = ["shared", "front", "full"]
+resolver = "2"
+[profile.front-release]
+inherits = "release"
+TOML
+cat > "$ISOLATION/shared/Cargo.toml" <<'TOML'
+[package]
+name = "shared"
+version = "1.2.3"
+edition = "2021"
+[features]
+rich = []
+TOML
+cat > "$ISOLATION/shared/src/lib.rs" <<'RUST'
+pub fn flavor() -> &'static str {
+    if cfg!(feature = "rich") { "rich" } else { "plain" }
+}
+RUST
+for member in front full; do
+    feature=
+    [[ "$member" != full ]] || feature=', features = ["rich"]'
+    cat > "$ISOLATION/$member/Cargo.toml" <<TOML || exit 1
+[package]
+name = "$member-package"
+version = "1.2.3"
+edition = "2021"
+[[bin]]
+name = "$member"
+path = "src/main.rs"
+[dependencies]
+shared = { path = "../shared"$feature }
+TOML
+    printf 'fn main() { println!("%s {}", shared::flavor()); }\n' "$member" \
+        > "$ISOLATION/$member/src/main.rs" || exit 1
+done
+cargo generate-lockfile --offline --manifest-path "$ISOLATION/Cargo.toml" || exit 1
+git -C "$ISOLATION" init -q -b main || exit 1
+git -C "$ISOLATION" add Cargo.toml Cargo.lock LICENSE shared front full || exit 1
+git -C "$ISOLATION" -c user.name=Fixture -c user.email=fixture@example.invalid \
+    commit -qm 'workspace whose members need different features of one crate' || exit 1
+ISOLATION="$ISOLATION" PLATFORM="$PLATFORM" GNU_TRIPLE="$GNU_TRIPLE" yq \
+    '.tool_name = "unifiedfeatures" | .repo = "example/unifiedfeatures" | .local_path = strenv(ISOLATION) |
+     .binary_name = "full" | .workspace_binaries = ["front","full"] |
+     .target_triples[strenv(PLATFORM)] = strenv(GNU_TRIPLE) |
+     .workspace_binary_profiles = {"front":"front-release"} |
+     .env.CARGO_NET_OFFLINE = "true" | del(.build_cmd)' \
+    "$WORK/reviewed-config.yaml" > "$ACT_REPOS_DIR/unifiedfeatures.yaml" || exit 1
+yq '.tool_name = "isolatedfeatures" | .repo = "example/isolatedfeatures" |
+    .workspace_binary_packages = {"front":"front-package","full":"full-package"}' \
+    "$ACT_REPOS_DIR/unifiedfeatures.yaml" > "$ACT_REPOS_DIR/isolatedfeatures.yaml" || exit 1
+CARGO_PREFIX='cargo build --locked --message-format=json-render-diagnostics --profile'
+check 'mapped binaries build from their own Cargo packages' test \
+    "$(act_get_build_cmd isolatedfeatures "$PLATFORM" "" "$GNU_TRIPLE")" = \
+    "$CARGO_PREFIX front-release -p front-package --bin front && $CARGO_PREFIX release -p full-package --bin full"
+isolation_command() {
+    local document
+    document=$(yq -o=json '.' "$ACT_REPOS_DIR/isolatedfeatures.yaml" | jq "$1") || return 1
+    act_get_build_cmd isolatedfeatures "$PLATFORM" "$document" "$GNU_TRIPLE"
+}
+check 'a profile without mapped binaries keeps the workspace selection' test \
+    "$(isolation_command 'del(.workspace_binary_packages.full)')" = \
+    "$CARGO_PREFIX front-release -p front-package --bin front && $CARGO_PREFIX release --workspace --bin full"
+check 'one profile selects each package of its family' test \
+    "$(isolation_command 'del(.workspace_binary_profiles)')" = \
+    "$CARGO_PREFIX release -p front-package -p full-package --bin front --bin full"
+check 'a package that owns two binaries is selected once' test \
+    "$(isolation_command 'del(.workspace_binary_profiles) | .workspace_binary_packages.front = "full-package"')" = \
+    "$CARGO_PREFIX release -p full-package --bin front --bin full"
+for invalid in 'del(.workspace_binary_profiles, .workspace_binary_packages.front)' \
+    '.workspace_binary_packages = false' '.workspace_binary_packages = null' \
+    '.workspace_binary_packages.typo = "front-package"' '.workspace_binary_packages.front = null' \
+    '.workspace_binary_packages.front = "./front"' '.workspace_binary_packages.front = "front-package --all"' \
+    '.workspace_binary_packages.front = "-front"' '.workspace_binary_packages.front = "front\nfull"'; do
+    STATUS=0
+    isolation_command "$invalid" > /dev/null 2>&1 || STATUS=$?
+    check "generated Cargo recipe rejects package mapping $invalid" test "$STATUS" -eq 4
+done
+# The unmapped release is the control: it proves that this workspace leaks.
+for recipe in unifiedfeatures:rich isolatedfeatures:plain; do
+    tool=${recipe%:*}
+    STATUS=0
+    cmd_build "$tool" --version 1.2.3 --no-sync --output-dir "$WORK/$tool-output" \
+        > "$WORK/$tool.json" 2> "$WORK/$tool.log" || STATUS=$?
+    check "$tool release builds" test "$STATUS" -eq 0
+    if [[ $STATUS -ne 0 ]]; then cat "$WORK/$tool.log" >&2; fi
+    mkdir "$WORK/$tool-package" || exit 1
+    tar -xzf "$WORK/$tool-output/$tool-1.2.3-$GNU_TRIPLE.tar.gz" -C "$WORK/$tool-package" || exit 1
+    check "$tool ships a front end with ${recipe#*:} dependencies" test \
+        "$("$WORK/$tool-package/front")" = "front ${recipe#*:}"
+    check "$tool ships the full tool with its own feature" test "$("$WORK/$tool-package/full")" = 'full rich'
+done
 WORKSPACE_OUTPUT="$WORK/workspace-output"
 STATUS=0
 cmd_build nativeworkspace --version 1.2.8 --no-sync --jobs 2 --output-dir "$WORKSPACE_OUTPUT" \

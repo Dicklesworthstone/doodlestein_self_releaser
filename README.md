@@ -1157,6 +1157,26 @@ keys are Cargo binary names, including on Windows. Generated builds select
 only the effective platform family. Strict native Windows jobs use one profile
 per component because their pinned Cargo context admits one literal invocation.
 
+A generated build selects `--workspace` by default, and Cargo then enables the
+features that any workspace member needs, for every binary. To keep a small
+binary free of its neighbors' features, map it to its Cargo package:
+
+```yaml
+workspace_binaries: [rch, rch-hook]
+workspace_binary_profiles:
+  rch-hook: hook-release
+workspace_binary_packages:
+  rch: rch
+  rch-hook: rch-hook
+```
+
+DSR then builds each mapped profile with `-p <package>` instead of `--workspace`.
+Map every binary of a profile or none of them; a partly mapped profile is an
+error. Binaries that share a profile are still built, and their features still
+unified, in one invocation. `build_features` go to every invocation, so each
+listed feature must exist in the packages that invocation selects. For Go
+repositories the same key holds package directories instead, as described above.
+
 Ordinary (non-strict) builds apply the same rule to archives a build lane
 already produced: an act or prebuilt archive in the configured format is
 checked for its `include_files` members rather than trusted because the
