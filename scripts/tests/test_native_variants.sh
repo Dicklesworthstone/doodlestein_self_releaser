@@ -553,7 +553,9 @@ cat > "$WORK/workspace-source/worker/build.rs" <<'RUST'
 use std::{env, fs, path::PathBuf};
 fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let profile = out.ancestors().nth(3).unwrap();
+    // <profile>/build/<package>-<hash>/out; newer Cargo nests one level deeper.
+    let build = out.ancestors().find(|dir| dir.ends_with("build")).unwrap();
+    let profile = build.parent().unwrap();
     for name in ["cargo-rabs", "install-rabs"] {
         fs::copy(format!("../scripts/{name}"), profile.join(name)).unwrap();
     }
