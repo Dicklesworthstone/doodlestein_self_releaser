@@ -659,6 +659,76 @@ test_disk_space_rejects_non_numeric_fields() {
     fi
 }
 
+test_storage_metadata_timeout_reaches_probe() {
+    local setting deadline bound result status
+    # The probe receives the APFS metadata deadline as argv[3] and its command
+    # bound stays 10 s above it, never below the usual 30 s.
+    while read -r setting deadline bound; do
+        ((TESTS_RUN+=1))
+        status=0
+        result=$(
+            (
+                [[ "$setting" == unset ]] && unset DSR_STORAGE_METADATA_TIMEOUT ||
+                    export DSR_STORAGE_METADATA_TIMEOUT="$setting"
+                _hh_exec_on_host() {
+                    [[ "$4" == *"' '$deadline' <<'DSR_UNIX_WRITABLE_PY'"* ]] || return 91
+                    [[ "$4" == *"deadline = time.monotonic() + (int(sys.argv[3])"* ]] || return 92
+                    [[ "$_HH_CMD_TIMEOUT" == "$bound" ]] || return 93
+                    _test_writable_inventory 50 67108864 50 67108864
+                }
+                _hh_check_disk_space "testlocal" "local" ""
+            )
+        ) || status=$?
+        if [[ $status -eq 0 && "$_HH_CMD_TIMEOUT" == 30 ]] &&
+            jq -e '.status == "ok" or .status == "warning"' <<< "$result" &>/dev/null; then
+            pass "Storage metadata timeout $setting gives the probe ${deadline}s inside a ${bound}s command"
+        else
+            fail "Storage metadata timeout $setting: status=$status result=$result"
+        fi
+    done <<'CASES'
+unset 20 30
+5 5 30
+20 20 30
+60 60 70
+600 600 610
+CASES
+
+    for setting in 0 601 007 abc 1.5 -3 ""; do
+        ((TESTS_RUN+=1))
+        status=0
+        result=$(
+            (
+                export DSR_STORAGE_METADATA_TIMEOUT="$setting"
+                _hh_exec_on_host() { return 94; }
+                _hh_check_disk_space "testlocal" "local" ""
+            )
+        ) || status=$?
+        if [[ -z "$setting" ]]; then
+            # Empty means unset: the default applies and the stub refuses.
+            [[ $status -ne 0 && "$result" != *DSR_STORAGE_METADATA_TIMEOUT* ]] &&
+                pass "An empty storage metadata timeout keeps the default" ||
+                fail "Empty storage metadata timeout: status=$status result=$result"
+        elif [[ $status -ne 0 && "$result" == *"Invalid DSR_STORAGE_METADATA_TIMEOUT"* ]]; then
+            pass "Storage metadata timeout '$setting' is refused before the probe runs"
+        else
+            fail "Storage metadata timeout '$setting' should be refused: status=$status result=$result"
+        fi
+    done
+
+    # A cached result, failed ones included, is reused only under the same
+    # deadline: unset and 20 mean the same probe, 180 does not.
+    ((TESTS_RUN+=1))
+    local host='{"concurrency":1}' unset_fp twenty_fp longer_fp
+    unset_fp=$(unset DSR_STORAGE_METADATA_TIMEOUT; _hh_admission_fingerprint "$host")
+    twenty_fp=$(DSR_STORAGE_METADATA_TIMEOUT=20 _hh_admission_fingerprint "$host")
+    longer_fp=$(DSR_STORAGE_METADATA_TIMEOUT=180 _hh_admission_fingerprint "$host")
+    if [[ -n "$unset_fp" && "$unset_fp" == "$twenty_fp" && "$longer_fp" != "$unset_fp" ]]; then
+        pass "Admission fingerprint binds the storage metadata timeout"
+    else
+        fail "Admission fingerprint: unset=$unset_fp 20=$twenty_fp 180=$longer_fp"
+    fi
+}
+
 test_windows_disk_capacity_boundaries() {
     # Controlled transport output exercises the real scalar admission path;
     # this is not native PowerShell or Windows filesystem qualification.
@@ -2391,6 +2461,7 @@ test_local_disk_space
 test_local_disk_space_has_status
 test_disk_space_forces_kilobytes_with_512_byte_default
 test_disk_space_rejects_non_numeric_fields
+test_storage_metadata_timeout_reaches_probe
 test_disk_space_rejects_numeric_output_from_failed_command
 test_windows_disk_probe_survives_bash_default_shell
 test_windows_disk_capacity_boundaries

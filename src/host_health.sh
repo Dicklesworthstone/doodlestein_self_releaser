@@ -405,10 +405,12 @@ _hh_admission_fingerprint() {
         --arg clock_warn "$_HH_CLOCK_DRIFT_WARN" \
         --arg ssh_timeout "$_HH_SSH_TIMEOUT" \
         --arg command_timeout "$_HH_CMD_TIMEOUT" \
+        --arg storage_metadata_timeout "${DSR_STORAGE_METADATA_TIMEOUT:-20}" \
         '{schema:"dsr-host-admission-v11",host:$host,writable_paths:$requested_paths,policy:{
             disk_warn:$disk_warn,clock_warn:$clock_warn,
             disk_min_free_bytes:$disk_min_free,
-            ssh_timeout:$ssh_timeout,command_timeout:$command_timeout}}') || return 4
+            ssh_timeout:$ssh_timeout,command_timeout:$command_timeout,
+            storage_metadata_timeout:$storage_metadata_timeout}}') || return 4
     if command -v sha256sum >/dev/null 2>&1; then
         digest=$(printf '%s\n' "$contract" | sha256sum) || return 3
     elif command -v shasum >/dev/null 2>&1; then
@@ -956,8 +958,9 @@ def bind_apfs(rows, infos, inventory):
 def macos_capacities(rows):
     # The host's native diskutil is read-only here. Bound the whole metadata
     # phase, not one full timeout per role. No shell parsing or PATH-selected
-    # replacement tool participates in selecting devices or containers.
-    deadline = time.monotonic() + 20
+    # replacement tool participates in selecting devices or containers. The
+    # bound is argv[3] (DSR_STORAGE_METADATA_TIMEOUT, default 20 seconds).
+    deadline = time.monotonic() + (int(sys.argv[3]) if len(sys.argv) > 3 else 20)
     def read(*arguments):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -1097,9 +1100,18 @@ _hh_default_unix_storage_admission() {
         echo '{"path":"writable-storage","status":"error","error":"Invalid Unix build root"}'
         return 1
     }
-    script="python3 -I - '$build_root' '$encoded_paths' <<'DSR_UNIX_WRITABLE_PY'"$'\n'
+    # macOS diskutil can take longer than the default APFS metadata deadline
+    # on a heavily loaded host. The probe's command bound stays 10 s above it,
+    # and never below the usual command timeout.
+    local metadata_timeout="${DSR_STORAGE_METADATA_TIMEOUT:-20}" probe_timeout
+    if [[ ! "$metadata_timeout" =~ ^[1-9][0-9]{0,2}$ ]] || (( metadata_timeout > 600 )); then
+        echo '{"path":"writable-storage","status":"error","error":"Invalid DSR_STORAGE_METADATA_TIMEOUT (whole seconds, 1 to 600)"}'
+        return 1
+    fi
+    probe_timeout=$(( metadata_timeout + 10 > _HH_CMD_TIMEOUT ? metadata_timeout + 10 : _HH_CMD_TIMEOUT ))
+    script="python3 -I - '$build_root' '$encoded_paths' '$metadata_timeout' <<'DSR_UNIX_WRITABLE_PY'"$'\n'
     script+="$(_hh_unix_writable_probe_script)"$'\nDSR_UNIX_WRITABLE_PY'
-    local probe_status=0
+    local probe_status=0 _HH_CMD_TIMEOUT="$probe_timeout"
     result=$(_hh_exec_on_host "$hostname" "$connection" "$ssh_host" "$script") || probe_status=$?
     if [[ $probe_status -ne 0 ]]; then
         _hh_interrupted "$probe_status" && return "$probe_status"
