@@ -257,8 +257,9 @@ selected path's mounted device, including paths reached through Data-volume
 firmlinks. It calls the system `/usr/sbin/diskutil info -plist` once per observed
 filesystem and obtains one `diskutil apfs list -plist` container inventory when
 any selected volume is APFS. These are read-only commands; no volume is created,
-mounted, resized, cleaned or reserved. The metadata phase has a shared 20-second
-deadline inside the existing host-probe timeout.
+mounted, resized, cleaned or reserved. The whole metadata phase has one deadline
+of 60 seconds. Set `DSR_STORAGE_METADATA_TIMEOUT` (whole seconds, 1 to 600) for a
+host that needs longer. The probe command may run 10 seconds longer than that.
 
 Each selected APFS volume must occur in its claimed container. The result retains
 the container reference and UUID, volume device, raw container capacity, volume

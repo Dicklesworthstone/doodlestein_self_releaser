@@ -686,7 +686,7 @@ test_storage_metadata_timeout_reaches_probe() {
             fail "Storage metadata timeout $setting: status=$status result=$result"
         fi
     done <<'CASES'
-unset 20 30
+unset 60 70
 5 5 30
 20 20 30
 60 60 70
@@ -716,16 +716,16 @@ CASES
     done
 
     # A cached result, failed ones included, is reused only under the same
-    # deadline: unset and 20 mean the same probe, 180 does not.
+    # deadline: unset and 60 mean the same probe, 180 does not.
     ((TESTS_RUN+=1))
-    local host='{"concurrency":1}' unset_fp twenty_fp longer_fp
+    local host='{"concurrency":1}' unset_fp default_fp longer_fp
     unset_fp=$(unset DSR_STORAGE_METADATA_TIMEOUT; _hh_admission_fingerprint "$host")
-    twenty_fp=$(DSR_STORAGE_METADATA_TIMEOUT=20 _hh_admission_fingerprint "$host")
+    default_fp=$(DSR_STORAGE_METADATA_TIMEOUT=60 _hh_admission_fingerprint "$host")
     longer_fp=$(DSR_STORAGE_METADATA_TIMEOUT=180 _hh_admission_fingerprint "$host")
-    if [[ -n "$unset_fp" && "$unset_fp" == "$twenty_fp" && "$longer_fp" != "$unset_fp" ]]; then
+    if [[ -n "$unset_fp" && "$unset_fp" == "$default_fp" && "$longer_fp" != "$unset_fp" ]]; then
         pass "Admission fingerprint binds the storage metadata timeout"
     else
-        fail "Admission fingerprint: unset=$unset_fp 20=$twenty_fp 180=$longer_fp"
+        fail "Admission fingerprint: unset=$unset_fp 60=$default_fp 180=$longer_fp"
     fi
 }
 

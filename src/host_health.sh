@@ -405,7 +405,7 @@ _hh_admission_fingerprint() {
         --arg clock_warn "$_HH_CLOCK_DRIFT_WARN" \
         --arg ssh_timeout "$_HH_SSH_TIMEOUT" \
         --arg command_timeout "$_HH_CMD_TIMEOUT" \
-        --arg storage_metadata_timeout "${DSR_STORAGE_METADATA_TIMEOUT:-20}" \
+        --arg storage_metadata_timeout "${DSR_STORAGE_METADATA_TIMEOUT:-60}" \
         '{schema:"dsr-host-admission-v11",host:$host,writable_paths:$requested_paths,policy:{
             disk_warn:$disk_warn,clock_warn:$clock_warn,
             disk_min_free_bytes:$disk_min_free,
@@ -959,8 +959,8 @@ def macos_capacities(rows):
     # The host's native diskutil is read-only here. Bound the whole metadata
     # phase, not one full timeout per role. No shell parsing or PATH-selected
     # replacement tool participates in selecting devices or containers. The
-    # bound is argv[3] (DSR_STORAGE_METADATA_TIMEOUT, default 20 seconds).
-    deadline = time.monotonic() + (int(sys.argv[3]) if len(sys.argv) > 3 else 20)
+    # bound is argv[3] (DSR_STORAGE_METADATA_TIMEOUT, default 60 seconds).
+    deadline = time.monotonic() + (int(sys.argv[3]) if len(sys.argv) > 3 else 60)
     def read(*arguments):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -1103,7 +1103,7 @@ _hh_default_unix_storage_admission() {
     # macOS diskutil can take longer than the default APFS metadata deadline
     # on a heavily loaded host. The probe's command bound stays 10 s above it,
     # and never below the usual command timeout.
-    local metadata_timeout="${DSR_STORAGE_METADATA_TIMEOUT:-20}" probe_timeout
+    local metadata_timeout="${DSR_STORAGE_METADATA_TIMEOUT:-60}" probe_timeout
     if [[ ! "$metadata_timeout" =~ ^[1-9][0-9]{0,2}$ ]] || (( metadata_timeout > 600 )); then
         echo '{"path":"writable-storage","status":"error","error":"Invalid DSR_STORAGE_METADATA_TIMEOUT (whole seconds, 1 to 600)"}'
         return 1
