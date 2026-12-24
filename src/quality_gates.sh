@@ -149,6 +149,57 @@ _qg_source_entry() {
     printf '\0'
 }
 
+# Describe every entry of a NUL-separated `git ls-files` listing on stdin, as
+# _qg_source_entry would one at a time. Regular files are hashed together: a
+# process per file took 8 of the 35 minutes of a gate over 24,654 files.
+_qg_source_entries() {
+    local root="$1" label="$2" depth="$3" record path mode target i next=0
+    local -a records=() paths=() modes=() kinds=() files=() digests=()
+    while IFS= read -r -d '' record; do
+        path="$record" mode="$label"
+        if [[ "$label" == index ]]; then
+            [[ "$record" == *$'\t'* ]] || return 4
+            path="${record#*$'\t'}"
+            mode="${record%% *}"
+            [[ "$mode" =~ ^(100644|100755|120000|160000)$ ]] || return 4
+        fi
+        records+=("$record") paths+=("$path") modes+=("$mode")
+        target="$root/${path%/}"
+        if [[ "$mode" == 160000 || -L "$target" || ! -f "$target" ]]; then
+            kinds+=(other)
+        else
+            files+=("$target")
+            if [[ -x "$target" ]]; then kinds+=(executable); else kinds+=(file); fi
+        fi
+    done
+    if ((${#files[@]} > 0)); then
+        # One line a file, in this order. sha256sum and shasum mark a name that
+        # has a backslash or a newline with a leading backslash.
+        mapfile -t digests < <(
+            if command -v sha256sum &>/dev/null; then
+                printf '%s\0' "${files[@]}" | xargs -0 sha256sum 2>/dev/null
+            else
+                printf '%s\0' "${files[@]}" | xargs -0 shasum -a 256 2>/dev/null
+            fi | awk '{print $1}'
+        )
+        # An unreadable or vanished file leaves its line out.
+        if ((${#digests[@]} != ${#files[@]})); then
+            _qg_log_error "Cannot hash every source file under $root (${#digests[@]} of ${#files[@]})"
+            return 4
+        fi
+    fi
+    for ((i = 0; i < ${#records[@]}; i++)); do
+        printf '%s\0%s\0' "$label" "${records[i]}"
+        if [[ "${kinds[i]}" == other ]]; then
+            _qg_source_entry "$root" "${paths[i]}" "${modes[i]}" "$depth" || return 4
+        else
+            [[ "${digests[next]}" =~ ^\\?[0-9a-f]{64}$ ]] || return 4
+            printf '%s\0%s\n\0' "${kinds[i]}" "${digests[next]}"
+            next=$((next + 1))
+        fi
+    done
+}
+
 # Bind Git HEAD/index and raw tracked/untracked working-tree bytes. Porcelain
 # status and normalized Git diffs can remain identical after source edits.
 # Each initialized submodule contributes its own bounded source snapshot;
@@ -173,19 +224,9 @@ _qg_source_snapshot() {
         dirt_sha=$(
             {
                 git -C "$root" ls-files --stage -z |
-                    while IFS= read -r -d '' entry; do
-                        [[ "$entry" == *$'\t'* ]] || exit 4
-                        path="${entry#*$'\t'}"
-                        mode="${entry%% *}"
-                        [[ "$mode" =~ ^(100644|100755|120000|160000)$ ]] || exit 4
-                        printf 'index\0%s\0' "$entry"
-                        _qg_source_entry "$root" "$path" "$mode" "$depth" || exit 4
-                    done || exit 4
+                    _qg_source_entries "$root" index "$depth" || exit 4
                 git -C "$root" ls-files --others --exclude-standard -z |
-                    while IFS= read -r -d '' path; do
-                        printf 'untracked\0%s\0' "$path"
-                        _qg_source_entry "$root" "$path" untracked "$depth" || exit 4
-                    done || exit 4
+                    _qg_source_entries "$root" untracked "$depth" || exit 4
             } | _qg_sha256 -
         ) || return 4
     else

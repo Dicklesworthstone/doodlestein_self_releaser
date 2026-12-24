@@ -1013,6 +1013,74 @@ YAML
     teardown_test_env
 }
 
+# The files are hashed together, so a wrong pairing of digests with names, a
+# lost entry or a file that could not be read must not go unnoticed. The
+# expected value is built here one entry at a time.
+test_source_snapshot_hashes_files_together() {
+    ((TESTS_RUN++))
+    setup_test_env
+    local work_dir="$TEST_TMPDIR/source" fixture_rc=0 unreadable_rc=0 real_sha name entry path mode i
+    local expected actual swapped hashers
+    mkdir -p "$work_dir/deep" "$TEST_TMPDIR/bin"
+    git -C "$work_dir" init -q
+    git -C "$work_dir" symbolic-ref HEAD refs/heads/main
+    for ((i = 0; i < 40; i++)); do printf 'file %s\n' "$i" > "$work_dir/deep/f$i.txt"; done
+    for name in 'two words.txt' $'new\nline.txt' 'back\slash.txt' '-dash.txt' $'tab\there.txt' gone.txt; do
+        printf '%s' "bytes of $name" > "$work_dir/$name"
+    done
+    printf '#!/bin/sh\n' > "$work_dir/run.sh"
+    chmod +x "$work_dir/run.sh"
+    ln -s 'two words.txt' "$work_dir/link"
+    ln -s nowhere "$work_dir/broken"
+    git -C "$work_dir" add -A
+    git -C "$work_dir" -c user.name='DSR Test' -c user.email='dsr-test@example.invalid' \
+        commit -qm baseline || fixture_rc=$?
+    mv "$work_dir/gone.txt" "$TEST_TMPDIR/gone.txt"
+    printf 'left out of the index\n' > "$work_dir/untracked one.txt"
+    expected=$(
+        {
+            git -C "$work_dir" ls-files --stage -z | while IFS= read -r -d '' entry; do
+                path="${entry#*$'\t'}" mode="${entry%% *}"
+                printf 'index\0%s\0' "$entry"
+                _qg_source_entry "$work_dir" "$path" "$mode" 0
+            done
+            git -C "$work_dir" ls-files --others --exclude-standard -z | while IFS= read -r -d '' path; do
+                printf 'untracked\0%s\0' "$path"
+                _qg_source_entry "$work_dir" "$path" untracked 0
+            done
+        } | _qg_sha256 -
+    )
+
+    # Count the hashing processes of one snapshot: a handful, never one a file.
+    real_sha=$(command -v sha256sum || command -v shasum)
+    printf '#!/bin/sh\necho run >> "%s"\nexec "%s" "$@"\n' "$TEST_TMPDIR/hashers" "$real_sha" \
+        > "$TEST_TMPDIR/bin/${real_sha##*/}"
+    chmod +x "$TEST_TMPDIR/bin/${real_sha##*/}"
+    actual=$(PATH="$TEST_TMPDIR/bin:$PATH" _qg_source_snapshot "$work_dir" | cut -d'|' -f2)
+    hashers=$(grep -c run "$TEST_TMPDIR/hashers")
+
+    # The same bytes under two exchanged names are another source.
+    mv "$work_dir/deep/f1.txt" "$TEST_TMPDIR/f1.txt"
+    mv "$work_dir/deep/f2.txt" "$work_dir/deep/f1.txt"
+    mv "$TEST_TMPDIR/f1.txt" "$work_dir/deep/f2.txt"
+    swapped=$(_qg_source_snapshot "$work_dir" | cut -d'|' -f2)
+
+    # A hasher that cannot read one file prints one line fewer and fails.
+    printf '#!/bin/sh\n[ "$#" -gt 3 ] || exec "%s" "$@"\n"%s" "$@" | sed 5d\nexit 1\n' "$real_sha" "$real_sha" \
+        > "$TEST_TMPDIR/bin/${real_sha##*/}"
+    PATH="$TEST_TMPDIR/bin:$PATH" _qg_source_snapshot "$work_dir" > "$TEST_TMPDIR/unreadable.out" \
+        2> "$TEST_TMPDIR/unreadable.err" || unreadable_rc=$?
+    if [[ "$fixture_rc" == 0 && "$expected" =~ ^[0-9a-f]{64}$ && "$actual" == "$expected" &&
+          "$swapped" =~ ^[0-9a-f]{64}$ && "$swapped" != "$expected" && "$hashers" -le 4 &&
+          "$unreadable_rc" == 4 && ! -s "$TEST_TMPDIR/unreadable.out" ]] &&
+        grep -q 'Cannot hash every source file' "$TEST_TMPDIR/unreadable.err"; then
+        pass "source files hashed together give the snapshot of one at a time, in few processes, and an unread file is refused"
+    else
+        fail "batched source snapshot is wrong: fixture=$fixture_rc hashers=$hashers unreadable=$unreadable_rc expected=$expected actual=$actual swapped=$swapped"
+    fi
+    teardown_test_env
+}
+
 test_run_checks_binds_initialized_submodule_bytes() {
     ((TESTS_RUN++))
     setup_test_env
@@ -1699,6 +1767,7 @@ main() {
     test_run_checks_refuses_unavailable_work_dir
     test_run_checks_binds_dirty_source_bytes
     test_run_checks_binds_git_normalized_bytes
+    test_source_snapshot_hashes_files_together
     test_run_checks_binds_initialized_submodule_bytes
     test_run_checks_duration_total
     test_run_checks_tool_name_in_output
